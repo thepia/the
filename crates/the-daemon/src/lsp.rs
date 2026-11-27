@@ -113,8 +113,71 @@ async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, v: &Value) -> io::Resul
     w.flush().await
 }
 
-async fn publish<W: AsyncWrite + Unpin>(w: &mut W, uri: &str, text: &str) -> io::Result<()> {
+/// How long to coalesce rapid `didChange` edits before re-linting (debounce). A burst of keystrokes
+/// produces one lint, not one per character, so the server never does per-keystroke work or floods the
+/// editor with diagnostics. 150ms is below the threshold of feeling laggy and well above a fast typist's
+/// inter-keystroke gap.
+const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Lightweight server instrumentation to find bottlenecks and prove the server does not slow down or
+/// overload the host. All counters are cheap to maintain; a `$/thepia/metrics` request returns them, and
+/// (with `THEPIA_LSP_TRACE` set) each publish logs its compute time to stderr (the editor's output log).
+#[derive(Default, Clone)]
+struct Metrics {
+    /// Diagnostics computations actually run (after debounce).
+    publishes: u64,
+    /// Total diagnostics emitted across all publishes.
+    diagnostics_emitted: u64,
+    /// Sum of compute time (parse + lint) over all publishes, microseconds.
+    compute_micros_total: u64,
+    /// Worst single compute time, microseconds (the bottleneck indicator).
+    compute_micros_max: u64,
+    /// `didChange` edits coalesced away by debouncing (work avoided).
+    debounced: u64,
+}
+
+impl Metrics {
+    fn as_json(&self) -> Value {
+        let avg = self
+            .compute_micros_total
+            .checked_div(self.publishes)
+            .unwrap_or(0);
+        json!({
+            "publishes": self.publishes,
+            "diagnosticsEmitted": self.diagnostics_emitted,
+            "computeMicrosTotal": self.compute_micros_total,
+            "computeMicrosMax": self.compute_micros_max,
+            "computeMicrosAvg": avg,
+            "debounced": self.debounced,
+        })
+    }
+}
+
+/// Compute diagnostics for one document, timing the work and recording it, then publish. The compute
+/// (`diagnostics_for`: parse + lint) is the only non-trivial CPU on the server, so it is what is timed.
+async fn publish_timed<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    uri: &str,
+    text: &str,
+    metrics: &mut Metrics,
+    trace: bool,
+) -> io::Result<()> {
+    let t0 = std::time::Instant::now();
     let diags = diagnostics_for(&uri_to_path(uri), text);
+    let micros = t0.elapsed().as_micros() as u64;
+
+    metrics.publishes += 1;
+    metrics.diagnostics_emitted += diags.len() as u64;
+    metrics.compute_micros_total += micros;
+    metrics.compute_micros_max = metrics.compute_micros_max.max(micros);
+    if trace {
+        eprintln!(
+            "thepiad-lsp: {uri} compute={micros}µs diags={} bytes={}",
+            diags.len(),
+            text.len()
+        );
+    }
+
     write_message(
         w,
         &json!({
@@ -127,81 +190,122 @@ async fn publish<W: AsyncWrite + Unpin>(w: &mut W, uri: &str, text: &str) -> io:
 }
 
 /// Run the language server over the given reader/writer until `exit` (or EOF).
+///
+/// Reading is **decoupled** from processing: a reader task forwards whole messages over a channel, so the
+/// debounce timer can fire without ever cancelling a partial read, and a slow lint never stalls the input
+/// side. `didOpen` publishes immediately (instant first paint); `didChange` is **debounced** per document
+/// ([`DEBOUNCE`]) so a burst of keystrokes costs one lint, not one per character.
 pub async fn run<R, W>(reader: R, writer: W) -> io::Result<()>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let mut r = BufReader::new(reader);
+    use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    // Reader task: read complete messages and forward them. Cancellation-safe wrt the debounce timer.
+    let (tx, mut rx) = mpsc::channel::<Value>(256);
+    let reader_task = tokio::spawn(async move {
+        let mut r = BufReader::new(reader);
+        while let Ok(Some(msg)) = read_message(&mut r).await {
+            if tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+        // Dropping `tx` (on EOF/error) closes the channel, which breaks the main loop.
+    });
+
     let mut w = writer;
-    while let Some(msg) = read_message(&mut r).await? {
-        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let id = msg.get("id").cloned();
-        match method {
-            "initialize" => {
-                let result = json!({
-                    "capabilities": { "textDocumentSync": 1 }, // 1 = Full
-                    "serverInfo": { "name": "thepiad-lsp", "version": env!("CARGO_PKG_VERSION") },
-                });
-                if let Some(id) = id {
-                    write_message(
-                        &mut w,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    )
-                    .await?;
+    let trace = std::env::var_os("THEPIA_LSP_TRACE").is_some();
+    let mut metrics = Metrics::default();
+    // Latest text per document awaiting a debounced lint, and when to flush.
+    let mut pending: HashMap<String, String> = HashMap::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        // A sleep until the debounce deadline, or a never-ready future when nothing is pending.
+        let flush = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased; // drain input first so bursts coalesce before the timer fires
+            maybe = rx.recv() => {
+                let Some(msg) = maybe else { break }; // reader closed (EOF)
+                let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        let result = json!({
+                            "capabilities": { "textDocumentSync": 1 }, // 1 = Full
+                            "serverInfo": { "name": "thepiad-lsp", "version": env!("CARGO_PKG_VERSION") },
+                        });
+                        if let Some(id) = id {
+                            write_message(&mut w, &json!({ "jsonrpc": "2.0", "id": id, "result": result })).await?;
+                        }
+                    }
+                    "initialized" => {}
+                    "shutdown" => {
+                        if let Some(id) = id {
+                            write_message(&mut w, &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })).await?;
+                        }
+                    }
+                    "exit" => break,
+                    // Instrumentation query: return the live counters (used by tests and the extension).
+                    "$/thepia/metrics" => {
+                        if let Some(id) = id {
+                            write_message(&mut w, &json!({ "jsonrpc": "2.0", "id": id, "result": metrics.as_json() })).await?;
+                        }
+                    }
+                    "textDocument/didOpen" => {
+                        if let Some(td) = msg.pointer("/params/textDocument") {
+                            let uri = td.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string();
+                            let text = td.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                            pending.remove(&uri); // an open supersedes any pending change
+                            publish_timed(&mut w, &uri, text, &mut metrics, trace).await?;
+                        }
+                    }
+                    "textDocument/didChange" => {
+                        let uri = msg.pointer("/params/textDocument/uri").and_then(|u| u.as_str()).unwrap_or("").to_string();
+                        // Full sync: the last content change carries the whole document.
+                        let text = msg.pointer("/params/contentChanges")
+                            .and_then(|c| c.as_array()).and_then(|a| a.last())
+                            .and_then(|c| c.get("text")).and_then(|t| t.as_str())
+                            .unwrap_or("").to_string();
+                        if pending.insert(uri, text).is_some() {
+                            metrics.debounced += 1; // a prior un-linted edit was replaced: work avoided
+                        }
+                        deadline = Some(tokio::time::Instant::now() + DEBOUNCE);
+                    }
+                    "textDocument/didClose" => {
+                        let uri = msg.pointer("/params/textDocument/uri").and_then(|u| u.as_str()).unwrap_or("").to_string();
+                        pending.remove(&uri);
+                    }
+                    _ => {
+                        // Unknown request: a polite null result; unknown notifications are ignored.
+                        if let Some(id) = id {
+                            write_message(&mut w, &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })).await?;
+                        }
+                    }
                 }
             }
-            "initialized" => {}
-            "shutdown" => {
-                if let Some(id) = id {
-                    write_message(
-                        &mut w,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
-                    )
-                    .await?;
-                }
-            }
-            "exit" => break,
-            "textDocument/didOpen" => {
-                if let Some(td) = msg.pointer("/params/textDocument") {
-                    let uri = td
-                        .get("uri")
-                        .and_then(|u| u.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let text = td.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                    publish(&mut w, &uri, text).await?;
-                }
-            }
-            "textDocument/didChange" => {
-                let uri = msg
-                    .pointer("/params/textDocument/uri")
-                    .and_then(|u| u.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                // Full sync: the last content change carries the whole document.
-                let text = msg
-                    .pointer("/params/contentChanges")
-                    .and_then(|c| c.as_array())
-                    .and_then(|a| a.last())
-                    .and_then(|c| c.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                publish(&mut w, &uri, &text).await?;
-            }
-            _ => {
-                // Unknown request: a polite null result; unknown notifications are ignored.
-                if let Some(id) = id {
-                    write_message(
-                        &mut w,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
-                    )
-                    .await?;
+            _ = flush, if deadline.is_some() => {
+                deadline = None;
+                for (uri, text) in std::mem::take(&mut pending) {
+                    publish_timed(&mut w, &uri, &text, &mut metrics, trace).await?;
                 }
             }
         }
     }
+
+    if trace {
+        let m = metrics.as_json();
+        eprintln!("thepiad-lsp: metrics {m}");
+    }
+    reader_task.abort();
     Ok(())
 }
 
