@@ -14,10 +14,12 @@ import {
   LanguageClient,
   LanguageClientOptions,
   ServerOptions,
+  State,
   TransportKind,
 } from "vscode-languageclient/node";
 
 let client: LanguageClient | undefined;
+let status: vscode.StatusBarItem | undefined;
 
 // Resolve the server command. `thepia use +language-server` installs thepiad to ~/.thepia/bin, which
 // is not necessarily on a GUI VS Code's PATH, so when the setting is left at the default `thepiad` we
@@ -66,15 +68,42 @@ function makeClient(): LanguageClient {
   );
 }
 
-export async function activate(_context: vscode.ExtensionContext): Promise<void> {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration("thepia.lsp");
+  const command = resolveCommand(cfg.get<string>("serverPath", "thepiad"));
+
+  // A status-bar item so it is visible that the server is alive — otherwise a clean file (no findings)
+  // is indistinguishable from the extension not running. Clicking it opens the server's output log.
+  status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  status.text = "$(loading~spin) Thepia LSP";
+  status.tooltip = `Thepia agent-config language server: ${command} --lsp`;
+  status.command = "thepia.lsp.showOutput";
+  status.show();
+  context.subscriptions.push(status);
+  context.subscriptions.push(
+    vscode.commands.registerCommand("thepia.lsp.showOutput", () =>
+      client?.outputChannel.show(),
+    ),
+  );
+
   client = makeClient();
+  client.onDidChangeState((e) => {
+    if (!status) return;
+    if (e.newState === State.Running) {
+      status.text = "$(check) Thepia LSP";
+    } else if (e.newState === State.Starting) {
+      status.text = "$(loading~spin) Thepia LSP";
+    } else {
+      status.text = "$(error) Thepia LSP";
+    }
+  });
+
   try {
     await client.start();
   } catch (err) {
-    const cfg = vscode.workspace.getConfiguration("thepia.lsp");
-    const path = cfg.get<string>("serverPath", "thepiad");
+    status.text = "$(error) Thepia LSP";
     vscode.window.showErrorMessage(
-      `Thepia Agent Config: could not start the language server (\`${path} --lsp\`). ` +
+      `Thepia Agent Config: could not start the language server (\`${command} --lsp\`). ` +
         `Set \`thepia.lsp.serverPath\` to your thepiad binary. (${err})`,
     );
   }
