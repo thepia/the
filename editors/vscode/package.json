@@ -2,7 +2,7 @@
   "name": "thepia-agent-config",
   "displayName": "Thepia Agent Config",
   "description": "Live diagnostics for SKILL.md and agent-definition files, served by the thepiad language server.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "thepia",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://thepia.com",
@@ -27,6 +27,7 @@
     "claude-code"
   ],
   "activationEvents": [
+    "onLanguage:markdown",
     "workspaceContains:**/SKILL.md",
     "workspaceContains:**/.claude/agents/**/*.md"
   ],
