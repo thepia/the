@@ -67,8 +67,21 @@ function makeClient(command: string): LanguageClient {
   );
 }
 
-// Start the language server once, lazily. Created on first real need so idle windows (no agent files
-// open) spawn no `thepiad` process and show no status item.
+// Create the status-bar item on activation so the extension's presence is always visible (and a clean
+// file — no findings — is never mistaken for a dead server). It starts in an idle state and is updated
+// as the server starts / runs / errors.
+function ensureStatusBar(context: vscode.ExtensionContext): void {
+  if (status) return;
+  status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  status.text = "$(circle-outline) Thepia LSP";
+  status.tooltip = "Thepia agent-config language server (idle — open a SKILL.md or .claude/agents/*.md)";
+  status.command = "thepia.lsp.showOutput";
+  status.show();
+  context.subscriptions.push(status);
+}
+
+// Start the language server once, lazily. The status item is created up-front (ensureStatusBar); here we
+// only flip it through starting → running / error so idle windows still show the extension is present.
 async function startClient(context: vscode.ExtensionContext): Promise<void> {
   if (started) return;
   started = true;
@@ -77,14 +90,11 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     vscode.workspace.getConfiguration("thepia.lsp").get<string>("serverPath", "thepiad"),
   );
 
-  // A status-bar item so it is visible that the server is alive — otherwise a clean file (no findings)
-  // is indistinguishable from the extension not running. Clicking it opens the server's output log.
-  status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  status.text = "$(loading~spin) Thepia LSP";
-  status.tooltip = `Thepia agent-config language server: ${command} --lsp`;
-  status.command = "thepia.lsp.showOutput";
-  status.show();
-  context.subscriptions.push(status);
+  ensureStatusBar(context);
+  if (status) {
+    status.text = "$(loading~spin) Thepia LSP";
+    status.tooltip = `Thepia agent-config language server: ${command} --lsp`;
+  }
 
   client = makeClient(command);
   client.onDidChangeState((e) => {
@@ -110,6 +120,9 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  // Presence is visible immediately, before any server start, so "is it even running?" is answerable.
+  ensureStatusBar(context);
+
   // Commands are registered up-front (not only after the server starts) so the editor-title "Analyze
   // with Thepia" button works even before the server has lazily started.
   context.subscriptions.push(
@@ -122,14 +135,20 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  // Language-agnostic, lazy start: begin the moment a file we lint is open — matched by PATH, not by the
-  // status-bar languageId — so a re-typed (foreign-language) file still triggers us.
-  const maybeStart = (doc: vscode.TextDocument) => {
-    if (!started && isLintFile(doc)) void startClient(context);
+  // Language-agnostic, lazy start: begin whenever a file we lint is open / visible / focused — matched by
+  // PATH, not the status-bar languageId. We cover every way a lint file can already be present (restored
+  // on reload) or appear later, so a pre-open file on reload is never missed.
+  const maybeStart = (doc: vscode.TextDocument | undefined) => {
+    if (!started && doc && isLintFile(doc)) void startClient(context);
   };
-  vscode.workspace.textDocuments.forEach(maybeStart);
-  if (vscode.window.activeTextEditor) maybeStart(vscode.window.activeTextEditor.document);
-  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(maybeStart));
+  vscode.workspace.textDocuments.forEach((d) => maybeStart(d));
+  vscode.window.visibleTextEditors.forEach((e) => maybeStart(e.document));
+  maybeStart(vscode.window.activeTextEditor?.document);
+  context.subscriptions.push(
+    vscode.workspace.onDidOpenTextDocument((d) => maybeStart(d)),
+    vscode.window.onDidChangeActiveTextEditor((e) => maybeStart(e?.document)),
+    vscode.window.onDidChangeVisibleTextEditors((es) => es.forEach((e) => maybeStart(e.document))),
+  );
 }
 
 export async function deactivate(): Promise<void> {
