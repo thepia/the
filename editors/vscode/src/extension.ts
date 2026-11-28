@@ -5,6 +5,11 @@
 // language-server logic lives in the daemon (crates/the-daemon/src/lsp.rs); this is only the VS Code
 // transport glue. Under Remote-SSH it works unchanged: vscode-server runs the extension host on the
 // remote node, so `thepiad` is launched there, next to the files it lints.
+//
+// Coexistence (WORK-0052): the files we recognize and lint are matched by PATH (the file-kind registry),
+// never by the status-bar languageId, so another extension re-typing a file (e.g. to `chatagent`) cannot
+// disable us. Activation is language-agnostic and lazy: the server starts the first time a file we lint is
+// actually open, so a re-typed file still triggers us and idle windows spawn nothing.
 
 import * as fs from "fs";
 import * as os from "os";
@@ -17,9 +22,11 @@ import {
   State,
   TransportKind,
 } from "vscode-languageclient/node";
+import { isLintFile, lintSelector } from "./fileKinds";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
+let started = false;
 
 // Resolve the server command. `thepia use +language-server` installs thepiad to ~/.thepia/bin, which
 // is not necessarily on a GUI VS Code's PATH, so when the setting is left at the default `thepiad` we
@@ -35,9 +42,8 @@ function resolveCommand(configured: string): string {
   return fs.existsSync(installed) ? installed : "thepiad";
 }
 
-function makeClient(): LanguageClient {
+function makeClient(command: string): LanguageClient {
   const cfg = vscode.workspace.getConfiguration("thepia.lsp");
-  const command = resolveCommand(cfg.get<string>("serverPath", "thepiad"));
   const args = cfg.get<string[]>("serverArgs", ["--lsp"]);
 
   // One server process, speaking stdio. `the` lint engines are synchronous, so no special env is needed.
@@ -46,18 +52,11 @@ function makeClient(): LanguageClient {
     debug: { command, args, transport: TransportKind.stdio },
   };
 
-  // Scope to the files the two engines actually govern: SKILL.md anywhere, and Claude agent definitions
-  // under `.claude/agents/`. Arbitrary markdown is deliberately NOT matched (it is not an agent config).
-  const documentSelector = [
-    { scheme: "file", pattern: "**/SKILL.md" },
-    { scheme: "file", pattern: "**/.claude/agents/**/*.md" },
-  ];
-
+  // The document selector comes from the file-kind registry (path-based, language-agnostic). It matches
+  // the kinds we lint by PATH, so a foreign languageId on the file does not change what we lint.
   const clientOptions: LanguageClientOptions = {
-    documentSelector,
-    synchronize: {
-      configurationSection: "thepia.lsp",
-    },
+    documentSelector: lintSelector(),
+    synchronize: { configurationSection: "thepia.lsp" },
   };
 
   return new LanguageClient(
@@ -68,9 +67,15 @@ function makeClient(): LanguageClient {
   );
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  const cfg = vscode.workspace.getConfiguration("thepia.lsp");
-  const command = resolveCommand(cfg.get<string>("serverPath", "thepiad"));
+// Start the language server once, lazily. Created on first real need so idle windows (no agent files
+// open) spawn no `thepiad` process and show no status item.
+async function startClient(context: vscode.ExtensionContext): Promise<void> {
+  if (started) return;
+  started = true;
+
+  const command = resolveCommand(
+    vscode.workspace.getConfiguration("thepia.lsp").get<string>("serverPath", "thepiad"),
+  );
 
   // A status-bar item so it is visible that the server is alive — otherwise a clean file (no findings)
   // is indistinguishable from the extension not running. Clicking it opens the server's output log.
@@ -81,12 +86,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   status.show();
   context.subscriptions.push(status);
   context.subscriptions.push(
-    vscode.commands.registerCommand("thepia.lsp.showOutput", () =>
-      client?.outputChannel.show(),
-    ),
+    vscode.commands.registerCommand("thepia.lsp.showOutput", () => client?.outputChannel.show()),
   );
 
-  client = makeClient();
+  client = makeClient(command);
   client.onDidChangeState((e) => {
     if (!status) return;
     if (e.newState === State.Running) {
@@ -101,12 +104,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   try {
     await client.start();
   } catch (err) {
-    status.text = "$(error) Thepia LSP";
+    if (status) status.text = "$(error) Thepia LSP";
     vscode.window.showErrorMessage(
       `Thepia Agent Config: could not start the language server (\`${command} --lsp\`). ` +
         `Set \`thepia.lsp.serverPath\` to your thepiad binary. (${err})`,
     );
   }
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+  // Language-agnostic, lazy start: begin the moment a file we lint is open — matched by PATH, not by the
+  // status-bar languageId — so a re-typed (foreign-language) file still triggers us.
+  const maybeStart = (doc: vscode.TextDocument) => {
+    if (!started && isLintFile(doc)) void startClient(context);
+  };
+  vscode.workspace.textDocuments.forEach(maybeStart);
+  if (vscode.window.activeTextEditor) maybeStart(vscode.window.activeTextEditor.document);
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(maybeStart));
 }
 
 export async function deactivate(): Promise<void> {
