@@ -85,9 +85,6 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   status.command = "thepia.lsp.showOutput";
   status.show();
   context.subscriptions.push(status);
-  context.subscriptions.push(
-    vscode.commands.registerCommand("thepia.lsp.showOutput", () => client?.outputChannel.show()),
-  );
 
   client = makeClient(command);
   client.onDidChangeState((e) => {
@@ -113,6 +110,18 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  // Commands are registered up-front (not only after the server starts) so the editor-title "Analyze
+  // with Thepia" button works even before the server has lazily started.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("thepia.lsp.showOutput", () => client?.outputChannel.show()),
+    vscode.commands.registerCommand("thepia.lsp.analyze", async () => {
+      // Our analysis is continuous (we re-lint on every edit); this button guarantees the server is
+      // running and surfaces the findings. It also starts us on demand on a file we would lint.
+      if (!started) await startClient(context);
+      await vscode.commands.executeCommand("workbench.actions.view.problems");
+    }),
+  );
+
   // Language-agnostic, lazy start: begin the moment a file we lint is open — matched by PATH, not by the
   // status-bar languageId — so a re-typed (foreign-language) file still triggers us.
   const maybeStart = (doc: vscode.TextDocument) => {

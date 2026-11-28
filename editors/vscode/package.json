@@ -2,7 +2,7 @@
   "name": "thepia-agent-config",
   "displayName": "Thepia Agent Config",
   "description": "Live diagnostics for SKILL.md and agent-definition files, served by the thepiad language server.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "thepia",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://thepia.com",
@@ -62,6 +62,28 @@
           "description": "Trace the JSON-RPC traffic between VS Code and the thepiad language server."
         }
       }
+    },
+    "commands": [
+      {
+        "command": "thepia.lsp.analyze",
+        "title": "Analyze with Thepia",
+        "category": "Thepia",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "thepia.lsp.showOutput",
+        "title": "Show Language Server Output",
+        "category": "Thepia"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "thepia.lsp.analyze",
+          "group": "navigation",
+          "when": "resourceFilename == SKILL.md || resourcePath =~ /[\\\\/]\\.claude[\\\\/]agents[\\\\/]/"
+        }
+      ]
     }
   },
   "scripts": {
