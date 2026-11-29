@@ -11,6 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::path::Path;
+
 /// `thepiad --version` must print the version and exit 0, promptly. `main()` checks `--version`
 /// first and only `println!`s, so a hang or empty output means the binary does not match the source.
 #[test]
@@ -101,4 +104,127 @@ fn thepiad_lsp_answers_initialize() {
         s.contains("\"id\":1") || s.contains("capabilities"),
         "expected the initialize result, got: {s:?}"
     );
+}
+
+// ---- daemon lifecycle: start / restart / stop against the real binary ----
+
+/// Spawn the real `thepiad` daemon listening on `sock` (stdio silenced). It runs foreground (no
+/// self-daemonize), so the returned child IS the daemon and can be waited on / reaped.
+#[cfg(unix)]
+fn spawn_daemon(sock: &Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_thepiad"))
+        .arg("--socket")
+        .arg(sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn thepiad daemon")
+}
+
+/// Send one framed JSON request (4-byte big-endian length + body) to the control socket and return the
+/// framed reply as a string. `None` if it cannot connect or read a reply.
+#[cfg(unix)]
+fn send_recv(sock: &Path, req: &str) -> Option<String> {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(sock).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let body = req.as_bytes();
+    s.write_all(&(body.len() as u32).to_be_bytes()).ok()?;
+    s.write_all(body).ok()?;
+    s.flush().ok()?;
+    let mut len_buf = [0u8; 4];
+    s.read_exact(&mut len_buf).ok()?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut resp = vec![0u8; len];
+    s.read_exact(&mut resp).ok()?;
+    String::from_utf8(resp).ok()
+}
+
+/// Poll until the socket is connectable (`up = true`) or no longer connectable (`up = false`), up to ~5s.
+#[cfg(unix)]
+fn wait_socket(sock: &Path, up: bool) -> bool {
+    use std::os::unix::net::UnixStream;
+    for _ in 0..100 {
+        if UnixStream::connect(sock).is_ok() == up {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    UnixStream::connect(sock).is_ok() == up
+}
+
+/// The full lifecycle on the shipped binary: START (listens, reports its version + build-id over
+/// `status`, writes the singleton pidfile), a second start is REFUSED by the singleton, RESTART (the
+/// `shutdown` edge stops it, then a fresh start serves again), and STOP (graceful shutdown releases the
+/// socket and removes the pidfile). This is the daemon analogue of `the doctor daemon start/restart/stop`.
+#[cfg(unix)]
+#[test]
+fn thepiad_daemon_starts_restarts_and_stops() {
+    let dir = std::env::temp_dir().join(format!("thepiad-lifecycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("thepiad.sock");
+    let pidf = dir.join("thepiad.pid"); // pid_path() = sock.with_extension("pid")
+
+    // ---- START ----
+    let mut d1 = spawn_daemon(&sock);
+    assert!(wait_socket(&sock, true), "daemon started and is listening");
+    let status = send_recv(&sock, r#"{"op":"status"}"#).expect("status reply");
+    assert!(
+        status.contains("\"name\":\"thepiad\""),
+        "status names thepiad: {status}"
+    );
+    assert!(
+        status.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))),
+        "status reports the crate version: {status}"
+    );
+    assert!(
+        status.contains("build_id"),
+        "status carries a build id: {status}"
+    );
+    assert!(pidf.exists(), "singleton pidfile written on start");
+
+    // ---- SINGLETON: a second start on the same socket is refused, first keeps serving ----
+    let second = Command::new(env!("CARGO_BIN_EXE_thepiad"))
+        .arg("--socket")
+        .arg(&sock)
+        .output()
+        .expect("spawn second thepiad");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("already running"),
+        "second instance refused by the singleton: {stderr:?}"
+    );
+    assert!(
+        send_recv(&sock, r#"{"op":"status"}"#).is_some(),
+        "the first daemon still serves after the refused second start"
+    );
+
+    // ---- RESTART (graceful stop of the old, then a fresh start, as `restart` does) ----
+    let ack = send_recv(&sock, r#"{"op":"shutdown"}"#).expect("shutdown ack");
+    assert!(
+        ack.contains("shutting down"),
+        "shutdown acknowledged: {ack}"
+    );
+    assert!(wait_socket(&sock, false), "old daemon released the socket");
+    let _ = d1.wait(); // reap the exited daemon
+
+    let mut d2 = spawn_daemon(&sock);
+    assert!(
+        wait_socket(&sock, true),
+        "daemon restarted and is listening again"
+    );
+    let status2 = send_recv(&sock, r#"{"op":"status"}"#).expect("status after restart");
+    assert!(
+        status2.contains("\"name\":\"thepiad\""),
+        "restarted daemon answers status: {status2}"
+    );
+
+    // ---- STOP ----
+    let _ = send_recv(&sock, r#"{"op":"shutdown"}"#);
+    assert!(wait_socket(&sock, false), "daemon stopped on shutdown");
+    let _ = d2.wait();
+    assert!(!pidf.exists(), "singleton pidfile removed on graceful stop");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
