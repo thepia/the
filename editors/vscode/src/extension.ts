@@ -1,4 +1,4 @@
-// The Thepia Agent Config VS Code extension (WORK-0046 #6, ST-13).
+// The Thepia Personal Flows VS Code extension (WORK-0046 #6, ST-13).
 //
 // A thin LSP client: it spawns `thepiad --lsp` over stdio and routes SKILL.md and agent-definition
 // files to it, so the-skills / the-agents lint findings show up as live editor diagnostics. All the
@@ -29,7 +29,7 @@ let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
 let started = false;
 
-// A dedicated, timestamped log channel ("Thepia Agent Config" in the Output panel), so the extension's
+// A dedicated, timestamped log channel ("Thepia Personal Flows" in the Output panel), so the extension's
 // lifecycle is visible (ED4 server transparency): binary resolution, server start/ready/fail, re-lints,
 // and findings summaries. It is also the language client's own channel, so LSP trace lands here too. This
 // is logging, not lint logic (POL-07): it reports what the thin client does, it computes no findings.
@@ -74,8 +74,8 @@ function makeClient(command: string): LanguageClient {
   };
 
   return new LanguageClient(
-    "thepiaAgentConfig",
-    "Thepia Agent Config",
+    "thepiaAgentFlows",
+    "Thepia Personal Flows",
     serverOptions,
     clientOptions,
   );
@@ -229,7 +229,7 @@ function updateStatusBar(): void {
 function ensureStatusBar(context: vscode.ExtensionContext): void {
   if (status) return;
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  status.name = "Thepia Agent Config";
+  status.name = "Thepia Personal Flows";
   status.command = "thepia.lsp.menu";
   context.subscriptions.push(status);
   updateStatusBar();
@@ -275,7 +275,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     updateStatusBar();
     log?.error(`Could not start the language server (\`${command} --lsp\`): ${err}`);
     vscode.window.showErrorMessage(
-      `Thepia Agent Config: could not start the language server (\`${command} --lsp\`). ` +
+      `Thepia Personal Flows: could not start the language server (\`${command} --lsp\`). ` +
         `Set \`thepia.lsp.serverPath\` to your thepiad binary. (${err})`,
     );
   }
@@ -298,7 +298,7 @@ async function relint(context: vscode.ExtensionContext): Promise<void> {
   } catch (err) {
     serverState = "error";
     updateStatusBar();
-    vscode.window.showErrorMessage(`Thepia Agent Config: re-lint failed. (${err})`);
+    vscode.window.showErrorMessage(`Thepia Personal Flows: re-lint failed. (${err})`);
   }
 }
 
@@ -334,7 +334,7 @@ async function showMenu(context: vscode.ExtensionContext): Promise<void> {
     },
   ];
   const picked = await vscode.window.showQuickPick(items, {
-    title: "Thepia Agent Config",
+    title: "Thepia Personal Flows",
     placeHolder: serverState === "running" ? (total > 0 ? summaryLine(f) : "no issues in the workspace") : `server ${serverState}`,
   });
   await picked?.run();
@@ -342,9 +342,9 @@ async function showMenu(context: vscode.ExtensionContext): Promise<void> {
 
 export function activate(context: vscode.ExtensionContext): void {
   // Create the log channel first so every later step (status bar, resolution, start) can report to it.
-  log = vscode.window.createOutputChannel("Thepia Agent Config", { log: true });
+  log = vscode.window.createOutputChannel("Thepia Personal Flows", { log: true });
   context.subscriptions.push(log);
-  log.info("Thepia Agent Config extension activated.");
+  log.info("Thepia Personal Flows extension activated.");
 
   // Presence is visible immediately, before any server start, so "is it even running?" is answerable.
   ensureStatusBar(context);

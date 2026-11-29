@@ -1,4 +1,6 @@
-# Thepia Agent Config (VS Code)
+# Thepia Personal Flows (VS Code)
+
+Looking after the data and work flowing through your Personal Devices.
 
 Live diagnostics for **`SKILL.md`** and **agent-definition** files, inline in VS Code.
 
