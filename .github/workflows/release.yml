@@ -20,8 +20,9 @@ on:
         default: false
         type: boolean
 
+# Read-only by default; only the `publish` job (git tag + GitHub Release) opts into contents: write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
@@ -35,8 +36,9 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check if Cargo.toml version is already tagged and released
@@ -99,9 +101,11 @@ jobs:
     if: needs.check.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
+        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
       - name: Point sccache at Bunny S3
         shell: bash
         env:
@@ -156,10 +160,12 @@ jobs:
             linker: aarch64-linux-gnu-gcc
             cc_pkg: gcc-aarch64-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
+        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
       - name: Point sccache at Bunny S3
         shell: bash
         env:
@@ -204,9 +210,14 @@ jobs:
           "target/${{ matrix.target }}/release/the" skills list
 
       - name: Package archive and SHA-256
+        # Bind to env, don't interpolate ${{ }} into the shell: version derives from the PR's Cargo.toml
+        # and must not be able to expand into executable code (zizmor template-injection).
+        env:
+          VER: ${{ needs.check.outputs.version }}
+          TARGET: ${{ matrix.target }}
         run: |
-          ver="${{ needs.check.outputs.version }}"
-          target="${{ matrix.target }}"
+          ver="$VER"
+          target="$TARGET"
           stage="thepia-v${ver}-${target}"
           mkdir -p "dist/${stage}"
           cp "target/${target}/release/thepia" "dist/${stage}/thepia"
@@ -218,7 +229,7 @@ jobs:
           (cd dist && shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256")
 
       - name: Upload archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: archive-${{ matrix.target }}
           path: |
@@ -226,7 +237,7 @@ jobs:
             dist/*.tar.gz.sha256
 
       - name: Upload raw binary for the npm channel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npmbin-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/thepia
@@ -242,9 +253,11 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
 
       - name: Verify Nix flake check and release build
         run: |
@@ -262,15 +275,17 @@ jobs:
     if: needs.check.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
       - name: Download raw binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: npmbin-*
           path: npm-binaries
@@ -302,10 +317,12 @@ jobs:
     if: needs.check.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: archive-*
           path: dist
@@ -348,7 +365,7 @@ jobs:
           PY
 
       - name: Upload complete release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-bundle-${{ needs.check.outputs.tag }}
           path: |
@@ -363,15 +380,19 @@ jobs:
     needs: [check, gate, build, nix, package]
     if: needs.check.outputs.should_run == 'true' && needs.check.outputs.dry_run == 'false'
     runs-on: ubuntu-latest
+    # The only job that writes: it pushes the version tag and creates the GitHub Release.
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      # persist-credentials stays on (default): this job pushes the tag with the checkout token.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 # zizmor: ignore[artipacked]
         with:
           fetch-depth: 0
 
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-bundle-${{ needs.check.outputs.tag }}
           path: dist
@@ -394,7 +415,8 @@ jobs:
           git push origin "refs/tags/${TAG}"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        # Deliberate: the action handles multi-file upload + generated notes; kept over a gh-release script.
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2 # zizmor: ignore[superfluous-actions]
         with:
           tag_name: ${{ needs.check.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -422,13 +444,14 @@ jobs:
     env:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          persist-credentials: false
           ref: ${{ needs.check.outputs.tag }}
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
 
-      - uses: cachix/cachix-action@v15
+      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         if: env.CACHIX_AUTH_TOKEN != ''
         with:
           name: ${{ vars.CACHIX_CACHE }}
