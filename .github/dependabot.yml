@@ -1,8 +1,10 @@
 # Dependency update automation. Keeps Cargo deps and the SHA-pinned GitHub Actions current so the
 # pins in ci.yml / release.yml don't rot. Grouped + weekly to keep PR noise low:
-#   - all minor/patch version bumps collate into ONE PR per ecosystem,
-#   - security fixes collate into ONE PR per ecosystem (otherwise they open individually),
-#   - each MAJOR bump still opens its own PR (breaking, reviewed alone, can't block the safe batch).
+#   - github-actions: EVERY bump (minor, patch, AND major) collates into ONE PR. Action version pins
+#     are low-risk and numerous, so they must never arrive as individual PRs (policy: dependabot.md).
+#   - cargo: minor/patch version bumps collate into ONE PR; each MAJOR opens its own PR (breaking code
+#     dependency, reviewed alone, must not block the safe batch).
+#   - security fixes collate into ONE PR per ecosystem (otherwise they open individually).
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -29,9 +31,11 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      # All actions, ALL update-types (major included) -> one PR. Do not add
+      # `update-types: [minor, patch]` here: that splits every major action bump into its own PR.
       actions-version-updates:
         applies-to: version-updates
-        update-types: [minor, patch]
+        patterns: ["*"]
       actions-security:
         applies-to: security-updates
         patterns: ["*"]
