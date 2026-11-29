@@ -48,10 +48,7 @@ pub async fn run() {
     // 2) Control-socket ping round-trip (connect + send + recv through the edge registry).
     let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
     let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
-    let core = Core {
-        echo: echo.clone(),
-        ticker: ticker.clone(),
-    };
+    let core = Core::new(echo.clone(), ticker.clone());
     let path = std::env::temp_dir().join(format!("thepiad-perf-{}.sock", std::process::id()));
     let listener = socket::bind(&path).await.expect("bind");
     let (sd_tx, sd_rx) = watch::channel(false);

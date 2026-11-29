@@ -15,7 +15,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-the-output = { path = "../the-output", version = "0.4.0" }
+the-output = { path = "../the-output", version = "0.5.0" }
 clap.workspace = true
 # ~/.thepia/config.toml, edited in place (comments/formatting preserved) to record enabled subjects.
 toml_edit.workspace = true

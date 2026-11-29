@@ -38,12 +38,12 @@ impl Server {
         let path = temp_sock(tag);
         let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
         let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
-        let core = Core {
-            echo: echo.clone(),
-            ticker: ticker.clone(),
-        };
-        let listener = socket::bind(&path).await.expect("bind");
         let (sd_tx, sd_rx) = watch::channel(false);
+        // Wire the core's shutdown signal to the same channel serve() watches, so the `shutdown` edge
+        // actually stops this server (as it does in the real daemon).
+        let mut core = Core::new(echo.clone(), ticker.clone());
+        core.shutdown = sd_tx.clone();
+        let listener = socket::bind(&path).await.expect("bind");
         let handle = tokio::spawn(socket::serve(listener, core, Arc::new(registry), sd_rx));
         Server {
             path,
@@ -103,11 +103,65 @@ async fn tail_streams_an_emitted_note() {
     srv.stop().await;
 }
 
+#[tokio::test]
+async fn status_edge_reports_identity_and_children_is_empty() {
+    let srv = Server::start("status").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"status"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(resp.get("name").and_then(|v| v.as_str()), Some("thepiad"));
+    assert!(resp.get("build_id").is_some(), "status carries a build id");
+    assert!(
+        resp.get("pid").and_then(|v| v.as_u64()).is_some(),
+        "status carries the pid"
+    );
+
+    let mut c2 = Conn::connect(&srv.path).await.expect("connect");
+    c2.send(&json!({"op":"children"})).await.expect("send");
+    let resp2 = c2.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp2
+            .get("children")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(0),
+        "no children launched by default"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_edge_acknowledges_and_stops_the_server() {
+    let srv = Server::start("shutdown").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"shutdown"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp.get("ok").and_then(|v| v.as_str()),
+        Some("shutting down")
+    );
+    // The edge fired the daemon's shutdown signal: the server task must now finish on its own.
+    tokio::time::timeout(std::time::Duration::from_secs(5), srv.handle)
+        .await
+        .expect("server stops after the shutdown edge")
+        .expect("server task joins");
+    let _ = std::fs::remove_file(&srv.path);
+    srv.echo.stop(None);
+    srv.ticker.stop(None);
+}
+
 #[test]
-fn builtin_edge_ops_are_ping_emit_subscribe() {
+fn builtin_edge_ops_are_the_expected_set() {
     assert_eq!(
         EdgeRegistry::with_builtins().ops(),
-        vec!["ping", "emit", "subscribe"]
+        vec![
+            "ping",
+            "emit",
+            "subscribe",
+            "status",
+            "shutdown",
+            "children"
+        ]
     );
 }
 

@@ -17,24 +17,69 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ractor::ActorRef;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
+use crate::launch::LaunchManager;
 
 /// Largest control-socket frame accepted (1 MiB). Rejected before allocation.
 pub const MAX_FRAME: usize = 1 << 20;
 
-/// The actor refs the socket edges route onto.
+/// The daemon's own identity, reported by the `status` edge (and compared build-id vs on-disk for
+/// `ensure-fresh`, ADR-0008).
+#[derive(Clone)]
+pub struct DaemonInfo {
+    pub name: String,
+    pub version: String,
+    pub build_id: String,
+}
+
+impl DaemonInfo {
+    /// Detect this running daemon's identity: `thepiad`, its crate version, and its binary build-id.
+    pub fn detect() -> Self {
+        Self {
+            name: "thepiad".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: crate::build::current_exe_id(),
+        }
+    }
+}
+
+/// The actor refs the socket edges route onto, plus the daemon's lifecycle context: its identity (for
+/// `status`), a shutdown signal (so the `shutdown` edge can request a graceful stop), and the launcher
+/// registry (thepiad's supervisor role, for the `children` edge and shutdown ordering).
 #[derive(Clone)]
 pub struct Core {
     pub echo: ActorRef<EchoMsg>,
     pub ticker: ActorRef<TickerMsg>,
+    pub info: Arc<DaemonInfo>,
+    pub started: Instant,
+    pub shutdown: watch::Sender<bool>,
+    pub launches: Arc<Mutex<LaunchManager>>,
+}
+
+impl Core {
+    /// The actor refs with a **default** lifecycle context (a self-contained shutdown channel, detected
+    /// identity, empty launcher). For tests / perf / conformance that route edges but do not drive the
+    /// real lifecycle; the daemon overrides `shutdown` / `launches` with the ones it owns.
+    pub fn new(echo: ActorRef<EchoMsg>, ticker: ActorRef<TickerMsg>) -> Self {
+        let (shutdown, _rx) = watch::channel(false);
+        Self {
+            echo,
+            ticker,
+            info: Arc::new(DaemonInfo::detect()),
+            started: Instant::now(),
+            shutdown,
+            launches: Arc::new(Mutex::new(LaunchManager::new())),
+        }
+    }
 }
 
 fn to_io<E: std::fmt::Display>(e: E) -> io::Error {
@@ -108,12 +153,16 @@ pub struct EdgeRegistry {
 }
 
 impl EdgeRegistry {
-    /// The builtin edges: `ping`, `emit`, `subscribe`.
+    /// The builtin edges: `ping`, `emit`, `subscribe`, plus the lifecycle edges `status`, `shutdown`,
+    /// `children`.
     pub fn with_builtins() -> Self {
         let mut r = Self { edges: Vec::new() };
         r.register(Box::new(PingEdge));
         r.register(Box::new(EmitEdge));
         r.register(Box::new(SubscribeEdge));
+        r.register(Box::new(StatusEdge));
+        r.register(Box::new(ShutdownEdge));
+        r.register(Box::new(ChildrenEdge));
         r
     }
 
@@ -164,6 +213,75 @@ impl Edge for EmitEdge {
             let msg = ctx.arg("msg").to_string();
             ractor::call!(ctx.core.ticker, TickerMsg::Emit, msg).map_err(to_io)?;
             ctx.reply(&json!({ "ok": "emitted" })).await
+        })
+    }
+}
+
+/// `status`: the daemon's identity + liveness (name, version, build-id, pid, uptime). The build-id
+/// lets a caller compare the resident daemon against the on-disk binary for `ensure-fresh` (ADR-0008).
+struct StatusEdge;
+impl Edge for StatusEdge {
+    fn op(&self) -> &'static str {
+        "status"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let info = ctx.core.info.clone();
+            let uptime = ctx.core.started.elapsed().as_secs();
+            ctx.reply(&json!({
+                "name": info.name,
+                "version": info.version,
+                "build_id": info.build_id,
+                "pid": std::process::id(),
+                "uptime_secs": uptime,
+            }))
+            .await
+        })
+    }
+}
+
+/// `shutdown`: request a graceful stop. Fires the daemon's shutdown signal (which stops owned child
+/// daemons, drains the server, and releases the socket + singleton), then acknowledges. The daemon
+/// analogue of `cli`'s control-socket `Shutdown` (the never-hard-kill path, daemon-lifecycle rule).
+struct ShutdownEdge;
+impl Edge for ShutdownEdge {
+    fn op(&self) -> &'static str {
+        "shutdown"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            // Acknowledge first (the server loop will stop accepting once the signal propagates).
+            ctx.reply(&json!({ "ok": "shutting down" })).await?;
+            let _ = ctx.core.shutdown.send(true);
+            Ok(())
+        })
+    }
+}
+
+/// `children`: the daemons thepiad has started, with their relationship (sibling / child / fork),
+/// pid, and liveness. thepiad's supervisor role, made observable.
+struct ChildrenEdge;
+impl Edge for ChildrenEdge {
+    fn op(&self) -> &'static str {
+        "children"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let mgr = ctx.core.launches.lock().await;
+            let children: Vec<Value> = mgr
+                .launched()
+                .iter()
+                .map(|l| {
+                    json!({
+                        "name": l.name,
+                        "pid": l.pid,
+                        "relationship": format!("{:?}", l.relationship).to_lowercase(),
+                        "alive": l.alive(),
+                    })
+                })
+                .collect();
+            drop(mgr);
+            ctx.reply(&json!({ "children": children })).await
         })
     }
 }

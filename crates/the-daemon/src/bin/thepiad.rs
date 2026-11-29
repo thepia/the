@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ractor::Actor;
-use the_daemon::socket::{self, Core, EdgeRegistry};
+use the_daemon::launch::LaunchManager;
+use the_daemon::socket::{self, Core, DaemonInfo, EdgeRegistry};
 use the_daemon::{Echo, Ticker};
 use tokio::sync::watch;
 
@@ -21,6 +22,12 @@ fn socket_path() -> PathBuf {
         return PathBuf::from(p);
     }
     std::env::temp_dir().join("thepiad.sock")
+}
+
+/// The single-instance pidfile, beside the control socket (`thepiad.sock` -> `thepiad.pid`). Robust to
+/// a moved socket path: the pidfile is the independent guard against an orphaned daemon.
+fn pid_path() -> PathBuf {
+    socket_path().with_extension("pid")
 }
 
 async fn wait_for_shutdown() {
@@ -43,9 +50,18 @@ async fn run_daemon() {
 
     let (echo, _eh) = Actor::spawn(None, Echo, ()).await.expect("spawn echo");
     let (ticker, _th) = Actor::spawn(None, Ticker, ()).await.expect("spawn ticker");
+
+    // The daemon's lifecycle context: a shutdown signal the `shutdown` edge can fire, and the launcher
+    // registry (thepiad's supervisor role) shared between the `children` edge and the shutdown path.
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let launches = Arc::new(tokio::sync::Mutex::new(LaunchManager::new()));
     let core = Core {
         echo: echo.clone(),
         ticker: ticker.clone(),
+        info: Arc::new(DaemonInfo::detect()),
+        started: std::time::Instant::now(),
+        shutdown: sd_tx.clone(),
+        launches: launches.clone(),
     };
 
     let listener = match socket::bind(&path).await {
@@ -57,14 +73,19 @@ async fn run_daemon() {
     };
     eprintln!("thepiad: listening on {}", path.display());
 
-    let (sd_tx, sd_rx) = watch::channel(false);
     let registry = Arc::new(EdgeRegistry::with_builtins());
     let server = tokio::spawn(socket::serve(listener, core, registry, sd_rx));
 
-    wait_for_shutdown().await;
+    // Stop on a signal (SIGINT/SIGTERM) OR an edge-requested `shutdown` (which sets the same signal).
+    let mut edge_shutdown = sd_tx.subscribe();
+    tokio::select! {
+        _ = wait_for_shutdown() => { let _ = sd_tx.send(true); }
+        _ = edge_shutdown.changed() => {}
+    }
 
     eprintln!("thepiad: shutting down");
-    let _ = sd_tx.send(true);
+    // Supervisor role: gracefully stop the daemons thepiad OWNS (children/forks) first; siblings stay.
+    launches.lock().await.stop_owned();
     let _ = server.await;
     echo.stop(None);
     ticker.stop(None);
@@ -135,6 +156,21 @@ fn main() {
         eprintln!("thepiad: unrecognized argument `{bad}`\n\n{USAGE}");
         std::process::exit(2);
     }
+
+    // Single-instance guard (held for the process lifetime; the pidfile is removed on drop). Robust to
+    // a moved socket path, unlike the socket-bind check. Only the resident daemon acquires it: the
+    // `--lsp` worker and the version/help/conformance paths above return before here.
+    let _singleton = match the_daemon::singleton::acquire(&pid_path()) {
+        Ok(the_daemon::singleton::Acquire::Acquired(g)) => Some(g),
+        Ok(the_daemon::singleton::Acquire::Held(pid)) => {
+            eprintln!("thepiad: already running (pid {pid}); use `the doctor daemon restart`");
+            return;
+        }
+        Err(e) => {
+            eprintln!("thepiad: singleton lock unavailable ({e}); proceeding without it");
+            None
+        }
+    };
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     rt.block_on(run_daemon());

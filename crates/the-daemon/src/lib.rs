@@ -13,11 +13,15 @@
 
 pub mod actors;
 pub mod ahp;
+pub mod build;
+pub mod launch;
 pub mod lsp;
+pub mod singleton;
 pub mod socket;
 pub mod watchdog;
 
-pub use socket::Core;
+pub use launch::{LaunchManager, Launched, Relationship};
+pub use socket::{Core, DaemonInfo};
 pub use watchdog::StallMonitor;
 
 /// Conformance self-report (WORK-0047), compiled only behind the `conformance` cargo feature.
