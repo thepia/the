@@ -38,6 +38,14 @@ impl Finding {
         }
     }
 
+    /// Locate the finding at a frontmatter key's `line`/`col` (both optional, so a finding about a
+    /// missing field or whole-file issue stays unlocated and the editor does not mis-squiggle line 0).
+    fn at(mut self, line: Option<usize>, col: Option<usize>) -> Self {
+        self.line = line;
+        self.col = col;
+        self
+    }
+
     pub fn is_error(&self) -> bool {
         matches!(
             rules::rule(self.code).map(|r| r.severity),
@@ -100,7 +108,9 @@ pub fn lint(
                 "the YAML frontmatter does not parse".to_owned(),
             )
         };
-        out.push(Finding::new(code, message));
+        // Preserve the parser's own error location (the YAML `line:col`) so the editor squiggles where
+        // the frontmatter breaks, not the top of the file. `no-frontmatter` carries no line (whole file).
+        out.push(Finding::new(code, message).at(p.line, p.col));
         return out;
     }
 
@@ -116,43 +126,52 @@ pub fn lint(
 }
 
 fn check_name(parsed: &Parsed, file_stem: &str, out: &mut Vec<Finding>) {
+    let line = parsed.field_line("name");
     match parsed.str_field("name").map(str::trim) {
         None | Some("") => {
-            out.push(Finding::new(
-                "agent-name-missing",
-                "no `name:` in the frontmatter",
-            ));
+            out.push(
+                Finding::new("agent-name-missing", "no `name:` in the frontmatter").at(line, None),
+            );
         }
         Some(name) if !name_format_ok(name) => {
-            out.push(Finding::new(
-                "agent-name-invalid",
-                format!("`{name}` is not 1-64 lowercase letters, digits and single hyphens"),
-            ));
+            out.push(
+                Finding::new(
+                    "agent-name-invalid",
+                    format!("`{name}` is not 1-64 lowercase letters, digits and single hyphens"),
+                )
+                .at(line, None),
+            );
         }
         Some(name) if name != file_stem => {
-            out.push(Finding::new(
-                "agent-name-mismatch",
-                format!("`name: {name}` differs from the file name `{file_stem}`"),
-            ));
+            out.push(
+                Finding::new(
+                    "agent-name-mismatch",
+                    format!("`name: {name}` differs from the file name `{file_stem}`"),
+                )
+                .at(line, None),
+            );
         }
         Some(_) => {}
     }
 }
 
 fn check_description(parsed: &Parsed, out: &mut Vec<Finding>) {
+    let line = parsed.field_line("description");
     let Some(desc) = parsed.str_field("description").map(str::trim) else {
         // A non-string description is caught here as missing too (routing still cannot use it).
-        out.push(Finding::new(
-            "agent-description-missing",
-            "no `description:` string in the frontmatter",
-        ));
+        out.push(
+            Finding::new(
+                "agent-description-missing",
+                "no `description:` string in the frontmatter",
+            )
+            .at(line, None),
+        );
         return;
     };
     if desc.is_empty() {
-        out.push(Finding::new(
-            "agent-description-missing",
-            "the `description:` is empty",
-        ));
+        out.push(
+            Finding::new("agent-description-missing", "the `description:` is empty").at(line, None),
+        );
         return;
     }
     let words = desc
@@ -160,17 +179,23 @@ fn check_description(parsed: &Parsed, out: &mut Vec<Finding>) {
         .filter(|w| w.chars().any(char::is_alphanumeric))
         .count();
     if desc.chars().count() < DESCRIPTION_TERSE_MAX && words < DESCRIPTION_MIN_WORDS {
-        out.push(Finding::new(
-            "agent-description-terse",
-            format!("the description is only {words} word(s): `{desc}`"),
-        ));
+        out.push(
+            Finding::new(
+                "agent-description-terse",
+                format!("the description is only {words} word(s): `{desc}`"),
+            )
+            .at(line, None),
+        );
     }
     let lower = desc.to_lowercase();
     if let Some(phrase) = VAGUE_PHRASES.iter().find(|p| lower.contains(**p)) {
-        out.push(Finding::new(
-            "agent-description-vague",
-            format!("the description leans on the generic phrase `{phrase}`"),
-        ));
+        out.push(
+            Finding::new(
+                "agent-description-vague",
+                format!("the description leans on the generic phrase `{phrase}`"),
+            )
+            .at(line, None),
+        );
     }
 }
 
@@ -183,25 +208,35 @@ fn check_description(parsed: &Parsed, out: &mut Vec<Finding>) {
 fn check_fields(parsed: &Parsed, is_plugin: bool, out: &mut Vec<Finding>) {
     use keys::ValueCheck::{Ignored, PluginIgnored};
     for (key, val) in &parsed.frontmatter {
+        let line = parsed.field_line(key);
         match keys::prop(key) {
-            None => out.push(Finding::new(
-                "agent-unknown-key",
-                format!("`{key}` is not a known agent frontmatter key"),
-            )),
-            Some(prop) if matches!(prop.value, Ignored) => out.push(Finding::new(
-                "agent-ignored-field",
-                format!("`{key}` is declared but the subagent loader ignores it"),
-            )),
+            None => out.push(
+                Finding::new(
+                    "agent-unknown-key",
+                    format!("`{key}` is not a known agent frontmatter key"),
+                )
+                .at(line, None),
+            ),
+            Some(prop) if matches!(prop.value, Ignored) => out.push(
+                Finding::new(
+                    "agent-ignored-field",
+                    format!("`{key}` is declared but the subagent loader ignores it"),
+                )
+                .at(line, None),
+            ),
             Some(prop) if matches!(prop.value, PluginIgnored) => {
                 // Read on a local subagent (valid, silent); unsupported only in a plugin (ST-08).
                 if is_plugin {
-                    out.push(Finding::new(
-                        "agent-ignored-field",
-                        format!("`{key}` is not supported on a plugin subagent (it is read only on a local agent)"),
-                    ));
+                    out.push(
+                        Finding::new(
+                            "agent-ignored-field",
+                            format!("`{key}` is not supported on a plugin subagent (it is read only on a local agent)"),
+                        )
+                        .at(line, None),
+                    );
                 }
             }
-            Some(prop) => check_value(prop, key, val, out),
+            Some(prop) => check_value(prop, key, val, line, out),
         }
     }
 }
@@ -209,7 +244,13 @@ fn check_fields(parsed: &Parsed, is_plugin: bool, out: &mut Vec<Finding>) {
 /// Check one known key's value against its [`ValueCheck`](crate::keys::ValueCheck). Emits the key's
 /// `invalid_code` on failure; keys with no generic value check (name/description handled elsewhere,
 /// unconstrained, or deferred-enforcement) carry an empty code and never fire here.
-fn check_value(prop: &keys::KeyProp, key: &str, val: &Value, out: &mut Vec<Finding>) {
+fn check_value(
+    prop: &keys::KeyProp,
+    key: &str,
+    val: &Value,
+    line: Option<usize>,
+    out: &mut Vec<Finding>,
+) {
     use keys::ValueCheck::{
         AnyString, Bool, Closed, Ignored, Name, OpenString, PluginIgnored, PosInt, StringOrList,
         Text,
@@ -241,7 +282,7 @@ fn check_value(prop: &keys::KeyProp, key: &str, val: &Value, out: &mut Vec<Findi
         ),
     };
     if !ok && !prop.invalid_code.is_empty() {
-        out.push(Finding::new(prop.invalid_code, message));
+        out.push(Finding::new(prop.invalid_code, message).at(line, None));
     }
 }
 
@@ -332,6 +373,58 @@ mod tests {
     #[test]
     fn missing_frontmatter_short_circuits() {
         assert_eq!(codes("# just a body\n", "x"), ["agent-no-frontmatter"]);
+    }
+
+    #[test]
+    fn findings_point_at_their_frontmatter_line() {
+        // `effort` (line 4) has a value outside its closed set and `maxTurns` (line 5) is not a
+        // positive integer; each finding must point at its own key line, not default to line 0 and
+        // squiggle the opening `---` in the editor.
+        let text = "---\nname: demo\ndescription: a real sentence about what it does and when\neffort: turbo\nmaxTurns: nope\n---\n# Demo\n";
+        let parsed = parse(text);
+        let found = lint(
+            &parsed,
+            text,
+            "demo",
+            Path::new("/tmp"),
+            assistants::claude(),
+            false,
+        );
+        let line_of = |code: &str| found.iter().find(|f| f.code == code).and_then(|f| f.line);
+        assert_eq!(
+            line_of("agent-effort-invalid"),
+            Some(4),
+            "effort finding points at line 4"
+        );
+        assert_eq!(
+            line_of("agent-maxturns-invalid"),
+            Some(5),
+            "maxTurns finding points at line 5"
+        );
+    }
+
+    #[test]
+    fn invalid_frontmatter_carries_the_parser_location() {
+        // A YAML mapping-value error inside the frontmatter must surface the parser's own line, not 0.
+        let text = "---\nname: demo\ndescription: rule: nested colon breaks it\n---\n";
+        let parsed = parse(text);
+        let found = lint(
+            &parsed,
+            text,
+            "demo",
+            Path::new("/tmp"),
+            assistants::claude(),
+            false,
+        );
+        let f = found
+            .iter()
+            .find(|f| f.code == "agent-frontmatter-invalid")
+            .expect("invalid finding");
+        assert_eq!(
+            f.line,
+            Some(3),
+            "points at the YAML error line (3), not the top of the file"
+        );
     }
 
     #[test]

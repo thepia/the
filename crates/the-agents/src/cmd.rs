@@ -3,7 +3,7 @@
 //! routes to [`Agents`], runs [`Target::execute`], and renders the returned [`AgentsResults`].
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Command, FromArgMatches};
 use serde_json::json;
@@ -129,8 +129,8 @@ fn build_agents(args: AgentsArgs, h: Human) -> Result<Built, Diagnostic> {
         }
         Some(AgentsCmd::Show { name }) => build_show(&name, &args.search, args.beta),
         Some(AgentsCmd::Rules) => build_rules(),
-        Some(AgentsCmd::Lint { target, all }) => {
-            build_lint(target.as_deref(), &args.search, all, args.beta)
+        Some(AgentsCmd::Lint { target, all, fix }) => {
+            build_lint(target.as_deref(), &args.search, all, fix, args.beta)
         }
         None => build_list(&args.search, h, args.beta),
     }
@@ -281,6 +281,97 @@ fn no_agents_note() -> Diagnostic {
     Diagnostic::note("no-agents", "no agent definitions found")
         .cause("no `.claude/agents` directory held any `*.md` definitions in the searched scopes")
         .help("`--dir <PATH>` scans another directory or project for agent definitions")
+}
+
+/// One agent definition that `--fix` rewrote in place.
+struct Fixed {
+    name: String,
+    path: PathBuf,
+    /// 1-based line that was rewritten.
+    line: usize,
+    /// Short human description of the applied edit.
+    what: &'static str,
+}
+
+/// Apply the safe, deterministic fixes to each agent definition in place via the shared
+/// `the_skills::fix` primitive (agent frontmatter is parsed by the-skills, so the same quote-the-value
+/// edit the editor and `the skills lint --fix` use applies here). Reads and writes each file once; a
+/// read/write failure is collected as a warning and skipped. De-duplicates by path. Returns
+/// `(applied, warnings)`.
+fn apply_frontmatter_fixes(defs: &[&AgentDef]) -> (Vec<Fixed>, Vec<Diagnostic>) {
+    let mut applied = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for d in defs {
+        if !seen.insert(d.path.clone()) {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&d.path) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(fix_skip_note(&d.path, &format!("cannot read: {e}")));
+                continue;
+            }
+        };
+        let Some((new_text, line)) = the_skills::fix::fix_frontmatter(&text) else {
+            continue;
+        };
+        if let Err(e) = std::fs::write(&d.path, &new_text) {
+            warnings.push(fix_skip_note(&d.path, &format!("cannot write: {e}")));
+            continue;
+        }
+        applied.push(Fixed {
+            name: d.name.clone(),
+            path: d.path.clone(),
+            line,
+            what: "quoted the frontmatter value (invalid YAML)",
+        });
+    }
+    (applied, warnings)
+}
+
+/// The `--fix` summary table: one row per definition rewritten (stdout result).
+fn fixed_table(fixed: &[Fixed]) -> Table {
+    let mut t = Table::new(vec![
+        Column::new("name", "NAME"),
+        Column::new("line", "LINE"),
+        Column::new("fix", "FIX"),
+        Column::json_only("path"),
+    ]);
+    for f in fixed {
+        t.push(vec![
+            f.name.clone().into(),
+            f.line.to_string().into(),
+            Cell::toned(Tone::Ok, f.what),
+            f.path.clone().into(),
+        ]);
+    }
+    t
+}
+
+/// A one-line note summarising how many files `--fix` changed (stderr).
+fn fixed_summary_note(fixed: &[Fixed]) -> Diagnostic {
+    Diagnostic::note(
+        "fixed",
+        format!(
+            "applied {} safe fix(es); review the changes with git",
+            fixed.len()
+        ),
+    )
+    .help("`the agents lint` (without `--fix`) shows any issues that remain")
+}
+
+/// The `--fix` note when nothing was auto-fixable (stderr).
+fn no_autofix_note() -> Diagnostic {
+    Diagnostic::note("no-autofix", "no issues had a safe automatic fix")
+        .help("fix the remaining issues by hand; each finding states its fix")
+}
+
+/// A warning that one file could not be fixed (read/write error), so the run continued without it.
+fn fix_skip_note(path: &Path, why: &str) -> Diagnostic {
+    Diagnostic::warning("fix-skipped", format!("skipped `{}`", path.display()))
+        .cause(why.to_owned())
+        .help("check the file's permissions and that it still exists")
 }
 
 /// A definition's findings visible at the current beta setting (beta-staged rules hidden unless `--beta`).
@@ -570,6 +661,7 @@ fn build_lint(
     target: Option<&str>,
     search: &SearchArgs,
     all: bool,
+    fix: bool,
     beta: bool,
 ) -> Result<Built, Diagnostic> {
     // A path-like target is a scan root; a bare word is a name filter.
@@ -577,9 +669,10 @@ fn build_lint(
         Some(t) if is_path_like(t) => (with_root(search, PathBuf::from(t)), None),
         other => (search.clone(), other),
     };
-    let search = &search_owned;
-    let (defs, mut notices) = catalog(search)?;
-    let candidates = by_scope(&defs, search);
+    // Keep the caller's `search` untransformed for a post-fix re-lint (below); scan with `eff_search`.
+    let eff_search = &search_owned;
+    let (defs, mut notices) = catalog(eff_search)?;
+    let candidates = by_scope(&defs, eff_search);
     let defs: Vec<&AgentDef> = match name {
         Some(target) => {
             let matches: Vec<&AgentDef> = candidates
@@ -599,11 +692,29 @@ fn build_lint(
         notices.push(no_agents_note());
     }
 
+    // `--fix`: apply the safe, deterministic fixes in place (the same `the_skills::fix` primitive the
+    // editor and `the skills lint --fix` use), then re-lint the now-fixed files so the report is reality.
+    if fix {
+        let (fixed, mut fix_errs) = apply_frontmatter_fixes(&defs);
+        if fixed.is_empty() {
+            notices.push(no_autofix_note());
+        } else {
+            let mut built = build_lint(target, search, all, false, beta)?;
+            built.report = built.report.table("fixed", fixed_table(&fixed));
+            let mut n = vec![fixed_summary_note(&fixed)];
+            n.append(&mut fix_errs);
+            n.append(&mut built.notices);
+            built.notices = n;
+            return Ok(built);
+        }
+        notices.append(&mut fix_errs);
+    }
+
     let mut findings = collect_diagnostics(&defs, beta);
     // Cross-cutting reference check: resolve each agent's `skills:` against the real skill catalog.
     // Needs the catalog (not available per-definition at discovery), so it runs here, like the-skills'
     // corpus findings. Only built when some definition actually declares skills (no scan otherwise).
-    let skillref = skills_reference_diagnostics(&defs, search);
+    let skillref = skills_reference_diagnostics(&defs, eff_search);
     // The definition paths carrying a skills-reference warning, so the table STATUS reflects it.
     let skillref_paths: std::collections::HashSet<String> = skillref
         .iter()
@@ -615,7 +726,7 @@ fn build_lint(
     // (CLAUDE.md / AGENTS.md) in the same scopes. When narrowed to a single named agent, it does not
     // (the instruction files are not that agent's), keeping a named lint focused.
     let instr_files = if name.is_none() {
-        gather_instruction_files(search)
+        gather_instruction_files(eff_search)
     } else {
         Vec::new()
     };

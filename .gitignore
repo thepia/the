@@ -27,3 +27,6 @@ editors/vscode/*.vsix
 *.swp
 
 .claude/**/*-workspace
+
+# isolated no-sccache build output (just build-nocache)
+target-nocache/

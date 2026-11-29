@@ -174,7 +174,8 @@ fn build_skills(args: SkillsArgs, format: Format, h: Human) -> Result<Built, Dia
             target,
             all,
             advice,
-        }) => build_lint(target.as_deref(), &args.search, all, advice, args.beta),
+            fix,
+        }) => build_lint(target.as_deref(), &args.search, all, advice, fix, args.beta),
         None => {
             let form = if args.by_scope {
                 ListForm::ByScope
@@ -1164,6 +1165,7 @@ fn build_lint(
     search: &SearchArgs,
     all: bool,
     advice: bool,
+    fix: bool,
     beta: bool,
 ) -> Result<Built, Diagnostic> {
     // A path-like target (`.`, `./x`, `../p`, `/abs`) is a scan root (lint that directory/project); a
@@ -1172,9 +1174,11 @@ fn build_lint(
         Some(t) if is_path_like(t) => (with_root(search, PathBuf::from(t)), None),
         other => (search.clone(), other),
     };
-    let search = &search_owned;
-    let (cat, mut notices) = catalog(search, true)?;
-    let candidates = selected(&cat, search);
+    // Keep the caller's `search` untransformed for a post-fix re-lint (below); use `eff_search` here so a
+    // path-like target is not folded into the root twice on the recursive call.
+    let eff_search = &search_owned;
+    let (cat, mut notices) = catalog(eff_search, true)?;
+    let candidates = selected(&cat, eff_search);
     let skills: Vec<&Skill> = match name {
         Some(target) => {
             let matches: Vec<&Skill> = candidates
@@ -1198,6 +1202,24 @@ fn build_lint(
 
     if skills.is_empty() {
         notices.push(no_skills_note(&cat));
+    }
+
+    // `--fix`: apply the safe, deterministic fixes in place, then re-lint the now-fixed files (via a
+    // fresh scan of disk) so the reported state is reality, and attach a summary of what was changed.
+    if fix {
+        let (fixed, mut fix_errs) = apply_frontmatter_fixes(&skills);
+        if fixed.is_empty() {
+            notices.push(no_autofix_note());
+        } else {
+            let mut built = build_lint(target, search, all, advice, false, beta)?;
+            built.report = built.report.table("fixed", fixed_table(&fixed));
+            let mut n = vec![fixed_summary_note(&fixed)];
+            n.append(&mut fix_errs);
+            n.append(&mut built.notices);
+            built.notices = n;
+            return Ok(built);
+        }
+        notices.append(&mut fix_errs);
     }
 
     let mut findings = collect_diagnostics(&skills);
@@ -1377,6 +1399,96 @@ fn advice_table(advice: &[Advice]) -> Table {
         ]);
     }
     t
+}
+
+/// One SKILL.md that `--fix` rewrote in place.
+struct Fixed {
+    name: String,
+    path: PathBuf,
+    /// 1-based line that was rewritten.
+    line: usize,
+    /// Short human description of the applied edit.
+    what: &'static str,
+}
+
+/// Apply the safe, deterministic fixes to each skill's `SKILL.md` in place (the same lossless edits the
+/// editor offers as code actions). Reads and writes each file once; a read/write failure on one file is
+/// collected as a warning notice and skipped, never aborting the run. De-duplicates by path so a skill
+/// reached through several locations is fixed once. Returns `(applied, warnings)`.
+fn apply_frontmatter_fixes(skills: &[&Skill]) -> (Vec<Fixed>, Vec<Diagnostic>) {
+    let mut applied = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for s in skills {
+        if !seen.insert(s.path.clone()) {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&s.path) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(fix_skip_note(&s.path, &format!("cannot read: {e}")));
+                continue;
+            }
+        };
+        let Some((new_text, line)) = fix::fix_frontmatter(&text) else {
+            continue;
+        };
+        if let Err(e) = std::fs::write(&s.path, &new_text) {
+            warnings.push(fix_skip_note(&s.path, &format!("cannot write: {e}")));
+            continue;
+        }
+        applied.push(Fixed {
+            name: s.name.clone(),
+            path: s.path.clone(),
+            line,
+            what: "quoted the frontmatter value (invalid YAML)",
+        });
+    }
+    (applied, warnings)
+}
+
+/// The `--fix` summary table: one row per file rewritten (stdout result, like `--advice`).
+fn fixed_table(fixed: &[Fixed]) -> Table {
+    let mut t = Table::new(vec![
+        Column::new("name", "NAME"),
+        Column::new("line", "LINE"),
+        Column::new("fix", "FIX"),
+        Column::json_only("path"),
+    ]);
+    for f in fixed {
+        t.push(vec![
+            f.name.clone().into(),
+            f.line.to_string().into(),
+            Cell::toned(Tone::Ok, f.what),
+            f.path.clone().into(),
+        ]);
+    }
+    t
+}
+
+/// A one-line note summarising how many files `--fix` changed (stderr).
+fn fixed_summary_note(fixed: &[Fixed]) -> Diagnostic {
+    Diagnostic::note(
+        "fixed",
+        format!(
+            "applied {} safe fix(es); review the changes with git",
+            fixed.len()
+        ),
+    )
+    .help("`the skills lint` (without `--fix`) shows any issues that remain")
+}
+
+/// The `--fix` note when nothing was auto-fixable (stderr): honest that no safe edit applied.
+fn no_autofix_note() -> Diagnostic {
+    Diagnostic::note("no-autofix", "no issues had a safe automatic fix")
+        .help("run with `--advice` to see the recommended approach for each remaining issue")
+}
+
+/// A warning that one file could not be fixed (read/write error), so the run continued without it.
+fn fix_skip_note(path: &Path, why: &str) -> Diagnostic {
+    Diagnostic::warning("fix-skipped", format!("skipped `{}`", path.display()))
+        .cause(why.to_owned())
+        .help("check the file's permissions and that it still exists")
 }
 
 fn diagnostics_table(diags: &[Diagnostic]) -> Table {

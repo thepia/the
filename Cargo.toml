@@ -32,6 +32,10 @@ ractor = "0.15"
 # AHP host (WORK-0046 #2): WebSocket + JSON-RPC. `handshake` only (no TLS; local ws://), + stream combinators.
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+# Bounded filesystem watch for the agent-config language server (SPEC-0006 PERF5): native FSEvents on
+# macOS / inotify on Linux, used to re-lint ONLY the recognized config subtrees on change (never a
+# recursive watch on a workspace root). Default features pull the per-OS backend.
+notify = "8"
 
 [profile.release]
 lto = true

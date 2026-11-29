@@ -21,6 +21,18 @@ build-release:
     . scripts/sccache-env.sh
     cargo build --workspace --release
 
+# Debug build WITHOUT sccache, into an ISOLATED target dir (`target-nocache/`). Use when a
+# sccache-built binary misbehaves (e.g. a bad cached object producing a broken binary): this gives a
+# trustworthy binary built from fresh objects. It does NOT touch, use, wipe, or poison the shared
+# sccache cache, and it does NOT mix configs into the shared `target/` (which would corrupt it). See
+# .claude/rules/sccache-is-sacred.md. Example: `just build-nocache -p the-daemon --bin thepiad`.
+build-nocache *args="--workspace":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR="target-nocache" RUSTC_WRAPPER="" CARGO_INCREMENTAL=0
+    echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
+    cargo build {{args}}
+
 # Run `the` with arguments, e.g. `just run skills list`.
 run *args:
     #!/usr/bin/env bash

@@ -3,9 +3,8 @@ src/**
 tsconfig.json
 **/*.map
 **/*.ts
+# The extension is bundled (esbuild) into out/extension.js, so no node_modules
+# ship in the vsix. This removes the fragile per-dependency whitelist that
+# previously dropped a transitive dep (minimatch) and broke the installed
+# extension while source-loaded tests stayed green.
 node_modules/**
-!node_modules/vscode-languageclient/**
-!node_modules/vscode-languageserver-protocol/**
-!node_modules/vscode-languageserver-types/**
-!node_modules/vscode-jsonrpc/**
-!node_modules/semver/**

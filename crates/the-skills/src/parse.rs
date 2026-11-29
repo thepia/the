@@ -164,12 +164,46 @@ pub struct Parsed {
     /// Count of `\n` at the very end of the file (LF). Exactly 1 is well-formed;
     /// 0 (no final newline) or >1 (trailing blank lines) drives `trailing-newline`.
     pub trailing_newlines: usize,
+    /// 1-based `SKILL.md` line of each top-level frontmatter key (first occurrence), so a lint about a
+    /// field (`description`, `license`, …) points its diagnostic at that line instead of the top of the
+    /// file. Empty when there is no parseable frontmatter.
+    pub field_lines: std::collections::BTreeMap<String, usize>,
 }
 
 impl Parsed {
     pub fn str_field(&self, k: &str) -> Option<&str> {
         self.frontmatter.get(k).and_then(Value::as_str)
     }
+
+    /// The 1-based `SKILL.md` line where frontmatter key `k` is declared, if present.
+    pub fn field_line(&self, k: &str) -> Option<usize> {
+        self.field_lines.get(k).copied()
+    }
+}
+
+/// Map each top-level frontmatter key to its 1-based `SKILL.md` line. `yaml` is the frontmatter body
+/// (after the opening `---`), so its line `i` (0-based) maps to SKILL.md line `i + 2`. Only column-0
+/// `key:` lines are top-level keys; the first occurrence wins.
+fn scan_field_lines(yaml: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for (i, line) in yaml.lines().enumerate() {
+        if line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        out.entry(key.to_owned()).or_insert(i + 2);
+    }
+    out
 }
 
 /// Split SKILL.md into YAML frontmatter and Markdown body.
@@ -236,12 +270,23 @@ pub fn parse(text: &str) -> Parsed {
                     )
                     .at_line(line),
                 ),
-                None => invalid(format!(
-                    "invalid YAML at SKILL.md line {} column {}: {}",
-                    e.marker().line() + 1,
-                    e.marker().col() + 1,
-                    e.info()
-                )),
+                None => {
+                    // Point the diagnostic at the actual error location, not just in the message text,
+                    // so an editor squiggles line:col rather than defaulting to the top of the file.
+                    let line = e.marker().line() + 1;
+                    let col = e.marker().col() + 1;
+                    Some(
+                        Problem::new(
+                            "frontmatter-invalid",
+                            format!(
+                                "invalid YAML at SKILL.md line {line} column {col}: {}",
+                                e.info()
+                            ),
+                        )
+                        .at_line(line)
+                        .at_column(col),
+                    )
+                }
             }
         }
         Ok(docs) => match docs.into_iter().next() {
@@ -265,6 +310,7 @@ pub fn parse(text: &str) -> Parsed {
             }
         },
     }
+    out.field_lines = scan_field_lines(&yaml);
     out
 }
 
@@ -803,6 +849,17 @@ pub fn lint(p: &Parsed, dir_name: &str) -> Vec<Problem> {
         };
         out.push(Problem::new("trailing-newline", detail));
     }
+    // Point each field-scoped finding at the line of the frontmatter key its code names (e.g.
+    // `description-angle-brackets` -> the `description:` line) instead of defaulting to the top of the
+    // file. A code's prefix before the first `-` is the field name; `field_line` is Some only when that
+    // key is actually present, so a finding about a missing field or the body stays unlocated.
+    for prob in &mut out {
+        if prob.line.is_none()
+            && let Some(line) = prob.code.split('-').next().and_then(|f| p.field_line(f))
+        {
+            prob.line = Some(line);
+        }
+    }
     out
 }
 
@@ -1109,6 +1166,44 @@ mod tests {
         assert_eq!(
             loads(Agent::Gemini, &absent, "dir").skip_code(),
             "no-frontmatter"
+        );
+    }
+
+    #[test]
+    fn frontmatter_invalid_carries_the_error_line_and_column() {
+        // A `: ` inside an unquoted value (line 3 here) is the common YAML error. The diagnostic must
+        // point at that line/column, not default to the top of the file, so an editor squiggles the
+        // error where it is (regression: it was reported at line 0 and rendered on the `---` fence).
+        let p = parse("---\nname: a\ndescription: rule: x\n---\n");
+        let e = p.frontmatter_error.expect("invalid frontmatter");
+        assert_eq!(e.code, "frontmatter-invalid");
+        assert_eq!(
+            e.line,
+            Some(3),
+            "points at SKILL.md line 3 (description), not the top of the file"
+        );
+        assert!(
+            e.col.is_some_and(|c| c > 1),
+            "carries the 1-based column, not the file start"
+        );
+    }
+
+    #[test]
+    fn field_findings_point_at_their_frontmatter_line() {
+        // `description` is on SKILL.md line 3; a finding about it must point there, not at the top of
+        // the file (regression: field lints defaulted to line 0 and squiggled the opening `---`).
+        let p = parse(
+            "---\nname: demo\ndescription: Uses <angle> brackets that break Codex parsing.\n---\n\n# Demo\n",
+        );
+        let probs = lint(&p, "demo");
+        let ab = probs
+            .iter()
+            .find(|x| x.code == "description-angle-brackets")
+            .expect("expected description-angle-brackets finding");
+        assert_eq!(
+            ab.line,
+            Some(3),
+            "the angle-brackets diagnostic should point at the `description:` line (3), not line 0"
         );
     }
 

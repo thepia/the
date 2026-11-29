@@ -73,7 +73,7 @@ function makeClient(command: string): LanguageClient {
 function ensureStatusBar(context: vscode.ExtensionContext): void {
   if (status) return;
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  status.text = "$(circle-outline) Thepia LSP";
+  status.text = "$(circle-outline) Thepia";
   status.tooltip = "Thepia agent-config language server (idle — open a SKILL.md or .claude/agents/*.md)";
   status.command = "thepia.lsp.showOutput";
   status.show();
@@ -92,7 +92,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
 
   ensureStatusBar(context);
   if (status) {
-    status.text = "$(loading~spin) Thepia LSP";
+    status.text = "$(loading~spin) Thepia";
     status.tooltip = `Thepia agent-config language server: ${command} --lsp`;
   }
 
@@ -100,18 +100,18 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   client.onDidChangeState((e) => {
     if (!status) return;
     if (e.newState === State.Running) {
-      status.text = "$(check) Thepia LSP";
+      status.text = "$(check) Thepia";
     } else if (e.newState === State.Starting) {
-      status.text = "$(loading~spin) Thepia LSP";
+      status.text = "$(loading~spin) Thepia";
     } else {
-      status.text = "$(error) Thepia LSP";
+      status.text = "$(error) Thepia";
     }
   });
 
   try {
     await client.start();
   } catch (err) {
-    if (status) status.text = "$(error) Thepia LSP";
+    if (status) status.text = "$(error) Thepia";
     vscode.window.showErrorMessage(
       `Thepia Agent Config: could not start the language server (\`${command} --lsp\`). ` +
         `Set \`thepia.lsp.serverPath\` to your thepiad binary. (${err})`,
@@ -148,6 +148,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidOpenTextDocument((d) => maybeStart(d)),
     vscode.window.onDidChangeActiveTextEditor((e) => maybeStart(e?.document)),
     vscode.window.onDidChangeVisibleTextEditors((es) => es.forEach((e) => maybeStart(e.document))),
+  );
+
+  // Eager start: when a workspace is open, start the server on activation even if no lint file is open,
+  // so the whole configuration (user-level ~/.claude + the workspace roots) is discovered and every
+  // recognized config file is flagged — the SCOPE1 behaviour. An empty window (no workspace folder)
+  // still spawns nothing.
+  if (!started && (vscode.workspace.workspaceFolders?.length ?? 0) > 0) void startClient(context);
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!started && (vscode.workspace.workspaceFolders?.length ?? 0) > 0) void startClient(context);
+    }),
   );
 }
 

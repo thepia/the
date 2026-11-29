@@ -50,6 +50,10 @@ pub enum AgentsCmd {
         /// Show every issue, not just the 5 most urgent.
         #[arg(long)]
         all: bool,
+        /// Apply the safe, deterministic fixes in place (today: quote an invalid-YAML frontmatter value),
+        /// then report what was changed. Only lossless edits are applied; review via git.
+        #[arg(long)]
+        fix: bool,
     },
 }
 
