@@ -1,0 +1,37 @@
+# Dependency update automation. Keeps Cargo deps and the SHA-pinned GitHub Actions current so the
+# pins in ci.yml / release.yml don't rot. Grouped + weekly to keep PR noise low:
+#   - all minor/patch version bumps collate into ONE PR per ecosystem,
+#   - security fixes collate into ONE PR per ecosystem (otherwise they open individually),
+#   - each MAJOR bump still opens its own PR (breaking, reviewed alone, can't block the safe batch).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Supply-chain cooldown: don't adopt a release until it has been public for 7 days, so a
+    # malicious/compromised version has a window to be yanked first. Matches the workspace's 7-day
+    # minimumReleaseAge. (Security updates are exempt and still land immediately.)
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-version-updates:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions-version-updates:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]

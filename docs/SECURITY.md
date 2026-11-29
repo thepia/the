@@ -4,6 +4,29 @@
 machine. It runs offline with no network calls and no telemetry, but it does read files you point it
 at (`SKILL.md`, bundled scripts, symlinks), so input-handling bugs are in scope.
 
+## How this project is secured
+
+The CLI and its supply chain are hardened and continuously audited; unless noted, each measure runs in
+CI on every change.
+
+- **Offline, no telemetry.** `the` makes no network calls and collects no usage data. It only reads the
+  files and directories you point it at.
+- **Audited dependencies.** Every change is gated by [`cargo-deny`](../deny.toml): RustSec advisory
+  scanning, a permissive-only license allowlist, duplicate- and wildcard-version bans, and a
+  crates.io-only source policy. Reproduce locally with `just audit`.
+- **Monitored for new vulnerabilities.** GitHub Dependabot alerts plus grouped weekly dependency
+  updates keep the lockfile current, and a `dependency-review` check blocks any PR that would introduce
+  a known-vulnerable dependency.
+- **Hardened CI/CD.** All GitHub Actions are pinned to full commit SHAs, workflow token permissions are
+  least-privilege (read by default; write only where a job needs it), and every workflow is statically
+  analyzed by [`zizmor`](https://github.com/zizmorcore/zizmor) on each change.
+- **Reproducible toolchain.** The Rust compiler is pinned (`../rust-toolchain.toml`) and a Nix flake
+  provides a reproducible build.
+- **Verifiable releases.** Release archives ship with SHA-256 checksums (`SHA256SUMS`) and a
+  `release.json` manifest. (Build provenance / artifact signing is planned, not yet in place.)
+- **Public posture.** The project's [OpenSSF Scorecard](https://securityscorecards.dev/viewer/?uri=github.com/thepia/the)
+  is published and tracked over time.
+
 ## Reporting a vulnerability
 
 **Please do not open a public issue for security reports.** Use either:

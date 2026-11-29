@@ -65,6 +65,12 @@ links:
 command-channels:
     ./scripts/check-command-channels.sh
 
+# Supply-chain + dependency audit (cargo-deny: advisories, licenses, bans, sources). Config: deny.toml.
+# Install once with `brew install cargo-deny` (or `cargo install --locked cargo-deny`). CI enforces the
+# same check as a blocking job; this is the local parity. Advisories fetch the RustSec DB (needs network).
+audit:
+    cargo deny check
+
 # Bump the workspace version (and internal path-dep pins) in lockstep: `just bump patch|minor|major`.
 bump level:
     ./scripts/bump-version.sh {{level}}
@@ -76,8 +82,8 @@ gate: fmt-check clippy command-channels test
 nix-check:
     nix flake check -L
 
-# Local release dry-run: gate, release binaries (`thepia`, `the`, `th`), and cargo package check.
-release-dry-run: gate build-release
+# Local release dry-run: gate, audit, release binaries (`thepia`, `the`, `th`), and cargo package check.
+release-dry-run: gate audit build-release
     cargo package --list -p thepia --allow-dirty
     ./target/release/thepia --version
     ./target/release/the --version

@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege by default; jobs opt into more only where needed (pinned SHAs, read-only token).
 permissions:
   contents: read
 
@@ -17,10 +18,12 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       # rustup on the runner installs the toolchain pinned in rust-toolchain.toml on first use.
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
+        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
       - name: Point sccache at Bunny S3
         shell: bash
         env:
@@ -45,6 +48,59 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  audit:
+    name: Supply-chain audit (cargo-deny)
+    # Authoritative dependency gate: RustSec advisories, license allowlist, duplicate/wildcard bans,
+    # and source trust. Mirrors `just audit` (deny.toml). Blocking.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        with:
+          command: check
+          # Explicit so a DB-fetch/network hiccup fails the job instead of silently skipping advisories.
+          arguments: --all-features
+
+  dependency-review:
+    name: Dependency review (PR)
+    # Complements cargo-deny: reviews the PR's dependency diff against the GitHub Advisory DB and
+    # comments a summary. cargo-deny owns license policy; this layer blocks high/critical vulns.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  workflow-audit:
+    name: Workflow audit (zizmor)
+    # Static analysis of the GitHub Actions workflows themselves: unpinned actions, template
+    # injection, over-broad permissions, dangerous triggers. Blocking.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # Pin the zizmor version (not the floating default `latest`) so the gate is deterministic:
+          # the workflows were validated clean against exactly this version. Bump deliberately.
+          version: "1.33.1"
+
   version:
     name: Version bump (PR)
     # Authoritative per-PR gate: the version must exceed main once a version has been released
@@ -52,8 +108,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Ensure base ref is present
         run: git fetch --no-tags origin main:refs/remotes/origin/main || true
@@ -64,15 +121,19 @@ jobs:
     name: Nix flake
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - run: nix flake check -L
 
   links:
     name: Doc links (offline)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: lycheeverse/lychee-action@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           args: --offline --no-progress "*.md" "docs/**/*.md"

@@ -1,0 +1,50 @@
+# cargo-deny policy for `the`. Run locally with `just audit`; enforced (blocking) in CI.
+# Four checks: advisories (RustSec vulns), licenses (allowlist), bans (duplicate/banned crates),
+# sources (only trusted registries/git). See https://embarkstudios.github.io/cargo-deny/.
+
+[graph]
+# Audit every target we actually ship for (host dev + Linux/macOS CI), not just the host triple.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+# --- Known-vulnerability + unmaintained-crate scanning (RustSec advisory DB) ----------------------
+[advisories]
+# A yanked crate in the lockfile fails the build; so does any vulnerability or unmaintained advisory.
+yanked = "deny"
+unmaintained = "all"
+# No exceptions today. To accept a specific, reviewed advisory, add its id here WITH a comment
+# stating why and a review date, e.g.:
+#   ignore = [ { id = "RUSTSEC-2024-0000", reason = "not reachable; re-check 2026-Q2" } ]
+ignore = []
+
+# --- License policy (allowlist; the tree is all-permissive, no copyleft) --------------------------
+[licenses]
+# Every license currently resolved in the dependency tree (cargo deny list). All OSI-permissive.
+# A new dependency carrying anything else (GPL/LGPL/MPL/unknown) fails the build until reviewed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+# --- Dependency bans: no duplicate versions, no wildcard version requirements ----------------------
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Our own workspace crates are path deps carrying a concrete version, so no wildcard exception needed.
+allow-wildcard-paths = false
+
+# --- Source trust: crates.io only; reject unknown registries and any git dependency ---------------
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
