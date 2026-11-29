@@ -29,6 +29,12 @@ let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
 let started = false;
 
+// A dedicated, timestamped log channel ("Thepia Agent Config" in the Output panel), so the extension's
+// lifecycle is visible (ED4 server transparency): binary resolution, server start/ready/fail, re-lints,
+// and findings summaries. It is also the language client's own channel, so LSP trace lands here too. This
+// is logging, not lint logic (POL-07): it reports what the thin client does, it computes no findings.
+let log: vscode.LogOutputChannel | undefined;
+
 // Server lifecycle as the extension sees it, kept distinct from the findings state so the status bar can
 // reflect both ("running, 3 issues" vs "failed to start").
 type ServerState = "idle" | "starting" | "running" | "error";
@@ -63,6 +69,8 @@ function makeClient(command: string): LanguageClient {
   const clientOptions: LanguageClientOptions = {
     documentSelector: lintSelector(),
     synchronize: { configurationSection: "thepia.lsp" },
+    outputChannel: log,
+    traceOutputChannel: log,
   };
 
   return new LanguageClient(
@@ -241,12 +249,22 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   ensureStatusBar(context);
   serverState = "starting";
   updateStatusBar();
+  log?.info(`Starting language server: ${command} ${(vscode.workspace.getConfiguration("thepia.lsp").get<string[]>("serverArgs", ["--lsp"])).join(" ")}`);
 
   client = makeClient(command);
   client.onDidChangeState((e) => {
-    if (e.newState === State.Running) serverState = "running";
-    else if (e.newState === State.Starting) serverState = "starting";
-    else serverState = "error";
+    if (e.newState === State.Running) {
+      serverState = "running";
+      const info = client?.initializeResult?.serverInfo;
+      log?.info(`Language server ready${info ? `: ${info.name} ${info.version ?? ""}`.trimEnd() : ""}.`);
+      const f = collectFindings();
+      log?.info(`Workspace findings: ${f.errors + f.warnings + f.infos === 0 ? "none" : summaryLine(f)} (${f.files} file${f.files === 1 ? "" : "s"}).`);
+    } else if (e.newState === State.Starting) {
+      serverState = "starting";
+    } else {
+      serverState = "error";
+      log?.warn("Language server stopped.");
+    }
     updateStatusBar();
   });
 
@@ -255,6 +273,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   } catch (err) {
     serverState = "error";
     updateStatusBar();
+    log?.error(`Could not start the language server (\`${command} --lsp\`): ${err}`);
     vscode.window.showErrorMessage(
       `Thepia Agent Config: could not start the language server (\`${command} --lsp\`). ` +
         `Set \`thepia.lsp.serverPath\` to your thepiad binary. (${err})`,
@@ -273,6 +292,7 @@ async function relint(context: vscode.ExtensionContext): Promise<void> {
   }
   serverState = "starting";
   updateStatusBar();
+  log?.info("Re-linting the workspace (restarting the server to re-run whole-config discovery).");
   try {
     await client.restart();
   } catch (err) {
@@ -321,13 +341,18 @@ async function showMenu(context: vscode.ExtensionContext): Promise<void> {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  // Create the log channel first so every later step (status bar, resolution, start) can report to it.
+  log = vscode.window.createOutputChannel("Thepia Agent Config", { log: true });
+  context.subscriptions.push(log);
+  log.info("Thepia Agent Config extension activated.");
+
   // Presence is visible immediately, before any server start, so "is it even running?" is answerable.
   ensureStatusBar(context);
 
   // Commands are registered up-front (not only after the server starts) so the editor-title "Analyze
   // with Thepia" button and the status-bar menu work even before the server has lazily started.
   context.subscriptions.push(
-    vscode.commands.registerCommand("thepia.lsp.showOutput", () => client?.outputChannel.show()),
+    vscode.commands.registerCommand("thepia.lsp.showOutput", () => log?.show()),
     vscode.commands.registerCommand("thepia.lsp.menu", () => showMenu(context)),
     vscode.commands.registerCommand("thepia.lsp.relint", () => relint(context)),
     vscode.commands.registerCommand("thepia.lsp.restart", () => relint(context)),
