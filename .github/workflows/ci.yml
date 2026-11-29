@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       # rustup on the runner installs the toolchain pinned in rust-toolchain.toml on first use.
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Point sccache at Bunny S3
         shell: bash
         env:
