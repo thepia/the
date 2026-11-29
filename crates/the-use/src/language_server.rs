@@ -169,9 +169,9 @@ impl Subject for LanguageServer {
         let ext_help = if which("code").is_some() {
             "install the VS Code extension from editors/vscode: \
              `cd editors/vscode && pnpm install && pnpm run compile`, then press F5 to try it, \
-             or package it (`vsce package`) and `code --install-extension thepia-agent-config-*.vsix`"
+             or package it (`vsce package`) and `code --install-extension agent-flows-*.vsix`"
         } else {
-            "in VS Code, install the Thepia Agent Config extension (editors/vscode); it spawns \
+            "in VS Code, install the Thepia Personal Flows extension (editors/vscode); it spawns \
              `thepiad --lsp` for SKILL.md and .claude/agents/*.md files"
         };
         outcome = outcome.note(
@@ -192,7 +192,7 @@ impl Subject for LanguageServer {
                 "ls-disabled",
                 "language-server disabled; the installed binary was left in place",
             )
-            .help("remove the Thepia Agent Config extension in VS Code to stop live diagnostics"),
+            .help("remove the Thepia Personal Flows extension in VS Code to stop live diagnostics"),
         ))
     }
 }
