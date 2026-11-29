@@ -164,6 +164,11 @@ impl Subject for LanguageServer {
             );
         }
 
+        // 3b. On Linux, register thepiad as a managed systemd --user service so it is resident and
+        // always-available (WORK-0055), the launchd equivalent (that path lives in cli). No-op on
+        // macOS/Windows. Best-effort: a systemd that refuses downgrades to a warning, never a failure.
+        outcome = register_service(env, &dest, outcome);
+
         // 4. The editor extension (the piece that actually spawns the server per session). Point at
         // the right next step; tailor it to whether the `code` CLI is present.
         let ext_help = if which("code").is_some() {
@@ -187,14 +192,88 @@ impl Subject for LanguageServer {
                 .cause(e.to_string())
                 .exit(Exit::Generic)
         })?;
-        Ok(SubjectOutcome::new().note(
+        let mut outcome = SubjectOutcome::new().note(
             Diagnostic::note(
                 "ls-disabled",
                 "language-server disabled; the installed binary was left in place",
             )
             .help("remove the Thepia Personal Flows extension in VS Code to stop live diagnostics"),
-        ))
+        );
+        // On Linux, stop managing the systemd --user service (the unit file is left in place, mirroring
+        // "the install is left in place"). No-op elsewhere.
+        outcome = unregister_service(env, outcome);
+        Ok(outcome)
     }
+}
+
+/// Register `thepiad` as a systemd `--user` service on Linux (WORK-0055), appending a note describing
+/// what happened. Gated on [`UseEnv::manage_services`] so unit tests never touch the real session.
+#[cfg(target_os = "linux")]
+fn register_service(env: &UseEnv, dest: &Path, outcome: SubjectOutcome) -> SubjectOutcome {
+    if !env.manage_services() {
+        return outcome;
+    }
+    match crate::service::apply(env.home(), dest) {
+        Ok(reg) => {
+            let linger = if reg.lingering {
+                " and lingering (runs without an active login session)"
+            } else {
+                " (enable lingering with `loginctl enable-linger` to run without a login session)"
+            };
+            outcome.note(Diagnostic::note(
+                "ls-service",
+                format!(
+                    "registered thepiad as a systemd --user service at {}; enabled, started{linger}",
+                    reg.unit_path.display()
+                ),
+            ))
+        }
+        Err(e) => outcome.note(
+            Diagnostic::warning(
+                "ls-service",
+                "could not register the thepiad systemd --user service",
+            )
+            .cause(e)
+            .help(
+                "the binary is installed and usable regardless; register it manually once systemd \
+                 --user is available (e.g. a non-systemd distro or container has no user manager)",
+            ),
+        ),
+    }
+}
+
+/// Non-Linux: `thepiad` service management is launchd on macOS (that path lives in `cli`); nothing to
+/// do here. Kept as a same-signature no-op so the call site is platform-agnostic.
+#[cfg(not(target_os = "linux"))]
+fn register_service(_env: &UseEnv, _dest: &Path, outcome: SubjectOutcome) -> SubjectOutcome {
+    outcome
+}
+
+/// Stop managing the systemd `--user` service on Linux, appending a note. No-op elsewhere.
+#[cfg(target_os = "linux")]
+fn unregister_service(env: &UseEnv, outcome: SubjectOutcome) -> SubjectOutcome {
+    if !env.manage_services() {
+        return outcome;
+    }
+    match crate::service::unregister() {
+        Ok(()) => outcome.note(Diagnostic::note(
+            "ls-service",
+            "stopped the thepiad systemd --user service (the unit file was left in place)",
+        )),
+        Err(e) => outcome.note(
+            Diagnostic::warning(
+                "ls-service",
+                "could not stop the thepiad systemd --user service",
+            )
+            .cause(e),
+        ),
+    }
+}
+
+/// Non-Linux no-op (see [`register_service`]).
+#[cfg(not(target_os = "linux"))]
+fn unregister_service(_env: &UseEnv, outcome: SubjectOutcome) -> SubjectOutcome {
+    outcome
 }
 
 /// Whether `dir` is one of the entries on `$PATH` (compared by canonicalized path when possible).

@@ -28,6 +28,7 @@ pub mod cli;
 pub mod cmd;
 pub mod install;
 pub mod language_server;
+pub mod service;
 
 pub use cmd::Use;
 
@@ -126,10 +127,12 @@ impl Default for SubjectRegistry {
 pub struct UseEnv {
     home: PathBuf,
     exe: Option<PathBuf>,
+    manage_services: bool,
 }
 
 impl UseEnv {
     /// Detect the real environment: `$HOME` (falling back to the current dir) and the running exe.
+    /// A real run manages system services (systemd `--user` registration on Linux).
     pub fn detect() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -137,15 +140,25 @@ impl UseEnv {
         Self {
             home,
             exe: std::env::current_exe().ok(),
+            manage_services: true,
         }
     }
 
-    /// A test/override environment rooted at `home`, with no known executable.
+    /// A test/override environment rooted at `home`, with no known executable. System-service
+    /// management is **off** so unit tests never shell out to `systemctl`/`loginctl` on the real
+    /// session; file-scoped side effects (into the temp `home`) are still exercised.
     pub fn at(home: impl Into<PathBuf>) -> Self {
         Self {
             home: home.into(),
             exe: None,
+            manage_services: false,
         }
+    }
+
+    /// Whether this environment manages system services (systemd `--user` registration on Linux).
+    /// True for a real [`detect`](Self::detect)ed run, false for the test constructor.
+    pub fn manage_services(&self) -> bool {
+        self.manage_services
     }
 
     /// Override the executable path (for tests that exercise sibling-binary discovery).
