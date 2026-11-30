@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use clap::Command as ClapCommand;
+use clap::{Arg, ArgAction, Command as ClapCommand};
 use the_output::command::{CommandDescriptor, Ctx, Invocation, Results, Target, Tier};
 use the_output::diag::{Diagnostic, Exit};
 
@@ -54,9 +54,21 @@ impl Target for Proxy {
                 .about("Editor / tool integration endpoints (the editor spawns `the proxy lsp`).")
                 .subcommand_required(true)
                 .arg_required_else_help(true)
-                .subcommand(ClapCommand::new("lsp").about(
-                    "Run the agent-config language server over stdio for an editor client.",
-                )),
+                .subcommand(
+                    ClapCommand::new("lsp")
+                        .about(
+                            "Run the agent-config language server over stdio for an editor client.",
+                        )
+                        // `vscode-languageclient` appends `--stdio` to the server command for the
+                        // stdio transport. Accept (and ignore) it: the transport is always stdio.
+                        // Without this, strict clap parsing rejects it and the server never starts.
+                        .arg(
+                            Arg::new("stdio")
+                                .long("stdio")
+                                .action(ArgAction::SetTrue)
+                                .hide(true),
+                        ),
+                ),
         )
     }
 
@@ -168,5 +180,29 @@ mod tests {
     fn descriptors_cover_proxy_and_proxy_lsp() {
         let paths: Vec<&str> = DESCRIPTORS.iter().map(|d| d.path).collect();
         assert_eq!(paths, vec!["proxy", "proxy lsp"]);
+    }
+
+    /// Regression: `vscode-languageclient` appends `--stdio` to the server command; the grammar MUST
+    /// accept it, else the editor's language server never starts.
+    #[test]
+    fn proxy_lsp_accepts_the_stdio_flag_vscode_appends() {
+        let root = || {
+            Proxy.augment(
+                ClapCommand::new("the")
+                    .subcommand_required(true)
+                    .arg_required_else_help(true),
+            )
+        };
+        // With --stdio (the VS Code invocation) it parses and routes to `proxy lsp`.
+        let m = root()
+            .try_get_matches_from(["the", "proxy", "lsp", "--stdio"])
+            .expect("`the proxy lsp --stdio` must parse");
+        let (top, pm) = m.subcommand().expect("a routed subcommand");
+        assert_eq!(top, "proxy");
+        let (lsp, lm) = pm.subcommand().expect("a proxy subcommand");
+        assert_eq!(lsp, "lsp");
+        assert!(lm.get_flag("stdio"));
+        // And it still parses without it.
+        assert!(root().try_get_matches_from(["the", "proxy", "lsp"]).is_ok());
     }
 }
