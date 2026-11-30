@@ -1,10 +1,11 @@
 // The Thepia Personal Flows VS Code extension (WORK-0046 #6, ST-13).
 //
-// A thin LSP client: it spawns `thepiad --lsp` over stdio and routes SKILL.md and agent-definition
-// files to it, so the-skills / the-agents lint findings show up as live editor diagnostics. All the
-// language-server logic lives in the daemon (crates/the-daemon/src/lsp.rs); this is only the VS Code
-// transport glue (POL-07: the extension contains no lint logic, it merely routes). Under Remote-SSH it
-// works unchanged: vscode-server runs the extension host on the remote node, so `thepiad` is launched
+// A thin LSP client: it spawns `the proxy lsp` over stdio and routes SKILL.md and agent-definition
+// files to it, so the-skills / the-agents lint findings show up as live editor diagnostics. The editor
+// talks ONLY to the `the` CLI, never to `thepiad` directly (ADR-0008, POL-07): `the proxy lsp` owns
+// backend resolution (a parent-controlled `thepiad` worker today, the resident daemon later), so the
+// extension contains no lint logic and no knowledge of the backend, it merely routes. Under Remote-SSH
+// it works unchanged: vscode-server runs the extension host on the remote node, so `the` is launched
 // there, next to the files it lints.
 //
 // Coexistence (WORK-0052): the files we recognize and lint are matched by PATH (the file-kind registry),
@@ -40,23 +41,30 @@ let log: vscode.LogOutputChannel | undefined;
 type ServerState = "idle" | "starting" | "running" | "error";
 let serverState: ServerState = "idle";
 
-// Resolve the server command. `thepia use +language-server` installs thepiad to ~/.thepia/bin, which
-// is not necessarily on a GUI VS Code's PATH, so when the setting is left at the default `thepiad` we
-// prefer that known install path and fall back to a PATH lookup. An explicit serverPath is honored
-// verbatim (with a leading `~` expanded).
-function resolveCommand(configured: string): string {
-  if (configured !== "thepiad") {
+// Resolve the server command (the `the` CLI; the editor runs `the proxy lsp`). The extension ships a
+// BUNDLED `the` + `thepiad` under `bin/` so it is self-contained and immune to PATH gaps and to the
+// `~/.thepia/bin/thepia` re-exec collision with the cli `.app` (a different product). Resolution:
+//   - an explicit, non-default `serverPath` is honored verbatim (leading `~` expanded);
+//   - in DEVELOPMENT (F5 Extension Host) always the bundled binary, never a stale `~/.thepia/bin`;
+//   - otherwise prefer the installed `~/.thepia/bin/the`, falling back to the bundled binary.
+function resolveCommand(context: vscode.ExtensionContext, configured: string): string {
+  if (configured && configured !== "the") {
     return configured.startsWith("~/")
       ? path.join(os.homedir(), configured.slice(2))
       : configured;
   }
-  const installed = path.join(os.homedir(), ".thepia", "bin", "thepiad");
-  return fs.existsSync(installed) ? installed : "thepiad";
+  const bundled = path.join(context.extensionUri.fsPath, "bin", "the");
+  if (context.extensionMode === vscode.ExtensionMode.Development) {
+    return bundled;
+  }
+  const installed = path.join(os.homedir(), ".thepia", "bin", "the");
+  if (fs.existsSync(installed)) return installed;
+  return fs.existsSync(bundled) ? bundled : "the";
 }
 
 function makeClient(command: string): LanguageClient {
   const cfg = vscode.workspace.getConfiguration("thepia.lsp");
-  const args = cfg.get<string[]>("serverArgs", ["--lsp"]);
+  const args = cfg.get<string[]>("serverArgs", ["proxy", "lsp"]);
 
   // One server process, speaking stdio. `the` lint engines are synchronous, so no special env is needed.
   const serverOptions: ServerOptions = {
@@ -243,13 +251,14 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   started = true;
 
   const command = resolveCommand(
-    vscode.workspace.getConfiguration("thepia.lsp").get<string>("serverPath", "thepiad"),
+    context,
+    vscode.workspace.getConfiguration("thepia.lsp").get<string>("serverPath", "the"),
   );
 
   ensureStatusBar(context);
   serverState = "starting";
   updateStatusBar();
-  log?.info(`Starting language server: ${command} ${(vscode.workspace.getConfiguration("thepia.lsp").get<string[]>("serverArgs", ["--lsp"])).join(" ")}`);
+  log?.info(`Starting language server: ${command} ${(vscode.workspace.getConfiguration("thepia.lsp").get<string[]>("serverArgs", ["proxy", "lsp"])).join(" ")}`);
 
   client = makeClient(command);
   client.onDidChangeState((e) => {
@@ -273,10 +282,10 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   } catch (err) {
     serverState = "error";
     updateStatusBar();
-    log?.error(`Could not start the language server (\`${command} --lsp\`): ${err}`);
+    log?.error(`Could not start the language server (\`${command} proxy lsp\`): ${err}`);
     vscode.window.showErrorMessage(
-      `Thepia Personal Flows: could not start the language server (\`${command} --lsp\`). ` +
-        `Set \`thepia.lsp.serverPath\` to your thepiad binary. (${err})`,
+      `Thepia Personal Flows: could not start the language server (\`${command} proxy lsp\`). ` +
+        `Set \`thepia.lsp.serverPath\` to your \`the\` binary, or run \`thepia use +language-server\`. (${err})`,
     );
   }
 }

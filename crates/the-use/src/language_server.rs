@@ -134,6 +134,11 @@ impl Subject for LanguageServer {
             }
         };
 
+        // 1b. Install the `the` CLI too. The editor runs `the proxy lsp` (ADR-0008), which resolves
+        // thepiad as its sibling, so a GUI VS Code with no shell PATH must find `the` at ~/.thepia/bin.
+        // The running executable IS a `the`-family binary (the/thepia/th), so install it as `the`.
+        let cli_note = install_cli(env);
+
         // 2. Record the enable in ~/.thepia/config.toml.
         env.set_enabled(self.id(), true).map_err(|e| {
             Diagnostic::error(
@@ -145,6 +150,9 @@ impl Subject for LanguageServer {
         })?;
 
         let mut outcome = SubjectOutcome::new().note(installed_note);
+        if let Some(note) = cli_note {
+            outcome = outcome.note(note);
+        }
 
         // 3. PATH guidance: the editor extension defaults to `thepiad` on PATH, so ~/.thepia/bin
         // must be reachable. Only warn when it is not already there.
@@ -274,6 +282,29 @@ fn unregister_service(env: &UseEnv, outcome: SubjectOutcome) -> SubjectOutcome {
 #[cfg(not(target_os = "linux"))]
 fn unregister_service(_env: &UseEnv, outcome: SubjectOutcome) -> SubjectOutcome {
     outcome
+}
+
+/// Install the running `the`-family executable (the/thepia/th are one binary) as `~/.thepia/bin/the`,
+/// so the editor, which runs `the proxy lsp` (ADR-0008), finds it without the shell PATH. Returns a
+/// note, or `None` when there is no known executable to install from (a test env) or it would install
+/// over itself.
+fn install_cli(env: &UseEnv) -> Option<Diagnostic> {
+    let exe = env.exe()?;
+    let dest = env.bin_dir().join("the");
+    if exe == dest.as_path() {
+        return None;
+    }
+    match install::ensure(exe, &dest) {
+        Ok(_) => Some(Diagnostic::note(
+            "ls-cli",
+            format!("installed the `the` CLI to {}", dest.display()),
+        )),
+        Err(e) => Some(
+            Diagnostic::warning("ls-cli", "could not install the `the` CLI")
+                .cause(e.to_string())
+                .help("the editor runs `the proxy lsp`; ensure `the` is on PATH"),
+        ),
+    }
 }
 
 /// Whether `dir` is one of the entries on `$PATH` (compared by canonicalized path when possible).

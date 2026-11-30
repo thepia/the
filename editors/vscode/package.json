@@ -2,7 +2,7 @@
   "name": "agent-flows",
   "displayName": "Thepia Personal Flows",
   "description": "Looking after the data and work flowing through your Personal Devices.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "thepia",
   "icon": "icon.png",
   "license": "MIT OR Apache-2.0",
@@ -39,8 +39,8 @@
       "properties": {
         "thepia.lsp.serverPath": {
           "type": "string",
-          "default": "thepiad",
-          "markdownDescription": "Path to the `thepiad` binary that hosts the language server. Defaults to `thepiad` on `PATH`; set an absolute path (e.g. a `target/release/thepiad`) for a local build."
+          "default": "the",
+          "markdownDescription": "Path to the `the` CLI that hosts the language server (the editor runs `the proxy lsp`). Defaults to `the` on `PATH` (preferring `~/.thepia/bin/the`); set an absolute path (e.g. a `target/release/the`) for a local build."
         },
         "thepia.lsp.serverArgs": {
           "type": "array",
@@ -48,9 +48,10 @@
             "type": "string"
           },
           "default": [
-            "--lsp"
+            "proxy",
+            "lsp"
           ],
-          "description": "Arguments passed to the server binary. The server is started over stdio."
+          "description": "Arguments passed to the server command. The editor endpoint is `the proxy lsp`, started over stdio."
         },
         "thepia.lsp.trace.server": {
           "type": "string",
@@ -60,7 +61,7 @@
             "verbose"
           ],
           "default": "off",
-          "description": "Trace the JSON-RPC traffic between VS Code and the thepiad language server."
+          "description": "Trace the JSON-RPC traffic between VS Code and the language server (`the proxy lsp`)."
         }
       }
     },
