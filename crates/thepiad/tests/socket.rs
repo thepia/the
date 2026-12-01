@@ -160,9 +160,37 @@ fn builtin_edge_ops_are_the_expected_set() {
             "subscribe",
             "status",
             "shutdown",
-            "children"
+            "children",
+            "stalls"
         ]
     );
+}
+
+#[tokio::test]
+async fn stalls_edge_reports_watchdog_metrics() {
+    // Install the process-global stall monitor (as `run_daemon` does); the edge must then report it
+    // enabled and carry the metric fields.
+    thepiad::watchdog::install(std::time::Duration::from_millis(100));
+    let srv = Server::start("stalls").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"stalls"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp.get("enabled").and_then(|v| v.as_bool()),
+        Some(true),
+        "the stalls edge reports the installed monitor as enabled"
+    );
+    assert!(
+        resp.get("threshold_micros")
+            .and_then(|v| v.as_u64())
+            .is_some(),
+        "enabled metrics carry the stall threshold"
+    );
+    assert!(
+        resp.get("stalls").and_then(|v| v.as_u64()).is_some(),
+        "enabled metrics carry the stall count"
+    );
+    srv.stop().await;
 }
 
 // A fake edge defined outside the socket module, proving an edge is a drop-in adapter.

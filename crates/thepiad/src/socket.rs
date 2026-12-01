@@ -153,8 +153,8 @@ pub struct EdgeRegistry {
 }
 
 impl EdgeRegistry {
-    /// The builtin edges: `ping`, `emit`, `subscribe`, plus the lifecycle edges `status`, `shutdown`,
-    /// `children`.
+    /// The builtin edges: `ping`, `emit`, `subscribe`, plus the lifecycle/metrics edges `status`,
+    /// `shutdown`, `children`, `stalls`.
     pub fn with_builtins() -> Self {
         let mut r = Self { edges: Vec::new() };
         r.register(Box::new(PingEdge));
@@ -163,6 +163,7 @@ impl EdgeRegistry {
         r.register(Box::new(StatusEdge));
         r.register(Box::new(ShutdownEdge));
         r.register(Box::new(ChildrenEdge));
+        r.register(Box::new(StallsEdge));
         r
     }
 
@@ -282,6 +283,30 @@ impl Edge for ChildrenEdge {
                 .collect();
             drop(mgr);
             ctx.reply(&json!({ "children": children })).await
+        })
+    }
+}
+
+/// `stalls`: the stall-watchdog metrics (whether a monitor is installed, how many actor handlers have
+/// stalled past the threshold, the longest handler observed, and the threshold). thepiad's handler-
+/// starvation instrument made observable (the metrics/supervisor surface, `watchdog` module).
+struct StallsEdge;
+impl Edge for StallsEdge {
+    fn op(&self) -> &'static str {
+        "stalls"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let reply = match crate::watchdog::global() {
+                Some(m) => json!({
+                    "enabled": true,
+                    "stalls": m.stalls(),
+                    "max_micros": m.max_micros(),
+                    "threshold_micros": m.threshold_micros(),
+                }),
+                None => json!({ "enabled": false }),
+            };
+            ctx.reply(&reply).await
         })
     }
 }

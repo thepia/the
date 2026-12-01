@@ -30,6 +30,8 @@ impl Actor for Echo {
         msg: Self::Msg,
         _state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        // Time this handler against the daemon's stall monitor (no-op off the daemon).
+        let _t = crate::watchdog::time();
         match msg {
             EchoMsg::Ping(s, reply) => {
                 if !reply.is_closed() {

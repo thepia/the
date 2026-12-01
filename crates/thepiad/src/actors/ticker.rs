@@ -49,6 +49,8 @@ impl Actor for Ticker {
         msg: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        // Time this handler against the daemon's stall monitor (no-op off the daemon).
+        let _t = crate::watchdog::time();
         match msg {
             TickerMsg::GetPort(reply) => {
                 if !reply.is_closed() {

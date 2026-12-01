@@ -52,6 +52,11 @@ async fn wait_for_shutdown() {
 async fn run_daemon() {
     let path = socket_path();
 
+    // Install the process-global stall watchdog before the actors come up, so each actor handler is
+    // timed and a blocking/CPU-bound handler is detected and attributable (observable via the `stalls`
+    // edge). A handler at/over 100ms blocks a tokio worker long enough to starve peers.
+    thepiad::watchdog::install(std::time::Duration::from_millis(100));
+
     let (echo, _eh) = Actor::spawn(None, Echo, ()).await.expect("spawn echo");
     let (ticker, _th) = Actor::spawn(None, Ticker, ()).await.expect("spawn ticker");
 
