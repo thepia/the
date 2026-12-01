@@ -18,6 +18,7 @@ fn registry() -> Registry {
         .register(Box::new(the_agents::Agents))
         .register(Box::new(the_use::Use))
         .register(Box::new(the_proxy::Proxy))
+        .register(Box::new(the_doctor::Doctor))
 }
 
 pub fn run() -> ExitCode {

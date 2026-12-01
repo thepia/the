@@ -21,6 +21,10 @@ fn socket_path() -> PathBuf {
     {
         return PathBuf::from(p);
     }
+    // An env override (honored by `the doctor` too) so a test or dev run can isolate the socket.
+    if let Some(p) = std::env::var_os("THEPIA_DAEMON_SOCKET") {
+        return PathBuf::from(p);
+    }
     std::env::temp_dir().join("thepiad.sock")
 }
 
