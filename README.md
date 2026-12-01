@@ -12,11 +12,13 @@ Looking after the data and work flowing through your Personal Devices.
 
 Keeping your local AI abilities tidy. The `~/.agents` directory becomes a place to put your skills, roles, agents, and other configs so you can apply them where needed.
 
-The release package is **`thepia`**, which installs the **`the`** CLI command (along with **`thepia`** and **`th`**). Alternate names for the command are `thepia` and `th`.
+The release package is **`thepia`**, which installs the **`the`** CLI command (along with **`thepia`** and **`th`**). Alternate names for the command are `thepia` and `th`. You can run the command ad-hoc via `uvx thepia <subcommand>` or `npx thepia <subcommand>`.
 
 ## Subcommands
 
 - **`the skills`** - Inspect, validate, and refine agent skills across Claude Code, Gemini CLI, OpenCode, and Goose. See [docs/skills.md](docs/skills.md).
+- **`the agents`** - Find, inspect, and lint subagent definitions each assistant can load (runtime, model, tools, delegation quality, security). See [docs/agents.md](docs/agents.md).
+- **`the doctor`** - Diagnose thepia: the CLI version and the `thepiad` daemon's health. See [docs/doctor.md](docs/doctor.md).
 
 Run `the --help` or `the <subcommand> --help` for usage details.
 
