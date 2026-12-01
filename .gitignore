@@ -30,3 +30,6 @@ editors/vscode/*.vsix
 
 # isolated no-sccache build output (just build-nocache)
 target-nocache/
+
+# Local packaging artifacts (maturin wheels, release staging)
+/dist/

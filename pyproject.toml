@@ -1,0 +1,37 @@
+# PyPI packaging for the `thepia` CLI (WORK-0032): a binary wheel built by maturin in `bin` mode, so
+# `pip install thepia` / `uvx thepia` / `uv tool install thepia` put the compiled Rust binary on PATH.
+# There is no Python code here; maturin wraps the `thepia` binary (and its siblings `the`/`th`) as the
+# wheel's console scripts. Build/validate with `just pypi-dry-run` (no upload); the release workflow
+# publishes via PyPI Trusted Publishing (OIDC, no token).
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "thepia"
+description = "Thepia command line for nurturing local AI agents"
+requires-python = ">=3.8"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+# Version is read from the crate (workspace `version`), not hand-maintained here.
+dynamic = ["version"]
+keywords = ["cli", "ai", "agent", "skills", "thepia"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+]
+
+[project.urls]
+Homepage = "https://thepia.com"
+Repository = "https://github.com/thepia/the"
+
+[tool.maturin]
+# Package the Rust binary/binaries, not a Python extension module.
+bindings = "bin"
+# The CLI binary crate (a member of the cargo workspace).
+manifest-path = "crates/the/Cargo.toml"
+# Keep the wheel to the user-facing CLI binaries. `thepia` is primary (so `uvx thepia` resolves bare);
+# `the`/`th` are the short aliases.

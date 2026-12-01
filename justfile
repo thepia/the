@@ -145,6 +145,14 @@ npm-publish-release *args:
 finish-sign *args:
     bash scripts/finish-sign.sh {{args}}
 
+# PyPI dry-run (WORK-0032): build the binary wheel via maturin (bin bindings) and validate it, no upload.
+# Proves the `pip install thepia` / `uvx thepia` / `uv tool install thepia` channel. The REAL publish is
+# the release workflow via PyPI Trusted Publishing (OIDC, no token). Needs uv (uvx maturin / uvx twine).
+pypi-dry-run:
+    uvx maturin build --bindings bin -o dist
+    uvx twine check dist/*.whl
+    uvx --from dist/thepia-*.whl thepia --version
+
 # Use the repo's git hooks (.githooks/).
 install-hooks:
     git config core.hooksPath .githooks
