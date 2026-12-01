@@ -25,7 +25,7 @@ build-release:
 # sccache-built binary misbehaves (e.g. a bad cached object producing a broken binary): this gives a
 # trustworthy binary built from fresh objects. It does NOT touch, use, wipe, or poison the shared
 # sccache cache, and it does NOT mix configs into the shared `target/` (which would corrupt it). See
-# .claude/rules/sccache-is-sacred.md. Example: `just build-nocache -p the-daemon --bin thepiad`.
+# .claude/rules/sccache-is-sacred.md. Example: `just build-nocache -p thepiad --bin thepiad`.
 build-nocache *args="--workspace":
     #!/usr/bin/env bash
     set -euo pipefail

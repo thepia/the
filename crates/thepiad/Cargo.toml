@@ -3,7 +3,7 @@
 # attach to. It implements little domain logic itself (ADR-0007; WORK-0046). The richer feature set is
 # re-implemented on the same seam in the private `cli` repo.
 [package]
-name = "the-daemon"
+name = "thepiad"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [lib]
-name = "the_daemon"
+name = "thepiad"
 path = "src/lib.rs"
 
 [[bin]]

@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use ractor::{Actor, ActorRef};
 use serde_json::json;
-use the_daemon::actors::echo::EchoMsg;
-use the_daemon::actors::ticker::TickerMsg;
-use the_daemon::socket::{self, Conn, Core, Edge, EdgeCtx, EdgeFuture, EdgeRegistry};
-use the_daemon::{Echo, Ticker};
+use thepiad::actors::echo::EchoMsg;
+use thepiad::actors::ticker::TickerMsg;
+use thepiad::socket::{self, Conn, Core, Edge, EdgeCtx, EdgeFuture, EdgeRegistry};
+use thepiad::{Echo, Ticker};
 use tokio::sync::watch;
 
 fn temp_sock(tag: &str) -> PathBuf {

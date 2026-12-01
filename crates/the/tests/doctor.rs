@@ -1,7 +1,7 @@
 //! CLI-through integration test for `the doctor daemon` (SPEC-0007 DOC2): run the REAL `the` binary and
 //! assert the commands are parsed, translated to daemon operations, and that the daemon reacts. This is
 //! the "testing a run of the commands interpreted by translating the cli" path (vs the daemon-binary
-//! lifecycle test in `the-daemon`). An isolated control socket (`THEPIA_DAEMON_SOCKET`, honored by both
+//! lifecycle test in `thepiad`). An isolated control socket (`THEPIA_DAEMON_SOCKET`, honored by both
 //! `the doctor` and the `thepiad` it spawns) keeps it off any real daemon.
 
 #![cfg(unix)]

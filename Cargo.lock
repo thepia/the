@@ -898,17 +898,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "the-daemon"
+name = "the-doctor"
 version = "0.5.0"
 dependencies = [
- "futures-util",
- "notify",
- "ractor",
+ "clap",
  "serde_json",
- "the-agents",
- "the-skills",
- "tokio",
- "tokio-tungstenite",
+ "the-output",
 ]
 
 [[package]]
@@ -919,6 +914,14 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "the-proxy"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "the-output",
 ]
 
 [[package]]
@@ -950,11 +953,27 @@ dependencies = [
  "serde",
  "serde_json",
  "the-agents",
+ "the-doctor",
  "the-output",
+ "the-proxy",
  "the-skills",
  "the-use",
  "unicode-normalization",
  "yaml-rust2",
+]
+
+[[package]]
+name = "thepiad"
+version = "0.5.0"
+dependencies = [
+ "futures-util",
+ "notify",
+ "ractor",
+ "serde_json",
+ "the-agents",
+ "the-skills",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

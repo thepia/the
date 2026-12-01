@@ -127,7 +127,7 @@ impl Subject for LanguageServer {
                 )
                 .cause("not beside the `thepia` executable, and not on PATH")
                 .help(
-                    "build it with `just build` (or `cargo build --release -p the-daemon`) and \
+                    "build it with `just build` (or `cargo build --release -p thepiad`) and \
                      ensure `thepiad` is on PATH, then re-run `thepia use +language-server`",
                 )
                 .exit(Exit::NotFound));

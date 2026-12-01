@@ -8,6 +8,8 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/thepia/the/badge)](https://securityscorecards.dev/viewer/?uri=github.com/thepia/the)
 [![Security Policy](https://img.shields.io/badge/security-policy-brightgreen.svg)](docs/SECURITY.md)
 
+Looking after the data and work flowing through your Personal Devices.
+
 Keeping your local AI abilities tidy. The `~/.agents` directory becomes a place to put your skills, roles, agents, and other configs so you can apply them where needed.
 
 The release package is **`thepia`**, which installs the **`the`** CLI command (along with **`thepia`** and **`th`**). Alternate names for the command are `thepia` and `th`.

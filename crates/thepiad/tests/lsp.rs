@@ -38,7 +38,7 @@ async fn read_msg<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
 async fn lsp_publishes_diagnostics_for_a_malformed_skill() {
     let (client, server) = tokio::io::duplex(1 << 16);
     let (sr, sw) = tokio::io::split(server);
-    let handle = tokio::spawn(the_daemon::lsp::run(sr, sw));
+    let handle = tokio::spawn(thepiad::lsp::run(sr, sw));
 
     let (cr, mut cw) = tokio::io::split(client);
     let mut cr = BufReader::new(cr);
@@ -145,7 +145,7 @@ async fn whole_configuration_is_flagged_on_initialized_and_watched() {
 
     let (client, server) = tokio::io::duplex(1 << 16);
     let (sr, sw) = tokio::io::split(server);
-    let handle = tokio::spawn(the_daemon::lsp::run(sr, sw));
+    let handle = tokio::spawn(thepiad::lsp::run(sr, sw));
 
     let (cr, mut cw) = tokio::io::split(client);
     let mut cr = BufReader::new(cr);
@@ -206,7 +206,7 @@ async fn whole_configuration_is_flagged_on_initialized_and_watched() {
 async fn rapid_edits_are_debounced_to_one_lint_and_metrics_report_it() {
     let (client, server) = tokio::io::duplex(1 << 16);
     let (sr, sw) = tokio::io::split(server);
-    let handle = tokio::spawn(the_daemon::lsp::run(sr, sw));
+    let handle = tokio::spawn(thepiad::lsp::run(sr, sw));
 
     let (cr, mut cw) = tokio::io::split(client);
     let mut cr = BufReader::new(cr);
@@ -291,7 +291,7 @@ async fn rapid_edits_are_debounced_to_one_lint_and_metrics_report_it() {
 async fn lsp_offers_a_quickfix_to_quote_invalid_frontmatter() {
     let (client, server) = tokio::io::duplex(1 << 16);
     let (sr, sw) = tokio::io::split(server);
-    let handle = tokio::spawn(the_daemon::lsp::run(sr, sw));
+    let handle = tokio::spawn(thepiad::lsp::run(sr, sw));
     let (cr, mut cw) = tokio::io::split(client);
     let mut cr = BufReader::new(cr);
 

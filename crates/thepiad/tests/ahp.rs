@@ -3,7 +3,7 @@
 
 use ractor::{Actor, ActorRef};
 use serde_json::json;
-use the_daemon::ahp::{self, AhpClient, Channel, ChannelMsg};
+use thepiad::ahp::{self, AhpClient, Channel, ChannelMsg};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 

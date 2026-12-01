@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ractor::Actor;
-use the_daemon::launch::LaunchManager;
-use the_daemon::socket::{self, Core, DaemonInfo, EdgeRegistry};
-use the_daemon::{Echo, Ticker};
+use thepiad::launch::LaunchManager;
+use thepiad::socket::{self, Core, DaemonInfo, EdgeRegistry};
+use thepiad::{Echo, Ticker};
 use tokio::sync::watch;
 
 fn socket_path() -> PathBuf {
@@ -131,7 +131,7 @@ fn main() {
                     .cloned()
                     .unwrap_or_else(|| "daemon-conformance-report.json".to_string());
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-                let report = rt.block_on(the_daemon::conformance::run());
+                let report = rt.block_on(thepiad::conformance::run());
                 let json = serde_json::to_string_pretty(&report).expect("serialize report");
                 std::fs::write(&path, json).expect("write report");
                 eprintln!("thepiad: wrote conformance report to {path}");
@@ -139,7 +139,7 @@ fn main() {
             }
             if arg == "--perf" {
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-                rt.block_on(the_daemon::perf::run());
+                rt.block_on(thepiad::perf::run());
                 return;
             }
         }
@@ -148,7 +148,7 @@ fn main() {
     // The agent-config language server (stdio). A real feature, not behind the dev feature.
     if args.iter().any(|a| a == "--lsp") {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        if let Err(e) = rt.block_on(the_daemon::lsp::run_stdio()) {
+        if let Err(e) = rt.block_on(thepiad::lsp::run_stdio()) {
             eprintln!("thepiad lsp: {e}");
         }
         return;
@@ -164,9 +164,9 @@ fn main() {
     // Single-instance guard (held for the process lifetime; the pidfile is removed on drop). Robust to
     // a moved socket path, unlike the socket-bind check. Only the resident daemon acquires it: the
     // `--lsp` worker and the version/help/conformance paths above return before here.
-    let _singleton = match the_daemon::singleton::acquire(&pid_path()) {
-        Ok(the_daemon::singleton::Acquire::Acquired(g)) => Some(g),
-        Ok(the_daemon::singleton::Acquire::Held(pid)) => {
+    let _singleton = match thepiad::singleton::acquire(&pid_path()) {
+        Ok(thepiad::singleton::Acquire::Acquired(g)) => Some(g),
+        Ok(thepiad::singleton::Acquire::Held(pid)) => {
             eprintln!("thepiad: already running (pid {pid}); use `the doctor daemon restart`");
             return;
         }

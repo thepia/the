@@ -1,7 +1,7 @@
 //! thepiad control-socket client + lifecycle actions for `the doctor daemon` (SPEC-0007 DOC2).
 //!
-//! Dep-free of `the-daemon` (keeps the CLI lean): it speaks the control socket directly (4-byte
-//! big-endian length prefix + JSON body, matching `the-daemon::socket`) and resolves the `thepiad`
+//! Dep-free of `thepiad` (keeps the CLI lean): it speaks the control socket directly (4-byte
+//! big-endian length prefix + JSON body, matching `thepiad::socket`) and resolves the `thepiad`
 //! binary by path. Unix-only (the daemon is unix); non-unix callers see "not running / unsupported".
 
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// A content-hash build id of the file at `path` (mirrors `the-daemon::build::exe_id`, dep-free). Used
+/// A content-hash build id of the file at `path` (mirrors `thepiad::build::exe_id`, dep-free). Used
 /// to compare the on-disk binary against a resident daemon's reported id (the stale / ensure-fresh
 /// signal). `None` if unreadable.
 pub fn exe_id(path: &Path) -> Option<String> {

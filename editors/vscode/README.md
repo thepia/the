@@ -5,7 +5,7 @@ Looking after the data and work flowing through your Personal Devices.
 Live diagnostics for **`SKILL.md`** and **agent-definition** files, inline in VS Code.
 
 The extension is a thin LSP client: it spawns **`thepiad --lsp`** over stdio and the daemon's language
-server ([`crates/the-daemon/src/lsp.rs`](../../crates/the-daemon/src/lsp.rs)) surfaces the existing
+server ([`crates/thepiad/src/lsp.rs`](../../crates/thepiad/src/lsp.rs)) surfaces the existing
 `the-skills` / `the-agents` lint engines as editor diagnostics. Editing a skill or agent config shows
 the same findings `the skills lint` reports, as you type.
 
@@ -58,4 +58,4 @@ reachable there (`PATH` or `thepia.lsp.serverPath`).
 
 Increment 1: diagnostics only (full document sync). Hover, completion, incremental sync, and code
 actions are deferred, and a daemon-hosted socket transport (mesh-reachable) is a later increment; the
-server core in `the-daemon` is shared across transports.
+server core in `thepiad` is shared across transports.

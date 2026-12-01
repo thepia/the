@@ -756,7 +756,7 @@ pub async fn run() -> Value {
     );
 
     json!({
-        "generated_by": concat!("the-daemon ", env!("CARGO_PKG_VERSION"), " (feature=conformance)"),
+        "generated_by": concat!("thepiad ", env!("CARGO_PKG_VERSION"), " (feature=conformance)"),
         "increment": "3: AHP host",
         "vectors": Value::Object(vectors),
     })
