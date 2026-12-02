@@ -63,6 +63,10 @@ pub enum SkillsCmd {
         /// Recommend a fix approach per issue, classed auto / assisted / manual (writes nothing).
         #[arg(long)]
         advice: bool,
+        /// Apply the safe, deterministic fixes in place (today: quote an invalid-YAML frontmatter value),
+        /// then report what was changed. Only lossless edits are applied; review via git.
+        #[arg(long)]
+        fix: bool,
     },
 }
 

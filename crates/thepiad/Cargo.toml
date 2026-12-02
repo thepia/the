@@ -1,0 +1,44 @@
+# thepiad — the Thepia communications-hub daemon (WORK-0047 spike).
+# Thin crate: the daemon `main`, the ractor actor core, lifecycle, and the registration points edges
+# attach to. It implements little domain logic itself (ADR-0007; WORK-0046). The richer feature set is
+# re-implemented on the same seam in the private `cli` repo.
+[package]
+name = "thepiad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "thepiad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "thepiad"
+path = "src/bin/thepiad.rs"
+
+[dependencies]
+tokio = { workspace = true }
+ractor = { workspace = true }
+# The control socket speaks length-prefixed JSON frames.
+serde_json = { workspace = true }
+# AHP host: WebSocket + JSON-RPC.
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+# The agent-config language server lints SKILL.md / agent definitions via the existing lint engines.
+the-skills = { path = "../the-skills", version = "0.5.0" }
+the-agents = { path = "../the-agents", version = "0.5.0" }
+# Bounded filesystem watch (SPEC-0006 PERF5): watches only the recognized config subtrees so the whole
+# local configuration is flagged, not just open buffers, without a workspace-root file-event storm.
+notify = { workspace = true }
+
+[features]
+# A debug/dev compile flag: compiles in the conformance self-report (`thepiad --emit-conformance
+# <path>`), which exercises the core actors and writes the WORK-0047 claim report the spec repo
+# reconciles. Never enabled in a release build.
+conformance = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

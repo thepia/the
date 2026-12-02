@@ -1,0 +1,244 @@
+//! Integration tests for the thepiad control socket (WORK-0047 increment 2): the `ping` request/reply
+//! edge and the `tail` stream edge route onto the actor core, and an oversized frame is rejected
+//! without taking the daemon down.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use ractor::{Actor, ActorRef};
+use serde_json::json;
+use thepiad::actors::echo::EchoMsg;
+use thepiad::actors::ticker::TickerMsg;
+use thepiad::socket::{self, Conn, Core, Edge, EdgeCtx, EdgeFuture, EdgeRegistry};
+use thepiad::{Echo, Ticker};
+use tokio::sync::watch;
+
+fn temp_sock(tag: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("thepiad-it-{}-{tag}-{n}.sock", std::process::id()))
+}
+
+struct Server {
+    path: PathBuf,
+    sd_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+    echo: ActorRef<EchoMsg>,
+    ticker: ActorRef<TickerMsg>,
+}
+
+impl Server {
+    async fn start(tag: &str) -> Self {
+        Self::start_with(tag, EdgeRegistry::with_builtins()).await
+    }
+
+    async fn start_with(tag: &str, registry: EdgeRegistry) -> Self {
+        let path = temp_sock(tag);
+        let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
+        let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
+        let (sd_tx, sd_rx) = watch::channel(false);
+        // Wire the core's shutdown signal to the same channel serve() watches, so the `shutdown` edge
+        // actually stops this server (as it does in the real daemon).
+        let mut core = Core::new(echo.clone(), ticker.clone());
+        core.shutdown = sd_tx.clone();
+        let listener = socket::bind(&path).await.expect("bind");
+        let handle = tokio::spawn(socket::serve(listener, core, Arc::new(registry), sd_rx));
+        Server {
+            path,
+            sd_tx,
+            handle,
+            echo,
+            ticker,
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.sd_tx.send(true);
+        let _ = self.handle.await;
+        self.echo.stop(None);
+        self.ticker.stop(None);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[tokio::test]
+async fn ping_round_trips() {
+    let srv = Server::start("ping").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"ping","msg":"hi"}))
+        .await
+        .expect("send");
+    let resp = c.recv().await.expect("recv").expect("some response");
+    assert_eq!(resp.get("ok").and_then(|v| v.as_str()), Some("hi"));
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn tail_streams_an_emitted_note() {
+    let srv = Server::start("tail").await;
+
+    let mut sub = Conn::connect(&srv.path).await.expect("connect sub");
+    sub.send(&json!({"op":"subscribe"}))
+        .await
+        .expect("subscribe");
+    // Let the subscribe register (handle_conn casts SubscribeChannel to the ticker).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut emitter = Conn::connect(&srv.path).await.expect("connect emit");
+    emitter
+        .send(&json!({"op":"emit","msg":"tick"}))
+        .await
+        .expect("emit");
+    let _ = emitter.recv().await;
+
+    let note = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("note within 2s")
+        .expect("recv ok")
+        .expect("some note");
+    assert_eq!(note.get("note").and_then(|v| v.as_str()), Some("tick"));
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn status_edge_reports_identity_and_children_is_empty() {
+    let srv = Server::start("status").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"status"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(resp.get("name").and_then(|v| v.as_str()), Some("thepiad"));
+    assert!(resp.get("build_id").is_some(), "status carries a build id");
+    assert!(
+        resp.get("pid").and_then(|v| v.as_u64()).is_some(),
+        "status carries the pid"
+    );
+
+    let mut c2 = Conn::connect(&srv.path).await.expect("connect");
+    c2.send(&json!({"op":"children"})).await.expect("send");
+    let resp2 = c2.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp2
+            .get("children")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(0),
+        "no children launched by default"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_edge_acknowledges_and_stops_the_server() {
+    let srv = Server::start("shutdown").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"shutdown"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp.get("ok").and_then(|v| v.as_str()),
+        Some("shutting down")
+    );
+    // The edge fired the daemon's shutdown signal: the server task must now finish on its own.
+    tokio::time::timeout(std::time::Duration::from_secs(5), srv.handle)
+        .await
+        .expect("server stops after the shutdown edge")
+        .expect("server task joins");
+    let _ = std::fs::remove_file(&srv.path);
+    srv.echo.stop(None);
+    srv.ticker.stop(None);
+}
+
+#[test]
+fn builtin_edge_ops_are_the_expected_set() {
+    assert_eq!(
+        EdgeRegistry::with_builtins().ops(),
+        vec![
+            "ping",
+            "emit",
+            "subscribe",
+            "status",
+            "shutdown",
+            "children",
+            "stalls"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stalls_edge_reports_watchdog_metrics() {
+    // Install the process-global stall monitor (as `run_daemon` does); the edge must then report it
+    // enabled and carry the metric fields.
+    thepiad::watchdog::install(std::time::Duration::from_millis(100));
+    let srv = Server::start("stalls").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"stalls"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp.get("enabled").and_then(|v| v.as_bool()),
+        Some(true),
+        "the stalls edge reports the installed monitor as enabled"
+    );
+    assert!(
+        resp.get("threshold_micros")
+            .and_then(|v| v.as_u64())
+            .is_some(),
+        "enabled metrics carry the stall threshold"
+    );
+    assert!(
+        resp.get("stalls").and_then(|v| v.as_u64()).is_some(),
+        "enabled metrics carry the stall count"
+    );
+    srv.stop().await;
+}
+
+// A fake edge defined outside the socket module, proving an edge is a drop-in adapter.
+struct PongEdge;
+impl Edge for PongEdge {
+    fn op(&self) -> &'static str {
+        "pong"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move { ctx.reply(&json!({ "ok": "pong" })).await })
+    }
+}
+
+#[tokio::test]
+async fn a_registered_edge_routes_with_zero_dispatch_change() {
+    // Registering an edge is the ONLY change needed — serve/handle_conn are untouched (C2).
+    let mut reg = EdgeRegistry::with_builtins();
+    reg.register(Box::new(PongEdge));
+    let srv = Server::start_with("c2", reg).await;
+
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"pong"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("some response");
+    assert_eq!(resp.get("ok").and_then(|v| v.as_str()), Some("pong"));
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_frame_is_rejected_and_server_survives() {
+    let srv = Server::start("s6").await;
+
+    // Claim a frame far larger than MAX_FRAME; the server must reject before allocating.
+    let mut attacker = Conn::connect(&srv.path).await.expect("connect attacker");
+    attacker
+        .send_len_prefix(u32::MAX)
+        .await
+        .expect("send len prefix");
+    let _ = attacker.recv().await; // server closes the connection
+    drop(attacker);
+
+    // The server survived: a normal ping on a fresh connection still works.
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"ping","msg":"alive"}))
+        .await
+        .expect("send");
+    let resp = c.recv().await.expect("recv").expect("some response");
+    assert_eq!(resp.get("ok").and_then(|v| v.as_str()), Some("alive"));
+
+    srv.stop().await;
+}

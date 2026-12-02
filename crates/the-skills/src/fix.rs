@@ -143,9 +143,156 @@ fn strategy(code: &str, name: Option<&str>, problem: Option<&Problem>) -> String
     }
 }
 
+/// A concrete, deterministic single-line edit for an editor quick-fix (an LSP code action). Unlike
+/// [`Advice`] (which only classifies and explains), this is directly applicable: replace the whole of
+/// 1-based `line` with `new_line`. Produced only for losslessly-repairable shapes, so applying it never
+/// fabricates content (the no-dummy-values norm): it only re-shapes text the author already wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineEdit {
+    /// 1-based line to replace in full.
+    pub line: usize,
+    /// The replacement line (no trailing newline).
+    pub new_line: String,
+}
+
+/// Quick-fix for the most common `frontmatter-invalid` cause: an unquoted scalar value that itself
+/// contains `: ` (colon-space) or a trailing colon, which YAML reads as a nested mapping and rejects
+/// with *"mapping values are not allowed in this context"*. The lossless fix is to double-quote the
+/// value. Returns `None` unless `line` (1-based) is exactly that shape — a plain `key: value` whose
+/// unquoted value carries the offending colon and is not already quoted — so the action is offered only
+/// when it is both safe and correct. `url: https://x` (colon not followed by space) is valid YAML and is
+/// deliberately not matched.
+pub fn quote_value_fix(text: &str, line: usize) -> Option<LineEdit> {
+    let raw = text.lines().nth(line.checked_sub(1)?)?;
+    let indent_len = raw.len() - raw.trim_start().len();
+    let (indent, rest) = raw.split_at(indent_len);
+    // The first colon splits key from value; a plain top-level key is alphanumerics/`-`/`_` only.
+    let (key, value) = rest.split_once(':')?;
+    let key = key.trim_end();
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let value = value.trim();
+    // The trigger is a colon followed by a space, or a trailing colon — the nested-mapping ambiguity. A
+    // bare `foo:bar` / `http://x` colon (not followed by space) is valid YAML and is not this error.
+    if value.is_empty() || !(value.contains(": ") || value.ends_with(':')) {
+        return None;
+    }
+    // Already quoted (single or double quotes wrapping the whole value): quoting is not the fix.
+    let wrapped =
+        |q: char| value.starts_with(q) && value.ends_with(q) && value.chars().count() >= 2;
+    if wrapped('"') || wrapped('\'') {
+        return None;
+    }
+    // Double-quote the value, escaping `\` then `"` so the quoted scalar is valid YAML.
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(LineEdit {
+        line,
+        new_line: format!("{indent}{key}: \"{escaped}\""),
+    })
+}
+
+/// Apply the available deterministic frontmatter fixes to `text`, returning the fixed text and the
+/// 1-based line fixed, or `None` when nothing applies. Pure (no I/O): the caller reads and writes.
+/// Today the one concrete fixer is the `frontmatter-invalid` quote-the-value fix ([`quote_value_fix`]);
+/// it re-shapes text the author already wrote and never fabricates content (the no-dummy-values norm).
+/// The YAML parser reports one frontmatter error at a time, so this fixes one line per call; a caller
+/// that wants to clear a cascade re-runs after writing. More `Auto` fixers plug in here as they gain a
+/// concrete edit.
+pub fn fix_frontmatter(text: &str) -> Option<(String, usize)> {
+    let parsed = crate::parse::parse(text);
+    let e = parsed.frontmatter_error.as_ref()?;
+    if e.code != "frontmatter-invalid" {
+        return None;
+    }
+    let edit = quote_value_fix(text, e.line?)?;
+    Some((replace_line(text, edit.line, &edit.new_line)?, edit.line))
+}
+
+/// Replace the 1-based `line`'s content in `text` with `new_line`, preserving every other byte (other
+/// lines, the trailing newline or its absence). Returns `None` if `line` is out of range.
+fn replace_line(text: &str, line: usize, new_line: &str) -> Option<String> {
+    let mut start = 0;
+    for _ in 1..line {
+        let nl = text[start..].find('\n')?;
+        start += nl + 1;
+    }
+    let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    let mut out = String::with_capacity(text.len() + new_line.len());
+    out.push_str(&text[..start]);
+    out.push_str(new_line);
+    out.push_str(&text[end..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fix_frontmatter_quotes_the_value_and_preserves_the_file() {
+        let text = "---\nname: demo\ndescription: Use when the user says: hi\n---\n\n# Body\n";
+        let (fixed, line) = fix_frontmatter(text).expect("the mapping-values error is fixable");
+        assert_eq!(line, 3);
+        assert_eq!(
+            fixed,
+            "---\nname: demo\ndescription: \"Use when the user says: hi\"\n---\n\n# Body\n"
+        );
+        // The fixed text now parses (no frontmatter error), so a re-run is a no-op.
+        assert_eq!(fix_frontmatter(&fixed), None);
+    }
+
+    #[test]
+    fn fix_frontmatter_declines_when_nothing_is_wrong() {
+        assert_eq!(
+            fix_frontmatter("---\nname: demo\ndescription: a fine value\n---\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn quote_fix_wraps_an_unquoted_value_with_a_colon() {
+        // The classic case: a `: ` inside the value (line 3) makes YAML see a nested mapping.
+        let text = "---\nname: demo\ndescription: Use this when the user says: do the thing\n---\n";
+        let e = quote_value_fix(text, 3).expect("line 3 is the quotable shape");
+        assert_eq!(e.line, 3);
+        assert_eq!(
+            e.new_line,
+            "description: \"Use this when the user says: do the thing\""
+        );
+    }
+
+    #[test]
+    fn quote_fix_preserves_indentation_and_escapes_quotes() {
+        let text = "  key: a: b \"c\"\n";
+        let e = quote_value_fix(text, 1).expect("quotable");
+        assert_eq!(e.new_line, "  key: \"a: b \\\"c\\\"\"");
+    }
+
+    #[test]
+    fn quote_fix_declines_non_matching_lines() {
+        // Already quoted, no offending colon, a bare scheme colon, and a missing line: all `None`.
+        assert_eq!(
+            quote_value_fix("key: \"a: b\"\n", 1),
+            None,
+            "already quoted"
+        );
+        assert_eq!(
+            quote_value_fix("name: demo\n", 1),
+            None,
+            "no offending colon"
+        );
+        assert_eq!(
+            quote_value_fix("url: https://x.com\n", 1),
+            None,
+            "scheme colon is valid YAML"
+        );
+        assert_eq!(quote_value_fix("key: v\n", 99), None, "no such line");
+    }
 
     #[test]
     fn uppercase_only_name_is_auto_lowercase_and_names_the_value() {

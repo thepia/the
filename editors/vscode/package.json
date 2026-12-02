@@ -1,0 +1,124 @@
+{
+  "name": "agent-flows",
+  "displayName": "Thepia Personal Flows",
+  "description": "Looking after the data and work flowing through your Personal Devices.",
+  "version": "0.5.0",
+  "publisher": "thepia",
+  "icon": "icon.png",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://thepia.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Thepia/the.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": "https://github.com/Thepia/the/issues",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "thepia",
+    "agent-skills",
+    "skills",
+    "lint",
+    "claude-code"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "workspaceContains:**/SKILL.md",
+    "workspaceContains:**/.claude/agents/**/*.md"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Thepia Personal Flows",
+      "properties": {
+        "thepia.lsp.serverPath": {
+          "type": "string",
+          "default": "the",
+          "markdownDescription": "Path to the `the` CLI that hosts the language server (the editor runs `the proxy lsp`). Defaults to `the` on `PATH` (preferring `~/.thepia/bin/the`); set an absolute path (e.g. a `target/release/the`) for a local build."
+        },
+        "thepia.lsp.serverArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "proxy",
+            "lsp"
+          ],
+          "description": "Arguments passed to the server command. The editor endpoint is `the proxy lsp`, started over stdio."
+        },
+        "thepia.lsp.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Trace the JSON-RPC traffic between VS Code and the language server (`the proxy lsp`)."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "thepia.lsp.analyze",
+        "title": "Analyze with Thepia",
+        "category": "Thepia",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "thepia.lsp.showOutput",
+        "title": "Show Language Server Output",
+        "category": "Thepia"
+      },
+      {
+        "command": "thepia.lsp.relint",
+        "title": "Re-lint Workspace",
+        "category": "Thepia",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "thepia.lsp.restart",
+        "title": "Restart Language Server",
+        "category": "Thepia",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "thepia.lsp.menu",
+        "title": "Actions",
+        "category": "Thepia"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "thepia.lsp.analyze",
+          "group": "navigation",
+          "when": "resourceFilename == SKILL.md || resourcePath =~ /[\\\\/]\\.claude[\\\\/]agents[\\\\/]/"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run bundle",
+    "bundle": "npx --yes esbuild src/extension.ts --bundle --platform=node --target=node18 --external:vscode --format=cjs --outfile=out/extension.js",
+    "compile": "tsc -p ./",
+    "typecheck": "tsc -p ./ --noEmit",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.75.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.4.0"
+  }
+}

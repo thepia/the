@@ -33,6 +33,11 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
+    # Permissive / public-domain, introduced by the LSP file-watch (`notify`): `notify` is CC0-1.0,
+    # `inotify`/`inotify-sys` (Linux targets) are ISC. Both are OSI-permissive / public-domain, no
+    # copyleft, consistent with the all-permissive tree.
+    "ISC",
+    "CC0-1.0",
 ]
 confidence-threshold = 0.9
 
@@ -42,6 +47,14 @@ multiple-versions = "deny"
 wildcards = "deny"
 # Our own workspace crates are path deps carrying a concrete version, so no wildcard exception needed.
 allow-wildcard-paths = false
+# Tolerate ONLY these specific crates' duplicate versions, so a NEW accidental duplicate still fails the
+# gate (surgical, not a blanket `warn`). Both are ubiquitous transitive duplicates we do not control:
+#   syn 2.x + 3.x  — proc-macro deps split across the two major lines.
+#   hashbrown 0.14 (dashmap -> ractor) + 0.17 (indexmap and others).
+skip = [
+    { crate = "syn", reason = "transitive proc-macro split across 2.x/3.x; not ours to dedupe" },
+    { crate = "hashbrown", reason = "0.14 via dashmap/ractor, 0.17 elsewhere; transitive" },
+]
 
 # --- Source trust: crates.io only; reject unknown registries and any git dependency ---------------
 [sources]

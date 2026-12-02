@@ -1,5 +1,6 @@
 # Rust
 /target
+/target-nocache
 
 # Nix
 /result
@@ -14,9 +15,21 @@
 # record lives in docs/ (see docs/skills/).
 docs/scratch/
 
+# VS Code extension build artifacts (editors/vscode): installed deps, compiled JS, and packed .vsix
+# are built from source, never committed. The extension source (src/, package.json) is tracked.
+editors/vscode/node_modules/
+editors/vscode/out/
+editors/vscode/*.vsix
+
 # OS / editor
 .DS_Store
 .idea/
 *.swp
 
 .claude/**/*-workspace
+
+# isolated no-sccache build output (just build-nocache)
+target-nocache/
+
+# Local packaging artifacts (maturin wheels, release staging)
+/dist/

@@ -1,0 +1,17 @@
+# `the doctor` — diagnose thepia: versions, daemon health, and the silent daemon-lifecycle verbs
+# (SPEC-0007 DOC1-4). A routable `the_output::command::Target`, registered into the `the` pipeline.
+# Lean: it speaks the thepiad control socket directly (framed JSON over a Unix socket) and resolves the
+# `thepiad` binary by path, so it does NOT depend on the heavy `thepiad` crate (keeps the CLI small).
+[package]
+name = "the-doctor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+the-output = { path = "../the-output", version = "0.5.0" }
+clap.workspace = true
+serde_json.workspace = true

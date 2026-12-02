@@ -21,12 +21,41 @@ build-release:
     . scripts/sccache-env.sh
     cargo build --workspace --release
 
+# Debug build WITHOUT sccache, into an ISOLATED target dir (`target-nocache/`). Use when a
+# sccache-built binary misbehaves (e.g. a bad cached object producing a broken binary): this gives a
+# trustworthy binary built from fresh objects. It does NOT touch, use, wipe, or poison the shared
+# sccache cache, and it does NOT mix configs into the shared `target/` (which would corrupt it). See
+# .claude/rules/sccache-is-sacred.md. Example: `just build-nocache -p thepiad --bin thepiad`.
+build-nocache *args="--workspace":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR="target-nocache" RUSTC_WRAPPER="" CARGO_INCREMENTAL=0
+    echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
+    cargo build {{args}}
+
 # Run `the` with arguments, e.g. `just run skills list`.
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
     cargo run --quiet --bin the -- {{args}}
+
+# Emit the thepiad conformance report (WORK-0047) to target/daemon-conformance-report.json, behind
+# the `conformance` cargo feature (a debug/dev flag). The spec repo's `just daemon-conformance`
+# reconciles it against the claim manifest. Repeatable; needs no running daemon.
+conformance-report:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo run --quiet --features conformance --bin thepiad -- --emit-conformance target/daemon-conformance-report.json
+
+# Measure thepiad latency (WORK-0047): in-process actor-call overhead + control-socket ping
+# round-trip (p50/p99/max), behind the `conformance` dev feature. Prints numbers; not a gate.
+perf:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo run --quiet --release --features conformance --bin thepiad -- --perf
 
 # Unit tests only (the pre-commit hook gate).
 test-unit:
@@ -115,6 +144,14 @@ npm-publish-release *args:
 # profile. e.g. `just finish-sign`, `just finish-sign 0.1.0 --dry-run`, `... 0.1.0 --no-notarize`.
 finish-sign *args:
     bash scripts/finish-sign.sh {{args}}
+
+# PyPI dry-run (WORK-0032): build the binary wheel via maturin (bin bindings) and validate it, no upload.
+# Proves the `pip install thepia` / `uvx thepia` / `uv tool install thepia` channel. The REAL publish is
+# the release workflow via PyPI Trusted Publishing (OIDC, no token). Needs uv (uvx maturin / uvx twine).
+pypi-dry-run:
+    uvx maturin build --bindings bin -o dist
+    uvx twine check dist/*.whl
+    uvx --from dist/thepia-*.whl thepia --version
 
 # Use the repo's git hooks (.githooks/).
 install-hooks:
