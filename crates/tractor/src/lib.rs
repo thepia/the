@@ -16,6 +16,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// The daemon-side runtime layer (SPEC-0009 IMPL1 `runtime` feature). The lean CLI takes tractor at
+// default features and never compiles this.
+#[cfg(feature = "runtime")]
+pub mod providers;
+#[cfg(feature = "runtime")]
+pub use providers::{ProviderHandle, Providers};
+
 /// The envelope version byte (`WIRE6`): migrations are mechanical, old frames distinguishable.
 pub const WIRE_V: u8 = 1;
 

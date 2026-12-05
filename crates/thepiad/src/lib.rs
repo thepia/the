@@ -16,7 +16,6 @@ pub mod ahp;
 pub mod build;
 pub mod launch;
 pub mod lsp;
-pub mod providers;
 pub mod singleton;
 pub mod socket;
 pub mod watchdog;

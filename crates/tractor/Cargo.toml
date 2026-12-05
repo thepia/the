@@ -21,3 +21,11 @@ path = "src/lib.rs"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The `runtime` layer (daemons only): the actor runtime + routing hub. Kept optional so the lean CLI,
+# which takes tractor at default features, never pulls it (SPEC-0009 IMPL1; crate-boundary gate).
+tokio = { workspace = true, optional = true }
+
+[features]
+# The daemon-side actor runtime + routing hub (provider registry now; the generic edge registry,
+# supervision, launch, watchdog, and the reconnect loop migrate in next). Enables tokio.
+runtime = ["dep:tokio"]

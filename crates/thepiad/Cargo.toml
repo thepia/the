@@ -30,8 +30,9 @@ futures-util = { workspace = true }
 # The agent-config language server lints SKILL.md / agent definitions via the existing lint engines.
 the-skills = { path = "../the-skills", version = "0.5.0" }
 the-agents = { path = "../the-agents", version = "0.5.0" }
-# tractor (Thepia Routing Actor): the shared WIRE1 envelope for routed provider invocations (SPEC-0009).
-tractor = { path = "../tractor", version = "0.5.0" }
+# tractor (Thepia Routing Actor): the actor platform. The daemon enables the `runtime` layer (the
+# provider registry now; the generic edge registry, supervision, launch, watchdog, reconnect migrate in).
+tractor = { path = "../tractor", version = "0.5.0", features = ["runtime"] }
 # Bounded filesystem watch (SPEC-0006 PERF5): watches only the recognized config subtrees so the whole
 # local configuration is flagged, not just open buffers, without a workspace-root file-event storm.
 notify = { workspace = true }

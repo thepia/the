@@ -25,12 +25,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use tractor::Envelope;
+use tractor::{Envelope, Providers};
 
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
 use crate::launch::LaunchManager;
-use crate::providers::Providers;
 
 /// Largest control-socket frame accepted (1 MiB). Rejected before allocation.
 pub const MAX_FRAME: usize = 1 << 20;
@@ -393,7 +392,7 @@ impl Edge for RegisterEdge {
             > = Arc::new(Mutex::new(std::collections::HashMap::new()));
             core.providers.lock().await.register(
                 command.clone(),
-                crate::providers::ProviderHandle {
+                tractor::ProviderHandle {
                     about,
                     outbound: out_tx,
                     pending: pending.clone(),
