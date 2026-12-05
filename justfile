@@ -153,6 +153,23 @@ pypi-dry-run:
     uvx twine check dist/*.whl
     uvx --from dist/thepia-*.whl thepia --version
 
+# SPIKE (WORK-0070 / SPEC-0009 CAP3/VERB6): build the dev-only daemon-provided-command artifacts — a
+# thepiad with the `register`/`invoke`/`commands` edges (`--features spike`), the `the-chatd` demo
+# provider, and a `the` with the `chat` command compiled in. None of these ship in a release build.
+spike:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build -p thepiad --features spike --bin thepiad
+    cargo build -p the-chat --features daemon --bin the-chatd
+    # All bins of `thepia`: `the` re-execs into its sibling `thepia`, so both must carry the feature.
+    cargo build -p thepia --features spike
+
+# SPIKE: run the full three-process loop (hub + provider + `the chat`) on an isolated socket, proving
+# a daemon-provided command end to end, then stop both daemons gracefully. See scripts/spike-chat-demo.sh.
+spike-demo:
+    bash scripts/spike-chat-demo.sh
+
 # Use the repo's git hooks (.githooks/).
 install-hooks:
     git config core.hooksPath .githooks

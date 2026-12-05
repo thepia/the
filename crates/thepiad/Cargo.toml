@@ -39,6 +39,11 @@ notify = { workspace = true }
 # <path>`), which exercises the core actors and writes the WORK-0047 claim report the spec repo
 # reconciles. Never enabled in a release build.
 conformance = []
+# A dev-only compile flag for the provider-plugin spike (WORK-0070 / SPEC-0009 CAP3/VERB6): compiles
+# in the `register` / `invoke` / `commands` control-socket edges that let a connecting daemon
+# contribute a CLI command, and is the hub side the `the-chat` template exercises. Kept for reference,
+# NEVER enabled in a release build.
+spike = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

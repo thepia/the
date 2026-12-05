@@ -28,6 +28,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
 use crate::launch::LaunchManager;
+use crate::providers::Providers;
 
 /// Largest control-socket frame accepted (1 MiB). Rejected before allocation.
 pub const MAX_FRAME: usize = 1 << 20;
@@ -63,6 +64,9 @@ pub struct Core {
     pub started: Instant,
     pub shutdown: watch::Sender<bool>,
     pub launches: Arc<Mutex<LaunchManager>>,
+    /// Daemons that connected and registered a CLI command (SPEC-0009 `CAP3`; the `register` / `invoke`
+    /// / `commands` edges). Generic hub state; inert with no provider connected.
+    pub providers: Arc<Mutex<Providers>>,
 }
 
 impl Core {
@@ -78,6 +82,7 @@ impl Core {
             started: Instant::now(),
             shutdown,
             launches: Arc::new(Mutex::new(LaunchManager::new())),
+            providers: Arc::new(Mutex::new(Providers::default())),
         }
     }
 }
@@ -164,6 +169,14 @@ impl EdgeRegistry {
         r.register(Box::new(ShutdownEdge));
         r.register(Box::new(ChildrenEdge));
         r.register(Box::new(StallsEdge));
+        // The provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070). Dev-only: the mechanism exists
+        // to be exercised by the `the-chat` spike/template, which is also behind `spike`.
+        #[cfg(feature = "spike")]
+        {
+            r.register(Box::new(RegisterEdge));
+            r.register(Box::new(InvokeEdge));
+            r.register(Box::new(CommandsEdge));
+        }
         r
     }
 
@@ -337,6 +350,166 @@ impl Edge for SubscribeEdge {
                 }
             }
             Ok(())
+        })
+    }
+}
+
+// ---- provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070; dev-only behind `spike`) ----
+//
+// `register` (a connecting daemon advertises a command and holds its connection open as a route),
+// `invoke` (the CLI routes a command through the hub to the owning provider and awaits its correlated
+// reply), and `commands` (the surface of attached providers). The demo that drives them is `the-chat`.
+
+/// A process-wide, monotonically increasing correlation token. Unique among in-flight requests, which
+/// is all SPEC-0009 `VERB6` requires (not a secret); the matching reply carries the same token.
+#[cfg(feature = "spike")]
+static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
+/// bidirectional route. thepiad writes `invoke` frames to it and reads its `{"token":N,"reply":...}`
+/// frames back, matching each to the waiting caller by token. The connection IS the provider's inbox
+/// (capability = reference, PAT-08); closing it deregisters the command.
+#[cfg(feature = "spike")]
+struct RegisterEdge;
+#[cfg(feature = "spike")]
+impl Edge for RegisterEdge {
+    fn op(&self) -> &'static str {
+        "register"
+    }
+    fn handle<'a>(&'a self, ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let command = ctx.arg("command").to_string();
+            let about = ctx.arg("about").to_string();
+            // Destructure into disjoint locals so the split stream and the shutdown await don't
+            // conflict on a borrow of `ctx` (same shape as SubscribeEdge).
+            let core = ctx.core;
+            let stream = ctx.stream;
+            let shutdown = ctx.shutdown;
+            if command.is_empty() {
+                return write_json(stream, &json!({ "err": "register requires a command" })).await;
+            }
+
+            let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
+            let pending: Arc<
+                Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Value>>>,
+            > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            core.providers.lock().await.register(
+                command.clone(),
+                crate::providers::ProviderHandle {
+                    about,
+                    outbound: out_tx,
+                    pending: pending.clone(),
+                },
+            );
+            write_json(stream, &json!({ "ok": "registered", "command": command })).await?;
+
+            // The held connection is now bidirectional: push `invoke` frames out, read replies in,
+            // until the provider disconnects or the daemon shuts down.
+            let (mut rd, mut wr) = stream.split();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    out = out_rx.recv() => match out {
+                        Some(frame) => {
+                            if write_json(&mut wr, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    inbound = read_frame(&mut rd, MAX_FRAME) => match inbound {
+                        Ok(Some(body)) => {
+                            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            if let Some(tok) = v.get("token").and_then(|t| t.as_u64())
+                                && let Some(waiter) = pending.lock().await.remove(&tok)
+                            {
+                                let _ = waiter.send(v);
+                            }
+                        }
+                        _ => break, // clean EOF or a read error: the provider is gone
+                    },
+                }
+            }
+            // The route is gone: deregister so `invoke` reports it honestly rather than hanging.
+            core.providers.lock().await.unregister(&command);
+            Ok(())
+        })
+    }
+}
+
+/// `invoke`: route a command to its provider and relay the correlated reply. The CLI sends
+/// `{"op":"invoke","command":"chat","text":"ping"}`; thepiad mints a token, pushes an `invoke` frame
+/// onto the provider's held connection, and awaits the matching reply. Terminate-never-hang (SPEC-0009
+/// `VERB7`): a timeout or a gone provider yields an error, never a wedged caller.
+#[cfg(feature = "spike")]
+struct InvokeEdge;
+#[cfg(feature = "spike")]
+impl Edge for InvokeEdge {
+    fn op(&self) -> &'static str {
+        "invoke"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            let command = ctx.arg("command").to_string();
+            let text = ctx.arg("text").to_string();
+
+            let Some(handle) = ctx.core.providers.lock().await.get(&command) else {
+                return ctx
+                    .reply(&json!({ "err": "no-provider", "command": command }))
+                    .await;
+            };
+
+            let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+            handle.pending.lock().await.insert(token, tx);
+
+            let invoke = json!({ "token": token, "command": command, "text": text });
+            if handle.outbound.send(invoke).await.is_err() {
+                handle.pending.lock().await.remove(&token);
+                return ctx
+                    .reply(&json!({ "err": "provider-gone", "command": command }))
+                    .await;
+            }
+
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+                Ok(Ok(reply)) => {
+                    let answer = reply.get("reply").cloned().unwrap_or(Value::Null);
+                    ctx.reply(&json!({ "ok": answer })).await
+                }
+                _ => {
+                    // Timed out or the provider's read loop dropped the waiter: discard and report.
+                    handle.pending.lock().await.remove(&token);
+                    ctx.reply(&json!({ "err": "timeout", "command": command }))
+                        .await
+                }
+            }
+        })
+    }
+}
+
+/// `commands`: the commands currently contributed by connected providers (name + about). The CLI uses
+/// it to list daemon-provided commands and to explain, honestly, why `the <command>` is unavailable
+/// when no provider is attached (SPEC-0009 `CAP5`, onboarding-as-call-to-action).
+#[cfg(feature = "spike")]
+struct CommandsEdge;
+#[cfg(feature = "spike")]
+impl Edge for CommandsEdge {
+    fn op(&self) -> &'static str {
+        "commands"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let list: Vec<Value> = ctx
+                .core
+                .providers
+                .lock()
+                .await
+                .list()
+                .into_iter()
+                .map(|(command, about)| json!({ "command": command, "about": about }))
+                .collect();
+            ctx.reply(&json!({ "commands": list })).await
         })
     }
 }

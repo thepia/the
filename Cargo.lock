@@ -898,6 +898,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "the-chat"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "ractor",
+ "serde_json",
+ "the-output",
+ "tokio",
+]
+
+[[package]]
 name = "the-doctor"
 version = "0.5.0"
 dependencies = [
@@ -953,6 +964,7 @@ dependencies = [
  "serde",
  "serde_json",
  "the-agents",
+ "the-chat",
  "the-doctor",
  "the-output",
  "the-proxy",

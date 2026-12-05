@@ -71,6 +71,9 @@ async fn run_daemon() {
         started: std::time::Instant::now(),
         shutdown: sd_tx.clone(),
         launches: launches.clone(),
+        providers: Arc::new(tokio::sync::Mutex::new(
+            thepiad::providers::Providers::default(),
+        )),
     };
 
     let listener = match socket::bind(&path).await {
