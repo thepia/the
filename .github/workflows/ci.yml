@@ -56,6 +56,10 @@ jobs:
       # here so a red check blocks the PR, not just a local `just gate` nobody re-ran.
       - run: ./scripts/check-command-channels.sh
       - run: ./scripts/check-crate-boundaries.sh
+      # Feature-gated test modules must have a --features run, or they silently never run (the
+      # kept-spike lesson). uv provides the pinned Python (python-uv-shebang rule).
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: ./scripts/check-feature-test-coverage.py
       - name: Unused dependencies (cargo-machete)
         run: |
           # Pin to the 0.10.x line validated locally so CI and `just gate` agree on the findings.

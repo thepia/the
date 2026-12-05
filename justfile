@@ -119,6 +119,12 @@ crate-boundaries:
 unused-deps:
     cargo machete
 
+# Feature-gated test coverage: a `#[cfg(feature)]` test module does NOT run under `cargo test
+# --workspace` unless a `test-<feature>` run enables it. Fails if such a module has no `--features`
+# test wired into this justfile or CI (so feature-layered tests can't silently never run).
+feature-test-coverage:
+    ./scripts/check-feature-test-coverage.py
+
 # Supply-chain + dependency audit (cargo-deny: advisories, licenses, bans, sources). Config: deny.toml.
 # Install once with `brew install cargo-deny` (or `cargo install --locked cargo-deny`). CI enforces the
 # same check as a blocking job; this is the local parity. Advisories fetch the RustSec DB (needs network).
@@ -129,9 +135,9 @@ audit:
 bump level:
     ./scripts/bump-version.sh {{level}}
 
-# Everything CI checks on Rust: fmt-check + clippy + command-channels + crate-boundaries +
-# unused-deps + full tests.
-gate: fmt-check clippy command-channels crate-boundaries unused-deps test test-runtime
+# Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
+# boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
+gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:
