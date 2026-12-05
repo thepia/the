@@ -34,7 +34,7 @@ build-nocache *args="--workspace":
     cargo build {{args}}
 
 # Run `the` with arguments, e.g. `just run skills list` or, with a provider daemon up
-# (`just daemon-start`), `just run chat ping`. Built with the dev-only `spike` feature so daemon-
+# (`just chat-start`), `just run chat ping`. Built with the dev-only `spike` feature so daemon-
 # provided commands (e.g. `chat`) are present; the whole `thepia` package is built so the sibling
 # `thepia` binary `the` re-execs into (ensure_process_name) carries the feature too.
 run *args:
@@ -178,23 +178,25 @@ spike-demo:
 # SPIKE: start the hub (thepiad) + the chat provider (the-chatd) as background daemons on the DEFAULT
 # socket, so you can iterate with `just run chat <msg>`. Idempotent; builds the spike artifacts first.
 # thepiad starts via its graceful lifecycle (`the doctor daemon start`); the-chatd is tracked by a pidfile.
-daemon-start: spike
+chat-start: spike
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    target/debug/the doctor daemon start
-    if [ -f target/the-chatd.pid ] && kill -0 "$(cat target/the-chatd.pid)" 2>/dev/null; then
-        echo "the-chatd already running (pid $(cat target/the-chatd.pid))" >&2
-    else
-        # Detach so it survives this recipe shell exiting (nohup + disown), log to target/.
-        nohup target/debug/the-chatd >target/the-chatd.log 2>&1 &
-        echo $! > target/the-chatd.pid
-        disown
-        echo "started the-chatd (pid $(cat target/the-chatd.pid)); log: target/the-chatd.log" >&2
+    # Restart thepiad so you always test the freshly-built binary (the dev loop; `the` has no
+    # ensure-fresh yet, so a bare `start` would keep a stale resident daemon — ADR-0008).
+    target/debug/the doctor daemon restart
+    # Restart the-chatd too: kill any stale one, then start fresh, detached (survives this shell).
+    if [ -f target/the-chatd.pid ]; then
+        kill -TERM "$(cat target/the-chatd.pid)" 2>/dev/null || true
+        rm -f target/the-chatd.pid
     fi
+    nohup target/debug/the-chatd >target/the-chatd.log 2>&1 &
+    echo $! > target/the-chatd.pid
+    disown
+    echo "started the-chatd (pid $(cat target/the-chatd.pid)); log: target/the-chatd.log" >&2
 
 # SPIKE: stop the chat provider + the hub, gracefully (SIGTERM, never -9; daemon-lifecycle rule).
-daemon-stop:
+chat-stop:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh

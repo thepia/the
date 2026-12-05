@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use ractor::Actor;
 use the_chat::actor::{ChatActor, ChatMsg};
+use the_wire::Envelope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -133,21 +134,23 @@ async fn run() -> std::io::Result<()> {
             }
             frame = read_frame(&mut stream) => match frame {
                 Ok(Some(req)) => {
-                    let token = req.get("token").and_then(|t| t.as_u64());
-                    let text = req
+                    // The hub forwards a WIRE1 request envelope: `corr` is the correlation token, the
+                    // `payload` is our actor-message (for chat, `{"text": ...}`).
+                    let Ok(env) = serde_json::from_value::<Envelope>(req) else {
+                        continue; // ignore a frame we cannot decode as an envelope
+                    };
+                    let text = env
+                        .payload
                         .get("text")
                         .and_then(|t| t.as_str())
                         .unwrap_or("")
                         .to_string();
-                    // Route onto the actor (request/reply), then reply with the correlation token.
+                    // Route onto the actor (request/reply), then reply with the SAME corr (VERB6).
                     let answer = ractor::call!(chat, ChatMsg::Say, text)
                         .unwrap_or_else(|e| format!("chat actor error: {e}"));
-                    if let Some(token) = token {
-                        write_json(
-                            &mut stream,
-                            &serde_json::json!({ "token": token, "reply": answer }),
-                        )
-                        .await?;
+                    if let Some(corr) = env.corr {
+                        let reply = Envelope::reply(corr, "chat", serde_json::Value::String(answer));
+                        write_json(&mut stream, &serde_json::to_value(&reply)?).await?;
                     }
                 }
                 Ok(None) => {

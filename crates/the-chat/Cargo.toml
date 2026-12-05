@@ -27,6 +27,8 @@ required-features = ["daemon"]
 # The CLI side (the `Chat` Target compiled into `the`) is deliberately lean: no async runtime. It
 # speaks the control socket with a blocking std UnixStream, exactly like `the-doctor`.
 the-output = { path = "../the-output", version = "0.5.0" }
+# The shared WIRE1 envelope: the CLI client and the the-chatd provider both route through it.
+the-wire = { path = "../the-wire", version = "0.5.0" }
 clap = { workspace = true }
 serde_json = { workspace = true }
 # Only the daemon side needs the async runtime + the actor system (ADR-0007: Tokio + ractor).

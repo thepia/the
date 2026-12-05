@@ -25,6 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
+use the_wire::Envelope;
+
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
 use crate::launch::LaunchManager;
@@ -363,9 +365,10 @@ impl Edge for SubscribeEdge {
 static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
-/// bidirectional route. thepiad writes `invoke` frames to it and reads its `{"token":N,"reply":...}`
-/// frames back, matching each to the waiting caller by token. The connection IS the provider's inbox
-/// (capability = reference, PAT-08); closing it deregisters the command.
+/// bidirectional route. thepiad writes request [`Envelope`]s to it and reads reply envelopes back,
+/// matching each to the waiting caller by the envelope's `corr` token (SPEC-0009 `VERB6`). The
+/// connection IS the provider's inbox (capability = reference, PAT-08); closing it deregisters the
+/// command (SUP9: pending correlations are dropped with the route).
 struct RegisterEdge;
 impl Edge for RegisterEdge {
     fn op(&self) -> &'static str {
@@ -414,9 +417,10 @@ impl Edge for RegisterEdge {
                     },
                     inbound = read_frame(&mut rd, MAX_FRAME) => match inbound {
                         Ok(Some(body)) => {
+                            // A reply envelope carries the correlation token in `corr` (VERB6).
                             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                            if let Some(tok) = v.get("token").and_then(|t| t.as_u64())
-                                && let Some(waiter) = pending.lock().await.remove(&tok)
+                            if let Some(corr) = v.get("corr").and_then(|t| t.as_u64())
+                                && let Some(waiter) = pending.lock().await.remove(&corr)
                             {
                                 let _ = waiter.send(v);
                             }
@@ -432,10 +436,12 @@ impl Edge for RegisterEdge {
     }
 }
 
-/// `invoke`: route a command to its provider and relay the correlated reply. The CLI sends
-/// `{"op":"invoke","command":"chat","text":"ping"}`; thepiad mints a token, pushes an `invoke` frame
-/// onto the provider's held connection, and awaits the matching reply. Terminate-never-hang (SPEC-0009
-/// `VERB7`): a timeout or a gone provider yields an error, never a wedged caller.
+/// `invoke`: route a command to its provider and relay the correlated reply. The CLI sends a WIRE1
+/// [`Envelope`] (flattened under `op:"invoke"` for edge routing); thepiad mints the correlation token
+/// (SPEC-0009 `VERB6`), forwards the same envelope to the provider's held connection, and awaits the
+/// matching reply envelope, which it relays to the caller **verbatim**. Terminate-never-hang (`VERB7`):
+/// a timeout or a gone provider yields an error, never a wedged caller. The hub does **not** interpret
+/// the payload — it is the provider's actor-message, opaque to routing (CAP3).
 struct InvokeEdge;
 impl Edge for InvokeEdge {
     fn op(&self) -> &'static str {
@@ -444,8 +450,11 @@ impl Edge for InvokeEdge {
     fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
         Box::pin(async move {
             use std::sync::atomic::Ordering;
-            let command = ctx.arg("command").to_string();
-            let text = ctx.arg("text").to_string();
+            // The frame is a WIRE1 request envelope (plus `op`, which deserialization ignores).
+            let Ok(env) = serde_json::from_value::<Envelope>(ctx.req.clone()) else {
+                return ctx.reply(&json!({ "err": "bad-envelope" })).await;
+            };
+            let command = env.cap.clone();
 
             let Some(handle) = ctx.core.providers.lock().await.get(&command) else {
                 return ctx
@@ -457,8 +466,12 @@ impl Edge for InvokeEdge {
             let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
             handle.pending.lock().await.insert(token, tx);
 
-            let invoke = json!({ "token": token, "command": command, "text": text });
-            if handle.outbound.send(invoke).await.is_err() {
+            // Forward the same envelope with the hub-assigned correlation token (VERB6).
+            let Ok(fwd) = serde_json::to_value(env.with_corr(token)) else {
+                handle.pending.lock().await.remove(&token);
+                return ctx.reply(&json!({ "err": "bad-envelope" })).await;
+            };
+            if handle.outbound.send(fwd).await.is_err() {
                 handle.pending.lock().await.remove(&token);
                 return ctx
                     .reply(&json!({ "err": "provider-gone", "command": command }))
@@ -466,10 +479,8 @@ impl Edge for InvokeEdge {
             }
 
             match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
-                Ok(Ok(reply)) => {
-                    let answer = reply.get("reply").cloned().unwrap_or(Value::Null);
-                    ctx.reply(&json!({ "ok": answer })).await
-                }
+                // Relay the provider's reply envelope to the caller verbatim.
+                Ok(Ok(reply_env)) => ctx.reply(&reply_env).await,
                 _ => {
                     // Timed out or the provider's read loop dropped the waiter: discard and report.
                     handle.pending.lock().await.remove(&token);

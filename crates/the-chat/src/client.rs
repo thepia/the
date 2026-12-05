@@ -60,8 +60,12 @@ mod sock {
         s.set_read_timeout(Some(Duration::from_secs(15)))?;
         s.set_write_timeout(Some(Duration::from_secs(15)))?;
 
-        let req = serde_json::json!({ "op": "invoke", "command": command, "text": text });
-        let body = serde_json::to_vec(&req)?;
+        // Route through the hub as a WIRE1 request envelope, flattened under `op:"invoke"` so the
+        // control socket dispatches it to the `invoke` edge (SPEC-0009 WIRE1; the-wire).
+        let env = the_wire::Envelope::request(command, serde_json::json!({ "text": text }));
+        let mut frame = serde_json::to_value(&env)?;
+        frame["op"] = serde_json::Value::String("invoke".into());
+        let body = serde_json::to_vec(&frame)?;
         s.write_all(&(body.len() as u32).to_be_bytes())?;
         s.write_all(&body)?;
         s.flush()?;
@@ -79,20 +83,23 @@ mod sock {
         s.read_exact(&mut buf)?;
         let v: serde_json::Value = serde_json::from_slice(&buf)?;
 
-        if let Some(ok) = v.get("ok") {
-            // `{"ok": <answer>}`: a string renders directly, anything else via its JSON form.
-            let answer = ok
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| ok.to_string());
-            return Ok(Answer::Reply(answer));
+        // The reply is either a hub error frame `{"err":...}` or a WIRE1 reply envelope whose
+        // `payload` is the provider's answer.
+        if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
+            return Ok(match err {
+                "no-provider" => Answer::NoProvider,
+                "timeout" => Answer::Timeout,
+                "provider-gone" => Answer::ProviderGone,
+                other => Answer::Other(other.to_string()),
+            });
         }
-        let err = v.get("err").and_then(|e| e.as_str()).unwrap_or("unknown");
-        Ok(match err {
-            "no-provider" => Answer::NoProvider,
-            "timeout" => Answer::Timeout,
-            "provider-gone" => Answer::ProviderGone,
-            other => Answer::Other(other.to_string()),
-        })
+        let reply: the_wire::Envelope = serde_json::from_value(v)?;
+        // A string payload renders directly; anything else via its JSON form.
+        let answer = reply
+            .payload
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| reply.payload.to_string());
+        Ok(Answer::Reply(answer))
     }
 }

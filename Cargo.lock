@@ -905,6 +905,7 @@ dependencies = [
  "ractor",
  "serde_json",
  "the-output",
+ "the-wire",
  "tokio",
 ]
 
@@ -957,6 +958,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "the-wire"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "thepia"
 version = "0.5.0"
 dependencies = [
@@ -984,6 +993,7 @@ dependencies = [
  "serde_json",
  "the-agents",
  "the-skills",
+ "the-wire",
  "tokio",
  "tokio-tungstenite",
 ]

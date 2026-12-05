@@ -1,0 +1,142 @@
+//! The boundary envelope for routed actor messages (SPEC-0009 `WIRE1`/`ADDR2`/`VERB`).
+//!
+//! A command invocation that crosses a transport boundary — CLI → hub (thepiad) → provider daemon —
+//! is one [`Envelope`]. It is the single shape all three parties agree on, so routing a daemon-backed
+//! command is **one** mechanism (the hub matches a reply to its request by the `corr` token, VERB6),
+//! not a per-command ad-hoc JSON blob. In-process there is no envelope (native Rust types; `WIRE1`);
+//! this type appears only at the socket/mesh boundary.
+//!
+//! Codec is JSON here — the human/debug control plane (`WIRE3`); postcard (the `WIRE3` default) is the
+//! boundary codec a later increment swaps in. The fields are `WIRE1` verbatim so that swap is codec-only.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The envelope version byte (`WIRE6`): migrations are mechanical, old frames distinguishable.
+pub const WIRE_V: u8 = 1;
+
+/// The three message verbs (SPEC-0009 VERB), plus `Reply` for the correlated response (a reply is a
+/// new one-way message matched by `corr`, VERB6) and `Cast` (fire-and-forget, VERB4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verb {
+    Request,
+    Reply,
+    Stream,
+    Cancel,
+    Cast,
+}
+
+/// An actor address (SPEC-0009 `ADDR2`, reduced). `actor` names the capability/command; the node is
+/// implied `Local` for the local-socket leg, and gains an iroh `NodeId` when the mesh leg lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    pub actor: String,
+}
+
+impl Address {
+    pub fn new(actor: impl Into<String>) -> Self {
+        Self {
+            actor: actor.into(),
+        }
+    }
+}
+
+/// The `WIRE1` envelope. `to`/`reply_to` are addresses, `corr` is the correlation token (unique among
+/// the hub's in-flight requests to a provider), `verb` the message verb, `cap` the capability name
+/// (the routing key), `payload` the serialized arguments / result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub v: u8,
+    pub to: Address,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<Address>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corr: Option<u64>,
+    pub verb: Verb,
+    pub cap: String,
+    pub payload: Value,
+}
+
+impl Envelope {
+    /// A request to capability `cap` carrying `payload`, replying to `reply_to` (the caller). `corr` is
+    /// unset by the caller; the hub assigns it for the provider leg (VERB6).
+    pub fn request(cap: impl Into<String>, payload: Value) -> Self {
+        let cap = cap.into();
+        Self {
+            v: WIRE_V,
+            to: Address::new(cap.clone()),
+            reply_to: Some(Address::new("cli")),
+            corr: None,
+            verb: Verb::Request,
+            cap,
+            payload,
+        }
+    }
+
+    /// The correlated reply to a request: same `corr`, carrying the result `payload`.
+    pub fn reply(corr: u64, cap: impl Into<String>, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("cli"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Reply,
+            cap: cap.into(),
+            payload,
+        }
+    }
+
+    /// This envelope with `corr` set (the hub stamping the provider-leg correlation token).
+    pub fn with_corr(mut self, corr: u64) -> Self {
+        self.corr = Some(corr);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn request_round_trips_through_json() {
+        let e = Envelope::request("chat", json!({ "text": "ping" }));
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["cap"], "chat");
+        assert_eq!(v["to"]["actor"], "chat");
+        assert_eq!(v["verb"], "request");
+        assert!(v.get("corr").is_none(), "unset corr is omitted");
+        let back: Envelope = serde_json::from_value(v).unwrap();
+        assert_eq!(back.cap, "chat");
+        assert_eq!(back.payload["text"], "ping");
+    }
+
+    #[test]
+    fn reply_carries_corr_and_payload() {
+        let e = Envelope::reply(7, "chat", json!("pong"));
+        assert_eq!(e.corr, Some(7));
+        assert_eq!(e.verb, Verb::Reply);
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["corr"], 7);
+        assert_eq!(v["payload"], "pong");
+    }
+
+    #[test]
+    fn with_corr_stamps_the_token() {
+        let e = Envelope::request("chat", json!(null)).with_corr(42);
+        assert_eq!(e.corr, Some(42));
+    }
+
+    #[test]
+    fn deserialize_ignores_unknown_fields_like_op() {
+        // The CLI->hub frame adds `op:"invoke"` for edge routing; it must not break envelope decoding.
+        let v = json!({
+            "op": "invoke", "v": 1, "to": {"actor": "chat"}, "verb": "request",
+            "cap": "chat", "payload": {"text": "hi"}
+        });
+        let e: Envelope = serde_json::from_value(v).unwrap();
+        assert_eq!(e.cap, "chat");
+    }
+}
