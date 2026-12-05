@@ -98,6 +98,11 @@ links:
 command-channels:
     ./scripts/check-command-channels.sh
 
+# Crate-boundary / layering: the lean CLI stays runtime-free; tractor's runtime is feature-gated
+# (SPEC-0009 IMPL1). Fails if a default build drags tokio/ractor into a lean crate.
+crate-boundaries:
+    ./scripts/check-crate-boundaries.sh
+
 # Supply-chain + dependency audit (cargo-deny: advisories, licenses, bans, sources). Config: deny.toml.
 # Install once with `brew install cargo-deny` (or `cargo install --locked cargo-deny`). CI enforces the
 # same check as a blocking job; this is the local parity. Advisories fetch the RustSec DB (needs network).
@@ -108,8 +113,8 @@ audit:
 bump level:
     ./scripts/bump-version.sh {{level}}
 
-# Everything CI checks on Rust: fmt-check + clippy + command-channels + full tests.
-gate: fmt-check clippy command-channels test
+# Everything CI checks on Rust: fmt-check + clippy + command-channels + crate-boundaries + full tests.
+gate: fmt-check clippy command-channels crate-boundaries test
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:
