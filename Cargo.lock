@@ -902,7 +902,6 @@ name = "the-chat"
 version = "0.5.0"
 dependencies = [
  "clap",
- "ractor",
  "serde_json",
  "the-output",
  "tokio",
@@ -1135,6 +1134,7 @@ dependencies = [
 name = "tractor"
 version = "0.5.0"
 dependencies = [
+ "ractor",
  "serde",
  "serde_json",
  "tokio",

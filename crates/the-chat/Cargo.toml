@@ -27,14 +27,16 @@ required-features = ["daemon"]
 # The CLI side (the `Chat` Target compiled into `the`) is deliberately lean: no async runtime. It
 # speaks the control socket with a blocking std UnixStream, exactly like `the-doctor`.
 the-output = { path = "../the-output", version = "0.5.0" }
-# tractor (Thepia Routing Actor): the CLI client and the the-chatd provider both route through it.
+# tractor (Thepia Routing Actor): the CLI client routes through its runtime-free core; the the-chatd
+# provider uses its `runtime` layer (the capability-actor contract + serve loop), enabled by `daemon`.
 tractor = { path = "../tractor", version = "0.5.0" }
 clap = { workspace = true }
 serde_json = { workspace = true }
-# Only the daemon side needs the async runtime + the actor system (ADR-0007: Tokio + ractor).
+# Only the daemon side needs the async runtime (to drive `tractor::serve_provider`). The actor system
+# (ractor) comes transitively through `tractor/runtime`; the-chatd never touches it directly (IMPL3).
 tokio = { workspace = true, optional = true }
-ractor = { workspace = true, optional = true }
 
 [features]
-# The demo daemon (`the-chatd`): the chat actor + its control-socket provider loop. Dev-only.
-daemon = ["dep:tokio", "dep:ractor"]
+# The demo daemon (`the-chatd`): implements `tractor::Capability` and runs `tractor::serve_provider`.
+# Enables tokio (the runtime) and tractor's daemon-side `runtime` layer. Dev-only.
+daemon = ["dep:tokio", "tractor/runtime"]

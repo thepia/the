@@ -10,6 +10,12 @@
 # lifecycle notices to stderr and returns structured diagnostics over its control socket, rather than
 # rendering through the CLI `Results` type). The binary (`crates/the`) legitimately holds no command
 # logic. Keep this wired into `just gate`.
+#
+# `src/bin/` is also excluded: a binary is an ENTRY POINT (a daemon like `the-chatd`, or a CLI driver),
+# not a command crate's output surface. Per the cli-diagnostics rule (R1/R3) a daemon writes its
+# lifecycle notices to stderr with `eprintln!` and returns structured diagnostics over its socket; the
+# `Results`-rendering discipline governs the library `Target` surface (lib.rs, client.rs, …), which this
+# check still scans. (the-chat is dual: a `the chat` command crate AND the demo provider daemon bin.)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -26,7 +32,8 @@ for dir in crates/the-*/; do
   [ "$name" = "the-output" ] && continue
   [ "$name" = "thepiad" ] && continue
   [ -d "$dir/src" ] || continue
-  if hits="$(grep -rnE "$pattern" "$dir/src" 2>/dev/null)"; then
+  # Skip `src/bin/` entry points (daemon / CLI drivers follow the stderr channel rule, not Results).
+  if hits="$(grep -rnE "$pattern" "$dir/src" --exclude-dir=bin 2>/dev/null)"; then
     echo "command-channels: $name writes output directly; route it through the_output::command::Results"
     echo "$hits"
     violations=1

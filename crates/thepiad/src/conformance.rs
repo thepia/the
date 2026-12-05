@@ -370,7 +370,7 @@ async fn check_oversized_frame_rejected() -> Result<(), String> {
     let (ticker, _) = Actor::spawn(None, Ticker, ())
         .await
         .map_err(|e| e.to_string())?;
-    let core = Core::new(echo.clone(), ticker.clone());
+    let core = Core::new(echo.clone(), ticker.clone()).await;
     let listener = socket::bind(&path).await.map_err(|e| e.to_string())?;
     let (sd_tx, sd_rx) = watch::channel(false);
     let server = tokio::spawn(socket::serve(
@@ -424,7 +424,7 @@ async fn check_edge_isolation() -> Result<(), String> {
     let (ticker, _) = Actor::spawn(None, Ticker, ())
         .await
         .map_err(|e| e.to_string())?;
-    let core = Core::new(echo.clone(), ticker.clone());
+    let core = Core::new(echo.clone(), ticker.clone()).await;
     let listener = socket::bind(&path).await.map_err(|e| e.to_string())?;
     let (sd_tx, sd_rx) = watch::channel(false);
     let server = tokio::spawn(socket::serve(
@@ -510,7 +510,7 @@ async fn check_edge_registration() -> Result<(), String> {
     let (ticker, _) = Actor::spawn(None, Ticker, ())
         .await
         .map_err(|e| e.to_string())?;
-    let core = Core::new(echo.clone(), ticker.clone());
+    let core = Core::new(echo.clone(), ticker.clone()).await;
     let mut registry = EdgeRegistry::with_builtins();
     registry.register(Box::new(PongEdge));
     let listener = socket::bind(&path).await.map_err(|e| e.to_string())?;
@@ -567,7 +567,7 @@ async fn check_two_wire_formats() -> Result<(), String> {
     let (ticker, _) = Actor::spawn(None, Ticker, ())
         .await
         .map_err(|e| e.to_string())?;
-    let core = Core::new(echo.clone(), ticker.clone());
+    let core = Core::new(echo.clone(), ticker.clone()).await;
     let ul = socket::bind(&upath).await.map_err(|e| e.to_string())?;
     let (usd_tx, usd_rx) = watch::channel(false);
     let userver = tokio::spawn(socket::serve(

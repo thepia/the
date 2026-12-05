@@ -59,6 +59,10 @@ async fn run_daemon() {
 
     let (echo, _eh) = Actor::spawn(None, Echo, ()).await.expect("spawn echo");
     let (ticker, _th) = Actor::spawn(None, Ticker, ()).await.expect("spawn ticker");
+    // The router actor (SPEC-0009 IMPL3): the hub's routing core for daemon-provided commands.
+    let (router, _rh) = Actor::spawn(None, tractor::Router, ())
+        .await
+        .expect("spawn router");
 
     // The daemon's lifecycle context: a shutdown signal the `shutdown` edge can fire, and the launcher
     // registry (thepiad's supervisor role) shared between the `children` edge and the shutdown path.
@@ -71,7 +75,7 @@ async fn run_daemon() {
         started: std::time::Instant::now(),
         shutdown: sd_tx.clone(),
         launches: launches.clone(),
-        providers: Arc::new(tokio::sync::Mutex::new(tractor::Providers::default())),
+        router: router.clone(),
     };
 
     let listener = match socket::bind(&path).await {
@@ -99,6 +103,7 @@ async fn run_daemon() {
     let _ = server.await;
     echo.stop(None);
     ticker.stop(None);
+    router.stop(None);
     let _ = std::fs::remove_file(&path);
 }
 

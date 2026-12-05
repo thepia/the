@@ -24,8 +24,12 @@ serde_json = { workspace = true }
 # The `runtime` layer (daemons only): the actor runtime + routing hub. Kept optional so the lean CLI,
 # which takes tractor at default features, never pulls it (SPEC-0009 IMPL1; crate-boundary gate).
 tokio = { workspace = true, optional = true }
+# The actor system (ADR-0007: ractor) — the router actor (hub) and the generic capability actor
+# (provider). Runtime-only, so the lean CLI never links it (crate-boundary gate).
+ractor = { workspace = true, optional = true }
 
 [features]
-# The daemon-side actor runtime + routing hub (provider registry now; the generic edge registry,
-# supervision, launch, watchdog, and the reconnect loop migrate in next). Enables tokio.
-runtime = ["dep:tokio"]
+# The daemon-side actor runtime + routing hub: the router actor (IMPL3), the capability-actor contract
+# + provider serve loop, and the provider registry. (The generic edge registry, supervision, launch,
+# watchdog, and the reconnect loop migrate in next.) Enables tokio + ractor.
+runtime = ["dep:tokio", "dep:ractor"]

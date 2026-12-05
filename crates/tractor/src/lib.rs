@@ -19,9 +19,13 @@ use serde_json::Value;
 // The daemon-side runtime layer (SPEC-0009 IMPL1 `runtime` feature). The lean CLI takes tractor at
 // default features and never compiles this.
 #[cfg(feature = "runtime")]
-pub mod providers;
+pub mod provider;
 #[cfg(feature = "runtime")]
-pub use providers::{ProviderHandle, Providers};
+pub mod router;
+#[cfg(feature = "runtime")]
+pub use provider::{Capability, CapabilityActor, serve_provider};
+#[cfg(feature = "runtime")]
+pub use router::{InvokeError, InvokeResult, Router, RouterMsg};
 
 /// The envelope version byte (`WIRE6`): migrations are mechanical, old frames distinguishable.
 pub const WIRE_V: u8 = 1;
@@ -56,7 +60,7 @@ impl Address {
 /// The `WIRE1` envelope. `to`/`reply_to` are addresses, `corr` is the correlation token (unique among
 /// the hub's in-flight requests to a provider), `verb` the message verb, `cap` the capability name
 /// (the routing key), `payload` the serialized arguments / result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub v: u8,
     pub to: Address,

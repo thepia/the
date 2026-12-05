@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use tractor::{Envelope, Providers};
+use tractor::{Envelope, InvokeError, Router, RouterMsg};
 
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
@@ -65,17 +65,23 @@ pub struct Core {
     pub started: Instant,
     pub shutdown: watch::Sender<bool>,
     pub launches: Arc<Mutex<LaunchManager>>,
-    /// Daemons that connected and registered a CLI command (SPEC-0009 `CAP3`; the `register` / `invoke`
-    /// / `commands` edges). Generic hub state; inert with no provider connected.
-    pub providers: Arc<Mutex<Providers>>,
+    /// The **router actor** (SPEC-0009 `IMPL3`): owns the provider registry + correlation table and
+    /// routes daemon-provided commands by `corr` (the `register` / `invoke` / `commands` edges feed it).
+    /// A real, always-present capability; inert with no provider connected. The edges hold its ref and
+    /// never touch its state directly (no `Arc<Mutex>` threaded through a coroutine).
+    pub router: ActorRef<RouterMsg>,
 }
 
 impl Core {
     /// The actor refs with a **default** lifecycle context (a self-contained shutdown channel, detected
-    /// identity, empty launcher). For tests / perf / conformance that route edges but do not drive the
-    /// real lifecycle; the daemon overrides `shutdown` / `launches` with the ones it owns.
-    pub fn new(echo: ActorRef<EchoMsg>, ticker: ActorRef<TickerMsg>) -> Self {
+    /// identity, empty launcher, a freshly spawned router). For tests / perf / conformance that route
+    /// edges but do not drive the real lifecycle; the daemon overrides `shutdown` / `launches` with the
+    /// ones it owns and shares one long-lived `router`.
+    pub async fn new(echo: ActorRef<EchoMsg>, ticker: ActorRef<TickerMsg>) -> Self {
         let (shutdown, _rx) = watch::channel(false);
+        let (router, _h) = ractor::Actor::spawn(None, Router, ())
+            .await
+            .expect("spawn router actor");
         Self {
             echo,
             ticker,
@@ -83,7 +89,7 @@ impl Core {
             started: Instant::now(),
             shutdown,
             launches: Arc::new(Mutex::new(LaunchManager::new())),
-            providers: Arc::new(Mutex::new(Providers::default())),
+            router,
         }
     }
 }
@@ -353,21 +359,24 @@ impl Edge for SubscribeEdge {
     }
 }
 
-// ---- provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070) ----
+// ---- provider-plugin edges (SPEC-0009 CAP3/VERB6/IMPL3, WORK-0070) ----
 //
 // `register` (a connecting daemon advertises a command and holds its connection open as a route),
 // `invoke` (the CLI routes a command through the hub to the owning provider and awaits its correlated
-// reply), and `commands` (the surface of attached providers). The demo that drives them is `the-chat`.
+// reply), and `commands` (the surface of attached providers). All three feed the **router actor**
+// (`tractor::Router`): the edges are thin byte↔message I/O, the router owns the registry + correlation.
+// The demo that drives them is `the-chat`.
 
-/// A process-wide, monotonically increasing correlation token. Unique among in-flight requests, which
-/// is all SPEC-0009 `VERB6` requires (not a secret); the matching reply carries the same token.
-static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// How long the `invoke` edge waits for a provider's reply before reporting a timeout (VERB7). The
+/// router drops its parked caller when this port closes, so the correlation entry is reclaimed.
+const INVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
-/// bidirectional route. thepiad writes request [`Envelope`]s to it and reads reply envelopes back,
-/// matching each to the waiting caller by the envelope's `corr` token (SPEC-0009 `VERB6`). The
-/// connection IS the provider's inbox (capability = reference, PAT-08); closing it deregisters the
-/// command (SUP9: pending correlations are dropped with the route).
+/// **route** the router owns. This edge is the connection's thin I/O task (IMPL3): it pushes request
+/// [`Envelope`]s the router hands it onto the wire, reads reply envelopes back and forwards them to the
+/// router as [`RouterMsg::Reply`] (matched to the caller by `corr`, VERB6). The connection IS the
+/// provider's inbox (capability = reference, PAT-08); closing it unregisters the command, and the
+/// router fails that command's pending invokes (SUP9).
 struct RegisterEdge;
 impl Edge for RegisterEdge {
     fn op(&self) -> &'static str {
@@ -386,61 +395,61 @@ impl Edge for RegisterEdge {
                 return write_json(stream, &json!({ "err": "register requires a command" })).await;
             }
 
-            let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
-            let pending: Arc<
-                Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Value>>>,
-            > = Arc::new(Mutex::new(std::collections::HashMap::new()));
-            core.providers.lock().await.register(
-                command.clone(),
-                tractor::ProviderHandle {
-                    about,
-                    outbound: out_tx,
-                    pending: pending.clone(),
-                },
-            );
+            // The router pushes outbound request envelopes onto this channel; the I/O loop below drains
+            // it to the wire. Registration is a call so the ack is the router's, not a local guess.
+            let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(64);
+            if ractor::call!(core.router, |ack| RouterMsg::Register {
+                command: command.clone(),
+                about,
+                outbound: out_tx,
+                ack,
+            })
+            .is_err()
+            {
+                return write_json(stream, &json!({ "err": "router unavailable" })).await;
+            }
             write_json(stream, &json!({ "ok": "registered", "command": command })).await?;
 
-            // The held connection is now bidirectional: push `invoke` frames out, read replies in,
-            // until the provider disconnects or the daemon shuts down.
+            // The held connection is now bidirectional: push request envelopes out, read reply
+            // envelopes in and hand them to the router, until the provider disconnects or we shut down.
             let (mut rd, mut wr) = stream.split();
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     out = out_rx.recv() => match out {
-                        Some(frame) => {
+                        Some(env) => {
+                            let Ok(frame) = serde_json::to_value(&env) else { continue };
                             if write_json(&mut wr, &frame).await.is_err() {
                                 break;
                             }
                         }
-                        None => break,
+                        None => break, // the router dropped the route
                     },
                     inbound = read_frame(&mut rd, MAX_FRAME) => match inbound {
                         Ok(Some(body)) => {
-                            // A reply envelope carries the correlation token in `corr` (VERB6).
-                            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                            if let Some(corr) = v.get("corr").and_then(|t| t.as_u64())
-                                && let Some(waiter) = pending.lock().await.remove(&corr)
-                            {
-                                let _ = waiter.send(v);
+                            // A reply envelope carries the correlation token in `corr` (VERB6); hand it
+                            // to the router to complete the parked caller.
+                            if let Ok(env) = serde_json::from_slice::<Envelope>(&body) {
+                                let _ = core.router.send_message(RouterMsg::Reply { env });
                             }
                         }
                         _ => break, // clean EOF or a read error: the provider is gone
                     },
                 }
             }
-            // The route is gone: deregister so `invoke` reports it honestly rather than hanging.
-            core.providers.lock().await.unregister(&command);
+            // The route is gone: unregister so `invoke` reports it honestly (and SUP9 fails pendings).
+            let _ = core.router.send_message(RouterMsg::Unregister { command });
             Ok(())
         })
     }
 }
 
 /// `invoke`: route a command to its provider and relay the correlated reply. The CLI sends a WIRE1
-/// [`Envelope`] (flattened under `op:"invoke"` for edge routing); thepiad mints the correlation token
-/// (SPEC-0009 `VERB6`), forwards the same envelope to the provider's held connection, and awaits the
-/// matching reply envelope, which it relays to the caller **verbatim**. Terminate-never-hang (`VERB7`):
-/// a timeout or a gone provider yields an error, never a wedged caller. The hub does **not** interpret
-/// the payload — it is the provider's actor-message, opaque to routing (CAP3).
+/// [`Envelope`] (flattened under `op:"invoke"` for edge routing); this edge hands it to the router,
+/// which mints the correlation token (VERB6), forwards it to the provider, and answers when the
+/// matching reply arrives. The reply envelope is relayed to the caller **verbatim**. Terminate-never-
+/// hang (VERB7): a gone provider or a timeout yields an error frame, never a wedged caller. The hub
+/// does **not** interpret the payload — it is the provider's actor-message, opaque to routing (CAP3).
 struct InvokeEdge;
 impl Edge for InvokeEdge {
     fn op(&self) -> &'static str {
@@ -448,52 +457,39 @@ impl Edge for InvokeEdge {
     }
     fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
         Box::pin(async move {
-            use std::sync::atomic::Ordering;
             // The frame is a WIRE1 request envelope (plus `op`, which deserialization ignores).
             let Ok(env) = serde_json::from_value::<Envelope>(ctx.req.clone()) else {
                 return ctx.reply(&json!({ "err": "bad-envelope" })).await;
             };
             let command = env.cap.clone();
 
-            let Some(handle) = ctx.core.providers.lock().await.get(&command) else {
-                return ctx
-                    .reply(&json!({ "err": "no-provider", "command": command }))
-                    .await;
-            };
-
-            let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
-            handle.pending.lock().await.insert(token, tx);
-
-            // Forward the same envelope with the hub-assigned correlation token (VERB6).
-            let Ok(fwd) = serde_json::to_value(env.with_corr(token)) else {
-                handle.pending.lock().await.remove(&token);
-                return ctx.reply(&json!({ "err": "bad-envelope" })).await;
-            };
-            if handle.outbound.send(fwd).await.is_err() {
-                handle.pending.lock().await.remove(&token);
-                return ctx
-                    .reply(&json!({ "err": "provider-gone", "command": command }))
-                    .await;
-            }
-
-            match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
-                // Relay the provider's reply envelope to the caller verbatim.
-                Ok(Ok(reply_env)) => ctx.reply(&reply_env).await,
-                _ => {
-                    // Timed out or the provider's read loop dropped the waiter: discard and report.
-                    handle.pending.lock().await.remove(&token);
-                    ctx.reply(&json!({ "err": "timeout", "command": command }))
-                        .await
+            // Ask the router to route it; its own reply port closing on timeout reclaims the parked
+            // correlation entry (VERB7).
+            let routed = ractor::call_t!(
+                ctx.core.router,
+                |reply| RouterMsg::Invoke { env, reply },
+                INVOKE_TIMEOUT.as_millis() as u64
+            );
+            let frame = match routed {
+                Ok(Ok(reply_env)) => serde_json::to_value(&reply_env)
+                    .unwrap_or_else(|_| json!({ "err": "bad-envelope" })),
+                Ok(Err(InvokeError::NoProvider)) => {
+                    json!({ "err": "no-provider", "command": command })
                 }
-            }
+                Ok(Err(InvokeError::ProviderGone)) => {
+                    json!({ "err": "provider-gone", "command": command })
+                }
+                // call_t! timed out (or the router is gone): the provider never answered in time.
+                Err(_) => json!({ "err": "timeout", "command": command }),
+            };
+            ctx.reply(&frame).await
         })
     }
 }
 
-/// `commands`: the commands currently contributed by connected providers (name + about). The CLI uses
-/// it to list daemon-provided commands and to explain, honestly, why `the <command>` is unavailable
-/// when no provider is attached (SPEC-0009 `CAP5`, onboarding-as-call-to-action).
+/// `commands`: the commands currently contributed by connected providers (name + about), read from the
+/// router. The CLI uses it to list daemon-provided commands and to explain, honestly, why
+/// `the <command>` is unavailable when no provider is attached (SPEC-0009 `CAP5`, call-to-action).
 struct CommandsEdge;
 impl Edge for CommandsEdge {
     fn op(&self) -> &'static str {
@@ -501,15 +497,14 @@ impl Edge for CommandsEdge {
     }
     fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
         Box::pin(async move {
-            let list: Vec<Value> = ctx
-                .core
-                .providers
-                .lock()
-                .await
-                .list()
-                .into_iter()
-                .map(|(command, about)| json!({ "command": command, "about": about }))
-                .collect();
+            let list: Vec<Value> =
+                match ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                    Ok(pairs) => pairs
+                        .into_iter()
+                        .map(|(command, about)| json!({ "command": command, "about": about }))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
             ctx.reply(&json!({ "commands": list })).await
         })
     }

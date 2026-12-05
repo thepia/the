@@ -41,7 +41,7 @@ impl Server {
         let (sd_tx, sd_rx) = watch::channel(false);
         // Wire the core's shutdown signal to the same channel serve() watches, so the `shutdown` edge
         // actually stops this server (as it does in the real daemon).
-        let mut core = Core::new(echo.clone(), ticker.clone());
+        let mut core = Core::new(echo.clone(), ticker.clone()).await;
         core.shutdown = sd_tx.clone();
         let listener = socket::bind(&path).await.expect("bind");
         let handle = tokio::spawn(socket::serve(listener, core, Arc::new(registry), sd_rx));
@@ -220,6 +220,130 @@ async fn a_registered_edge_routes_with_zero_dispatch_change() {
     let resp = c.recv().await.expect("recv").expect("some response");
     assert_eq!(resp.get("ok").and_then(|v| v.as_str()), Some("pong"));
 
+    srv.stop().await;
+}
+
+// ---- provider-plugin loop (SPEC-0009 CAP3/VERB6/IMPL3): register -> invoke -> reply through the
+// real router actor, end to end over the socket. The `the-chat` crate is the runnable demo; these
+// prove the hub half in the default gate.
+
+#[tokio::test]
+async fn provider_register_invoke_reply_round_trips_through_the_router() {
+    use tractor::Envelope;
+    let srv = Server::start("provider").await;
+
+    // 1. A provider registers `chat` and holds its connection as the route (its I/O is the register
+    //    edge's thin loop; the router owns the registry + correlation).
+    let mut provider = Conn::connect(&srv.path).await.expect("connect provider");
+    provider
+        .send(&json!({"op":"register","command":"chat","about":"demo"}))
+        .await
+        .expect("register");
+    let ack = provider.recv().await.expect("recv").expect("ack");
+    assert_eq!(ack.get("ok").and_then(|v| v.as_str()), Some("registered"));
+
+    // 2. The provider serves one invoke: read the forwarded request envelope, reply with the SAME
+    //    corr the hub stamped (VERB6).
+    let provider_task = tokio::spawn(async move {
+        let req = provider.recv().await.expect("recv req").expect("request");
+        let env: Envelope = serde_json::from_value(req).expect("request envelope");
+        let corr = env.corr.expect("hub-assigned corr");
+        assert_eq!(env.cap, "chat");
+        let text = env
+            .payload
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        let reply = Envelope::reply(corr, "chat", json!(format!("you said: {text}")));
+        provider
+            .send(&serde_json::to_value(&reply).expect("serialize reply"))
+            .await
+            .expect("send reply");
+    });
+
+    // 3. The CLI leg: invoke `chat` through the hub (WIRE1 request under `op:"invoke"`) and read the
+    //    relayed reply envelope.
+    let mut caller = Conn::connect(&srv.path).await.expect("connect caller");
+    let mut frame =
+        serde_json::to_value(Envelope::request("chat", json!({"text":"hi"}))).expect("serialize");
+    frame["op"] = json!("invoke");
+    caller.send(&frame).await.expect("invoke");
+    let resp = tokio::time::timeout(Duration::from_secs(5), caller.recv())
+        .await
+        .expect("reply within 5s (VERB7: never hangs)")
+        .expect("recv ok")
+        .expect("reply");
+    let reply: Envelope = serde_json::from_value(resp).expect("reply envelope");
+    assert_eq!(reply.payload, json!("you said: hi"));
+
+    provider_task.await.expect("provider task");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn invoke_with_no_provider_reports_it_without_hang() {
+    use tractor::Envelope;
+    let srv = Server::start("no-provider").await;
+    let mut caller = Conn::connect(&srv.path).await.expect("connect");
+    let mut frame =
+        serde_json::to_value(Envelope::request("ghost", json!(null))).expect("serialize");
+    frame["op"] = json!("invoke");
+    caller.send(&frame).await.expect("invoke");
+    let resp = tokio::time::timeout(Duration::from_secs(5), caller.recv())
+        .await
+        .expect("a terminal answer within 5s (VERB7)")
+        .expect("recv ok")
+        .expect("response");
+    assert_eq!(
+        resp.get("err").and_then(|v| v.as_str()),
+        Some("no-provider"),
+        "an unattached command is an honest terminal error, never a hang"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn commands_edge_reflects_an_attached_provider() {
+    let srv = Server::start("commands").await;
+
+    // No provider yet: the surface is empty (CAP5 — honest about what is attached).
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"commands"})).await.expect("send");
+    let before = c.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        before
+            .get("commands")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // A provider registers and holds its connection; the surface now lists it.
+    let mut provider = Conn::connect(&srv.path).await.expect("connect provider");
+    provider
+        .send(&json!({"op":"register","command":"chat","about":"ping-pong demo"}))
+        .await
+        .expect("register");
+    let _ack = provider.recv().await.expect("recv").expect("ack");
+
+    let mut c2 = Conn::connect(&srv.path).await.expect("connect");
+    c2.send(&json!({"op":"commands"})).await.expect("send");
+    let after = c2.recv().await.expect("recv").expect("response");
+    let cmds = after
+        .get("commands")
+        .and_then(|v| v.as_array())
+        .expect("commands array");
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0].get("command").and_then(|v| v.as_str()),
+        Some("chat")
+    );
+    assert_eq!(
+        cmds[0].get("about").and_then(|v| v.as_str()),
+        Some("ping-pong demo")
+    );
+
+    drop(provider);
     srv.stop().await;
 }
 

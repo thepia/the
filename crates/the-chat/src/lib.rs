@@ -20,9 +20,6 @@
 pub mod chat;
 pub mod client;
 
-#[cfg(feature = "daemon")]
-pub mod actor;
-
 use std::io::{self, Write};
 
 use clap::{Arg, ArgAction, Command as ClapCommand};

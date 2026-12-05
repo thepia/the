@@ -75,6 +75,16 @@ test:
     . scripts/sccache-env.sh
     cargo test --workspace
 
+# tractor's daemon-side runtime tests (the router actor + capability-actor contract, SPEC-0009 IMPL3).
+# They live behind the `runtime` feature, which a default `--workspace` run does NOT enable, so they
+# would otherwise never run in the gate. (The hub half is also covered end-to-end by thepiad's socket
+# integration tests, which DO run under `--workspace`.)
+test-runtime:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo test -p tractor --features runtime
+
 # Lints, warnings as errors.
 clippy:
     #!/usr/bin/env bash
@@ -121,7 +131,7 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + command-channels + crate-boundaries +
 # unused-deps + full tests.
-gate: fmt-check clippy command-channels crate-boundaries unused-deps test
+gate: fmt-check clippy command-channels crate-boundaries unused-deps test test-runtime
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:
