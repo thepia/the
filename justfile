@@ -103,6 +103,12 @@ command-channels:
 crate-boundaries:
     ./scripts/check-crate-boundaries.sh
 
+# Unused dependencies (catches a dep left dead after moving code between crates). Install once with
+# `cargo install cargo-machete --locked`. False positives (macro-only deps) go in a crate's
+# `[package.metadata.cargo-machete] ignored = [...]`.
+unused-deps:
+    cargo machete
+
 # Supply-chain + dependency audit (cargo-deny: advisories, licenses, bans, sources). Config: deny.toml.
 # Install once with `brew install cargo-deny` (or `cargo install --locked cargo-deny`). CI enforces the
 # same check as a blocking job; this is the local parity. Advisories fetch the RustSec DB (needs network).
@@ -113,8 +119,9 @@ audit:
 bump level:
     ./scripts/bump-version.sh {{level}}
 
-# Everything CI checks on Rust: fmt-check + clippy + command-channels + crate-boundaries + full tests.
-gate: fmt-check clippy command-channels crate-boundaries test
+# Everything CI checks on Rust: fmt-check + clippy + command-channels + crate-boundaries +
+# unused-deps + full tests.
+gate: fmt-check clippy command-channels crate-boundaries unused-deps test
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:

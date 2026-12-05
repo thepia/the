@@ -30,10 +30,7 @@ the-doctor = { path = "../the-doctor", version = "0.5.0" }
 # A spike/template command, compiled in only under the `spike` feature (dev-only, never in release).
 the-chat = { path = "../the-chat", version = "0.5.0", optional = true }
 clap.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-unicode-normalization.workspace = true
-yaml-rust2.workspace = true
 
 [features]
 # Dev-only: compile in the `the chat` EXAMPLE provider-command (WORK-0070 / SPEC-0009 CAP3). The hub
