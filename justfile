@@ -33,12 +33,16 @@ build-nocache *args="--workspace":
     echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
     cargo build {{args}}
 
-# Run `the` with arguments, e.g. `just run skills list`.
+# Run `the` with arguments, e.g. `just run skills list` or, with a provider daemon up
+# (`just daemon-start`), `just run chat ping`. Built with the dev-only `spike` feature so daemon-
+# provided commands (e.g. `chat`) are present; the whole `thepia` package is built so the sibling
+# `thepia` binary `the` re-execs into (ensure_process_name) carries the feature too.
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo run --quiet --bin the -- {{args}}
+    cargo build --quiet -p thepia --features spike
+    exec target/debug/the {{args}}
 
 # Emit the thepiad conformance report (WORK-0047) to target/daemon-conformance-report.json, behind
 # the `conformance` cargo feature (a debug/dev flag). The spec repo's `just daemon-conformance`
@@ -169,6 +173,38 @@ spike:
 # a daemon-provided command end to end, then stop both daemons gracefully. See scripts/spike-chat-demo.sh.
 spike-demo:
     bash scripts/spike-chat-demo.sh
+
+# SPIKE: start the hub (thepiad) + the chat provider (the-chatd) as background daemons on the DEFAULT
+# socket, so you can iterate with `just run chat <msg>`. Idempotent; builds the spike artifacts first.
+# thepiad starts via its graceful lifecycle (`the doctor daemon start`); the-chatd is tracked by a pidfile.
+daemon-start: spike
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    target/debug/the doctor daemon start
+    if [ -f target/the-chatd.pid ] && kill -0 "$(cat target/the-chatd.pid)" 2>/dev/null; then
+        echo "the-chatd already running (pid $(cat target/the-chatd.pid))" >&2
+    else
+        # Detach so it survives this recipe shell exiting (nohup + disown), log to target/.
+        nohup target/debug/the-chatd >target/the-chatd.log 2>&1 &
+        echo $! > target/the-chatd.pid
+        disown
+        echo "started the-chatd (pid $(cat target/the-chatd.pid)); log: target/the-chatd.log" >&2
+    fi
+
+# SPIKE: stop the chat provider + the hub, gracefully (SIGTERM, never -9; daemon-lifecycle rule).
+daemon-stop:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    if [ -f target/the-chatd.pid ]; then
+        kill -TERM "$(cat target/the-chatd.pid)" 2>/dev/null || true
+        rm -f target/the-chatd.pid
+        echo "stopped the-chatd" >&2
+    fi
+    if [ -x target/debug/the ]; then
+        target/debug/the doctor daemon stop || true
+    fi
 
 # Use the repo's git hooks (.githooks/).
 install-hooks:
