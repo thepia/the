@@ -161,7 +161,11 @@ fn builtin_edge_ops_are_the_expected_set() {
             "status",
             "shutdown",
             "children",
-            "stalls"
+            "stalls",
+            // Provider-plugin hub edges (SPEC-0009 CAP3/VERB6, WORK-0070): a real, always-on capability.
+            "register",
+            "invoke",
+            "commands",
         ]
     );
 }

@@ -36,7 +36,7 @@ unicode-normalization.workspace = true
 yaml-rust2.workspace = true
 
 [features]
-# Dev-only: compile in the `the chat` provider-command spike (WORK-0070 / SPEC-0009 CAP3). Pair with
-# a thepiad built `--features spike` and the `the-chatd` demo daemon. Kept for reference; never
-# enabled in a release build.
+# Dev-only: compile in the `the chat` EXAMPLE provider-command (WORK-0070 / SPEC-0009 CAP3). The hub
+# mechanism it exercises ships in thepiad (always-on); only this reference command + the `the-chatd`
+# provider are dev-only. Kept as the template a real provider copies; never enabled in a release build.
 spike = ["dep:the-chat"]

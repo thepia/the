@@ -28,7 +28,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo ">> building the spike artifacts (dev-only features)"
-cargo build --quiet -p thepiad --features spike --bin thepiad
+cargo build --quiet -p thepiad --bin thepiad
 cargo build --quiet -p the-chat --features daemon --bin the-chatd
 # Build ALL bins of the `thepia` package with the feature: `the` re-execs into its sibling `thepia`
 # binary (ensure_process_name), so a stale non-spike `thepia` beside it would shadow the `chat` command.

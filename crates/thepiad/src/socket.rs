@@ -169,14 +169,12 @@ impl EdgeRegistry {
         r.register(Box::new(ShutdownEdge));
         r.register(Box::new(ChildrenEdge));
         r.register(Box::new(StallsEdge));
-        // The provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070). Dev-only: the mechanism exists
-        // to be exercised by the `the-chat` spike/template, which is also behind `spike`.
-        #[cfg(feature = "spike")]
-        {
-            r.register(Box::new(RegisterEdge));
-            r.register(Box::new(InvokeEdge));
-            r.register(Box::new(CommandsEdge));
-        }
+        // The provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070): the hub surface a connecting
+        // daemon registers a command on and the CLI routes through. A real, always-present capability,
+        // inert until a provider connects. The `the-chat` crate is the reference provider for it.
+        r.register(Box::new(RegisterEdge));
+        r.register(Box::new(InvokeEdge));
+        r.register(Box::new(CommandsEdge));
         r
     }
 
@@ -354,7 +352,7 @@ impl Edge for SubscribeEdge {
     }
 }
 
-// ---- provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070; dev-only behind `spike`) ----
+// ---- provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070) ----
 //
 // `register` (a connecting daemon advertises a command and holds its connection open as a route),
 // `invoke` (the CLI routes a command through the hub to the owning provider and awaits its correlated
@@ -362,16 +360,13 @@ impl Edge for SubscribeEdge {
 
 /// A process-wide, monotonically increasing correlation token. Unique among in-flight requests, which
 /// is all SPEC-0009 `VERB6` requires (not a secret); the matching reply carries the same token.
-#[cfg(feature = "spike")]
 static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
 /// bidirectional route. thepiad writes `invoke` frames to it and reads its `{"token":N,"reply":...}`
 /// frames back, matching each to the waiting caller by token. The connection IS the provider's inbox
 /// (capability = reference, PAT-08); closing it deregisters the command.
-#[cfg(feature = "spike")]
 struct RegisterEdge;
-#[cfg(feature = "spike")]
 impl Edge for RegisterEdge {
     fn op(&self) -> &'static str {
         "register"
@@ -441,9 +436,7 @@ impl Edge for RegisterEdge {
 /// `{"op":"invoke","command":"chat","text":"ping"}`; thepiad mints a token, pushes an `invoke` frame
 /// onto the provider's held connection, and awaits the matching reply. Terminate-never-hang (SPEC-0009
 /// `VERB7`): a timeout or a gone provider yields an error, never a wedged caller.
-#[cfg(feature = "spike")]
 struct InvokeEdge;
-#[cfg(feature = "spike")]
 impl Edge for InvokeEdge {
     fn op(&self) -> &'static str {
         "invoke"
@@ -491,9 +484,7 @@ impl Edge for InvokeEdge {
 /// `commands`: the commands currently contributed by connected providers (name + about). The CLI uses
 /// it to list daemon-provided commands and to explain, honestly, why `the <command>` is unavailable
 /// when no provider is attached (SPEC-0009 `CAP5`, onboarding-as-call-to-action).
-#[cfg(feature = "spike")]
 struct CommandsEdge;
-#[cfg(feature = "spike")]
 impl Edge for CommandsEdge {
     fn op(&self) -> &'static str {
         "commands"
