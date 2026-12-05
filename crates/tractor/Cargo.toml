@@ -1,0 +1,23 @@
+# tractor — Thepia Routing Actor: the runtime-free actor-protocol crate (SPEC-0009 IMPL1). It owns the
+# WIRE1 Envelope + ADDR2 Address + Verb, the CLI routing client, correlation, and (as they land) the
+# reconnect policy and address model — the ONE shape the CLI, the hub (thepiad), and a provider daemon
+# agree on, so a daemon-backed command routes through one mechanism, not a per-party ad-hoc JSON. No
+# async/actor runtime dep, so the lean CLI can route through it; thepiad builds ON it. New protocol
+# surface lands here, never as a new micro-crate. Codec is JSON now (WIRE3 control plane); postcard is
+# the deferred boundary default.
+[package]
+name = "tractor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "tractor"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

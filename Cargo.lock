@@ -905,8 +905,8 @@ dependencies = [
  "ractor",
  "serde_json",
  "the-output",
- "the-wire",
  "tokio",
+ "tractor",
 ]
 
 [[package]]
@@ -958,14 +958,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "the-wire"
-version = "0.5.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "thepia"
 version = "0.5.0"
 dependencies = [
@@ -993,9 +985,9 @@ dependencies = [
  "serde_json",
  "the-agents",
  "the-skills",
- "the-wire",
  "tokio",
  "tokio-tungstenite",
+ "tractor",
 ]
 
 [[package]]
@@ -1141,6 +1133,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tractor"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

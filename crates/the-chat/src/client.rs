@@ -61,8 +61,8 @@ mod sock {
         s.set_write_timeout(Some(Duration::from_secs(15)))?;
 
         // Route through the hub as a WIRE1 request envelope, flattened under `op:"invoke"` so the
-        // control socket dispatches it to the `invoke` edge (SPEC-0009 WIRE1; the-wire).
-        let env = the_wire::Envelope::request(command, serde_json::json!({ "text": text }));
+        // control socket dispatches it to the `invoke` edge (SPEC-0009 WIRE1; tractor).
+        let env = tractor::Envelope::request(command, serde_json::json!({ "text": text }));
         let mut frame = serde_json::to_value(&env)?;
         frame["op"] = serde_json::Value::String("invoke".into());
         let body = serde_json::to_vec(&frame)?;
@@ -93,7 +93,7 @@ mod sock {
                 other => Answer::Other(other.to_string()),
             });
         }
-        let reply: the_wire::Envelope = serde_json::from_value(v)?;
+        let reply: tractor::Envelope = serde_json::from_value(v)?;
         // A string payload renders directly; anything else via its JSON form.
         let answer = reply
             .payload

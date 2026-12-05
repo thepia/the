@@ -1,4 +1,8 @@
-//! The boundary envelope for routed actor messages (SPEC-0009 `WIRE1`/`ADDR2`/`VERB`).
+//! `tractor` — **T**hepia **R**outing **ACTOR**: the runtime-free actor-protocol crate (SPEC-0009
+//! `IMPL1`). The home for the `WIRE1`/`ADDR2`/`VERB` types, the CLI routing client, correlation, and
+//! (as they land) the reconnect policy and address model — one crate for the protocol surface, not a
+//! crate per type. No async/actor runtime dependency, so the lean CLI can route through it; `thepiad`
+//! builds on it.
 //!
 //! A command invocation that crosses a transport boundary — CLI → hub (thepiad) → provider daemon —
 //! is one [`Envelope`]. It is the single shape all three parties agree on, so routing a daemon-backed

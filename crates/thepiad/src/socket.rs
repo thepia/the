@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use the_wire::Envelope;
+use tractor::Envelope;
 
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;

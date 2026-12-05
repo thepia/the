@@ -4,12 +4,12 @@
 //! correlation token. This is the template a real provider copies.
 //!
 //! Protocol on the held connection (4-byte big-endian length prefix + JSON body, matching
-//! `thepiad::socket`):
+//! `thepiad::socket`); routed messages are `tractor` WIRE1 envelopes:
 //!
 //! ```text
-//! 1. send  {"op":"register","command":"chat","about":"..."}   (then read the {"ok":...} ack)
-//! 2. loop: read {"token":N,"command":"chat","text":"..."}     (an invoke from the hub)
-//!          send {"token":N,"reply":"..."}                     (the actor's answer, correlated)
+//! 1. send  {"op":"register","command":"chat","about":"..."}        (then read the {"ok":...} ack)
+//! 2. loop: read  Envelope { corr, cap:"chat", payload:{"text":…} } (a request forwarded by the hub)
+//!          send  Envelope { corr, payload:"…" }                    (the actor's reply, same corr)
 //! ```
 //!
 //! Lifecycle: stop gracefully on SIGINT/SIGTERM (never a hard kill, daemon-lifecycle rule); dropping
@@ -19,9 +19,9 @@ use std::path::PathBuf;
 
 use ractor::Actor;
 use the_chat::actor::{ChatActor, ChatMsg};
-use the_wire::Envelope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tractor::Envelope;
 
 const MAX_FRAME: usize = 1 << 20;
 
