@@ -51,6 +51,16 @@ jobs:
       # lives behind the `runtime` feature, which `--workspace` does not enable; lint + test it too.
       - run: cargo clippy -p tractor --features runtime --all-targets -- -D warnings
       - run: cargo test -p tractor --features runtime
+      # The static gate (channel discipline + crate-boundary layering + unused deps). These live in
+      # `just gate` and were CI-absent, so a kept spike once landed with a check silently red. Run them
+      # here so a red check blocks the PR, not just a local `just gate` nobody re-ran.
+      - run: ./scripts/check-command-channels.sh
+      - run: ./scripts/check-crate-boundaries.sh
+      - name: Unused dependencies (cargo-machete)
+        run: |
+          # Pin to the 0.10.x line validated locally so CI and `just gate` agree on the findings.
+          cargo install cargo-machete --locked --version ^0.10
+          cargo machete
 
   audit:
     name: Supply-chain audit (cargo-deny)
