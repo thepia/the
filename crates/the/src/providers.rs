@@ -10,7 +10,7 @@
 //! the opaque `invoke` verb, whose payload the hub never inspects, `CAP3`). The provider decides what
 //! to do with them.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 
 use clap::{Arg, ArgAction, Command as ClapCommand};
 use serde_json::{Value, json};
@@ -84,13 +84,24 @@ impl Target for DynamicCommand {
     }
 
     fn execute(&self, inv: &Invocation, _ctx: &Ctx) -> Result<Box<dyn Results>, Diagnostic> {
-        let args: Vec<String> = inv
+        let argv: Vec<String> = inv
             .matches
             .get_many::<String>("args")
             .map(|vals| vals.cloned().collect())
             .unwrap_or_default();
 
-        match tractor::client::invoke(self.name, json!({ "args": args })) {
+        // Opaque-tier input convention: `-` or a non-tty stdin (with no positional args) feeds stdin;
+        // otherwise argv wins and stdin is never read (so `the <cmd> ping` never blocks on a pipe).
+        let (args, stdin) = resolve_input(argv, io::stdin().is_terminal(), || {
+            let mut s = String::new();
+            io::stdin().read_to_string(&mut s)?;
+            Ok(s)
+        })
+        .map_err(|e| {
+            Diagnostic::error("stdin-read", "could not read standard input").cause(e.to_string())
+        })?;
+
+        match tractor::client::invoke(self.name, json!({ "args": args, "stdin": stdin })) {
             Ok(tractor::client::Reply::Ok(payload)) => {
                 let reply = payload
                     .as_str()
@@ -135,6 +146,33 @@ impl Target for DynamicCommand {
             ),
         }
     }
+}
+
+/// Decide a dynamic command's input from argv + stdin, the opaque-tier convention (SPEC-0009 `CAP4`):
+///
+/// - an explicit `-` single positional reads stdin (the `cat`/`kubectl` idiom), and the `-` is dropped;
+/// - otherwise, **positional args win** and stdin is never touched (so a command with args never blocks
+///   on an open pipe);
+/// - with **no** positional args and a **non-tty** stdin (piped / redirected), read stdin.
+///
+/// Returns `(args_to_send, stdin_to_send)`. Pure given the two injected stdin facts (`stdin_is_tty` and
+/// the `read_stdin` thunk), so the branching is unit-tested without a real pipe; `read_stdin` is only
+/// invoked on the branches that consume stdin.
+fn resolve_input(
+    args: Vec<String>,
+    stdin_is_tty: bool,
+    read_stdin: impl FnOnce() -> io::Result<String>,
+) -> io::Result<(Vec<String>, Option<String>)> {
+    if args.len() == 1 && args[0] == "-" {
+        return Ok((Vec::new(), Some(read_stdin()?)));
+    }
+    if !args.is_empty() {
+        return Ok((args, None));
+    }
+    if !stdin_is_tty {
+        return Ok((Vec::new(), Some(read_stdin()?)));
+    }
+    Ok((Vec::new(), None))
 }
 
 /// A provider reply, rendered on demand: stdout carries only the result (the one-line human form, or
@@ -183,6 +221,34 @@ mod tests {
         assert!(parse_commands(&json!({})).is_empty());
         assert!(parse_commands(&json!({ "commands": "nope" })).is_empty());
         assert!(parse_commands(&json!({ "err": "no-provider" })).is_empty());
+    }
+
+    #[test]
+    fn explicit_dash_reads_stdin_and_drops_the_dash() {
+        let got = resolve_input(vec!["-".into()], true, || Ok("piped\n".into())).unwrap();
+        assert_eq!(got, (vec![], Some("piped\n".to_string())));
+    }
+
+    #[test]
+    fn positional_args_win_and_stdin_is_never_read() {
+        // The reader panics: args present must mean stdin is not touched (no blocking on a pipe).
+        let got = resolve_input(vec!["a".into(), "b".into()], false, || {
+            panic!("stdin must not be read when args are present")
+        })
+        .unwrap();
+        assert_eq!(got, (vec!["a".to_string(), "b".to_string()], None));
+    }
+
+    #[test]
+    fn no_args_and_piped_stdin_is_read() {
+        let got = resolve_input(vec![], false, || Ok("from a pipe".into())).unwrap();
+        assert_eq!(got, (vec![], Some("from a pipe".to_string())));
+    }
+
+    #[test]
+    fn no_args_and_a_tty_reads_nothing() {
+        let got = resolve_input(vec![], true, || panic!("a tty must not be drained")).unwrap();
+        assert_eq!(got, (vec![], None));
     }
 
     #[test]
