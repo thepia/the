@@ -41,7 +41,8 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let path = socket_path();
     let about = "echo / ping-pong demo chat (spike provider)";
-    match rt.block_on(tractor::serve_provider(&path, "chat", about, Chat)) {
+    let policy = tractor::ReconnectPolicy::default();
+    match rt.block_on(tractor::serve_provider(&path, "chat", about, Chat, policy)) {
         Ok(()) => eprintln!("the-chatd: shut down"),
         Err(e) => {
             eprintln!("the-chatd: {e}");

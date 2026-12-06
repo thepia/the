@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use crate::Envelope;
+use crate::{Envelope, ReconnectPolicy};
 
 /// Largest frame accepted on the provider connection (1 MiB), matching the hub's `MAX_FRAME`.
 const MAX_FRAME: usize = 1 << 20;
@@ -121,59 +121,93 @@ async fn wait_for_shutdown() {
     }
 }
 
+/// How one connection to the hub ended, so the reconnect loop knows whether to stop or re-attach.
+enum ServeEnd {
+    /// The process was signalled (SIGINT/SIGTERM): stop for good.
+    Signalled,
+    /// The connection dropped, was refused, or the hub rejected registration: re-attach (`SUP7`).
+    Disconnected,
+}
+
 /// Connect to the hub at `socket`, register `command` (one-line `about` manifest), then serve the hub's
-/// forwarded requests onto `capability` until the connection drops or the process is signalled. The
-/// provider's whole lifecycle in one call (`IMPL3` provider side).
+/// forwarded requests onto `capability`. **Reconnects** with exponential backoff (`SUP7`): it attaches
+/// whether the hub is up first or appears later (any-order), and re-attaches if the hub restarts,
+/// re-registering each time (idempotent, `SUP8`). The capability actor is spawned **once** and reused
+/// across reconnections, so any in-actor state survives a hub blip. Returns only when the process is
+/// signalled (graceful shutdown, daemon-lifecycle rule). The provider's whole lifecycle in one call
+/// (`IMPL3` provider side).
 ///
-/// Protocol on the held connection (4-byte big-endian length prefix + JSON body; routed messages are
+/// Protocol on each held connection (4-byte big-endian length prefix + JSON body; routed messages are
 /// `WIRE1` envelopes):
 ///
 /// ```text
 /// 1. send  {"op":"register","command":"<cmd>","about":"<about>"}   -> read the {"ok":...} ack
 /// 2. loop: read  Envelope { corr, cap, payload }   (a request the hub forwarded)
-///          send  Envelope { corr, payload }        (the capability's reply, SAME corr — VERB6)
+///          send  Envelope { corr, payload }        (the capability's reply, SAME corr, VERB6)
 /// ```
 pub async fn serve_provider<C: Capability>(
     socket: &Path,
     command: &str,
     about: &str,
     capability: C,
+    policy: ReconnectPolicy,
 ) -> io::Result<()> {
-    let mut stream = UnixStream::connect(socket).await.map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "cannot reach the hub at {} ({e}); start it with `the doctor daemon start`",
-                socket.display()
-            ),
-        )
-    })?;
-
-    // 1. Register the command we provide, then confirm the hub accepted it.
-    write_frame(
-        &mut stream,
-        &serde_json::json!({ "op": "register", "command": command, "about": about }),
-    )
-    .await?;
-    match read_frame(&mut stream).await? {
-        Some(ack) if ack.get("ok").is_some() => {}
-        other => {
-            return Err(io::Error::other(format!(
-                "the hub did not accept registration: {other:?}"
-            )));
-        }
-    }
-
-    // 2. Spawn the capability actor (business logic on its own mailbox).
+    // Spawn the capability actor ONCE; the reconnect loop below only re-establishes the connection, so
+    // the actor (and any state it holds) outlives a dropped/restarted hub.
     let (actor, _handle) = Actor::spawn(None, CapabilityActor(capability), ())
         .await
         .map_err(|e| io::Error::other(format!("spawn capability actor: {e}")))?;
 
-    // 3. The thin I/O task: forward each request onto the actor, write its reply back by corr. The
+    let mut attempt: u32 = 0;
+    loop {
+        // A failed connect (the hub is not listening yet, or has gone away) just falls through to the
+        // backoff below and retries (SUP7); a successful one serves until it drops or we are signalled.
+        if let Ok(stream) = UnixStream::connect(socket).await {
+            attempt = 0; // a successful connect resets the backoff
+            if let ServeEnd::Signalled = serve_once(stream, command, about, &actor).await {
+                break;
+            }
+            // ServeEnd::Disconnected falls through to the backoff + re-attach.
+        }
+
+        let delay = policy.delay(attempt);
+        attempt = attempt.saturating_add(1);
+        // A signal during the backoff must still stop us promptly (never wedge, VERB7).
+        tokio::select! {
+            _ = wait_for_shutdown() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+
+    actor.stop(None);
+    Ok(())
+}
+
+/// One connection's lifetime: register, then serve forwarded requests onto `actor` until the process is
+/// signalled or the connection drops. Any I/O error (or a rejected/absent registration ack) ends the
+/// connection as [`ServeEnd::Disconnected`] so the caller re-attaches with backoff, rather than failing
+/// the whole provider.
+async fn serve_once(
+    mut stream: UnixStream,
+    command: &str,
+    about: &str,
+    actor: &ActorRef<CapMsg>,
+) -> ServeEnd {
+    // 1. Register the command, then confirm the hub accepted it.
+    let reg = serde_json::json!({ "op": "register", "command": command, "about": about });
+    if write_frame(&mut stream, &reg).await.is_err() {
+        return ServeEnd::Disconnected;
+    }
+    match read_frame(&mut stream).await {
+        Ok(Some(ack)) if ack.get("ok").is_some() => {}
+        _ => return ServeEnd::Disconnected, // rejected or dropped: back off and try again
+    }
+
+    // 2. The thin I/O task: forward each request onto the actor, write its reply back by corr. The
     //    actor never sees the socket; this loop never sees the business logic.
     loop {
         tokio::select! {
-            _ = wait_for_shutdown() => break,
+            _ = wait_for_shutdown() => return ServeEnd::Signalled,
             frame = read_frame(&mut stream) => match frame {
                 Ok(Some(req)) => {
                     let Ok(env) = serde_json::from_value::<Envelope>(req) else {
@@ -185,23 +219,26 @@ pub async fn serve_provider<C: Capability>(
                     };
                     if let Some(corr) = env.corr {
                         let reply = Envelope::reply(corr, &env.cap, answer);
-                        write_frame(&mut stream, &serde_json::to_value(&reply)?).await?;
+                        if write_frame(&mut stream, &serde_json::to_value(&reply).unwrap_or(Value::Null))
+                            .await
+                            .is_err()
+                        {
+                            return ServeEnd::Disconnected;
+                        }
                     }
                 }
-                Ok(None) => break,   // the hub closed the connection
-                Err(_) => break,     // read error: treat as gone
+                _ => return ServeEnd::Disconnected, // clean EOF or read error: the hub is gone
             },
         }
     }
-
-    actor.stop(None);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
+    use tokio::net::UnixListener;
 
     struct Echoer;
     impl Capability for Echoer {
@@ -219,5 +256,48 @@ mod tests {
         assert_eq!(out, json!({ "echo": { "text": "hi" } }));
         actor.stop(None);
         handle.await.expect("join");
+    }
+
+    /// SUP7: a provider started BEFORE the hub keeps retrying and attaches once the hub appears
+    /// (any-order), re-registering on connect.
+    #[tokio::test]
+    async fn provider_attaches_once_the_hub_appears_late() {
+        let path = std::env::temp_dir().join(format!("tractor-sup7-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // Start the provider first, with NO hub listening yet. Fast backoff so the test is quick.
+        let p = path.clone();
+        let provider = tokio::spawn(async move {
+            let policy = ReconnectPolicy {
+                initial: Duration::from_millis(20),
+                max: Duration::from_millis(100),
+                factor: 2,
+            };
+            let _ = serve_provider(&p, "chat", "demo", Echoer, policy).await;
+        });
+
+        // The hub appears only now. The provider must still find it and register.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let listener = UnixListener::bind(&path).expect("bind hub");
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("provider connected within 2s (SUP7)")
+            .expect("accept");
+
+        // Read the register frame it sent (4-byte length prefix + JSON body).
+        let mut len = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut len))
+            .await
+            .expect("register frame arrives")
+            .expect("read len");
+        let n = u32::from_be_bytes(len) as usize;
+        let mut body = vec![0u8; n];
+        conn.read_exact(&mut body).await.expect("read body");
+        let reg: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(reg["op"], "register");
+        assert_eq!(reg["command"], "chat");
+
+        provider.abort();
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -16,6 +16,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// Runtime-free: the reconnect backoff policy (SPEC-0009 SUP7). The loop that uses it is in `provider`
+// (runtime feature); the policy itself needs no runtime, so it lives in the core and is always built.
+pub mod reconnect;
+pub use reconnect::ReconnectPolicy;
+
 // The daemon-side runtime layer (SPEC-0009 IMPL1 `runtime` feature). The lean CLI takes tractor at
 // default features and never compiles this.
 #[cfg(feature = "runtime")]
