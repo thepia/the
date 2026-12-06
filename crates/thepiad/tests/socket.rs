@@ -43,6 +43,7 @@ impl Server {
         // actually stops this server (as it does in the real daemon).
         let mut core = Core::new(echo.clone(), ticker.clone()).await;
         core.shutdown = sd_tx.clone();
+        core.socket = path.clone();
         let listener = socket::bind(&path).await.expect("bind");
         let handle = tokio::spawn(socket::serve(listener, core, Arc::new(registry), sd_rx));
         Server {
@@ -166,6 +167,8 @@ fn builtin_edge_ops_are_the_expected_set() {
             "register",
             "invoke",
             "commands",
+            // The-side "run" tier: thepiad spawns an added provider as a supervised child (SUP3/SUP4).
+            "launch",
         ]
     );
 }
@@ -344,6 +347,55 @@ async fn commands_edge_reflects_an_attached_provider() {
     );
 
     drop(provider);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn launch_spawns_a_supervised_child_and_reports_pid() {
+    // The `the`-side "run" tier: the `launch` edge spawns a provider as a thepiad child (SUP3/SUP4).
+    // Use /bin/echo as a harmless stand-in binary (it exits at once; we only assert spawn + tracking).
+    let echo = std::path::Path::new("/bin/echo");
+    if !echo.exists() {
+        return;
+    }
+    let srv = Server::start("launch").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"launch","path":"/bin/echo","name":"demo"}))
+        .await
+        .expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(resp.get("ok").and_then(|v| v.as_str()), Some("launched"));
+    assert!(
+        resp.get("pid").and_then(|v| v.as_u64()).is_some(),
+        "launch reports the child pid"
+    );
+
+    // thepiad now tracks it as a child (the `children` edge sees it).
+    let mut c2 = Conn::connect(&srv.path).await.expect("connect");
+    c2.send(&json!({"op":"children"})).await.expect("send");
+    let kids = c2.recv().await.expect("recv").expect("response");
+    let arr = kids
+        .get("children")
+        .and_then(|v| v.as_array())
+        .expect("children array");
+    assert!(
+        arr.iter()
+            .any(|k| k.get("name").and_then(|n| n.as_str()) == Some("demo")),
+        "the launched child is a tracked, supervised child"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn launch_without_a_path_is_an_error() {
+    let srv = Server::start("launch-empty").await;
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"launch"})).await.expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert!(
+        resp.get("err").is_some(),
+        "a launch with no path is rejected"
+    );
     srv.stop().await;
 }
 

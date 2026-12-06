@@ -14,7 +14,7 @@
 
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -70,6 +70,9 @@ pub struct Core {
     /// A real, always-present capability; inert with no provider connected. The edges hold its ref and
     /// never touch its state directly (no `Arc<Mutex>` threaded through a coroutine).
     pub router: ActorRef<RouterMsg>,
+    /// This daemon's own control-socket path, so the `launch` edge can tell a spawned provider which
+    /// socket to dial back (`--socket`). The hub-side run of a provider (SPEC-0009 SUP3/SUP4).
+    pub socket: PathBuf,
 }
 
 impl Core {
@@ -90,6 +93,7 @@ impl Core {
             shutdown,
             launches: Arc::new(Mutex::new(LaunchManager::new())),
             router,
+            socket: std::env::temp_dir().join("thepiad.sock"),
         }
     }
 }
@@ -182,6 +186,7 @@ impl EdgeRegistry {
         r.register(Box::new(RegisterEdge));
         r.register(Box::new(InvokeEdge));
         r.register(Box::new(CommandsEdge));
+        r.register(Box::new(LaunchEdge));
         r
     }
 
@@ -506,6 +511,61 @@ impl Edge for CommandsEdge {
                     Err(_) => Vec::new(),
                 };
             ctx.reply(&json!({ "commands": list })).await
+        })
+    }
+}
+
+/// `launch`: run an added provider daemon at `path` as a **thepiad-supervised child** (SPEC-0009
+/// SUP3/SUP4; the `the`-side "run" tier of `thepia use <path>`, vs the `cli` managed-service install,
+/// IMPL4). thepiad spawns it in its own process group with `--socket` pointing back here, tracks it in
+/// the launcher (so `children` sees it and shutdown reaps it), and the provider connects + registers
+/// its command on its own (CAP3/SUP7). The host side (`the use`) sniffs the binary (CAP8) before
+/// asking for this; thepiad does not install anything persistent.
+struct LaunchEdge;
+impl Edge for LaunchEdge {
+    fn op(&self) -> &'static str {
+        "launch"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let path = ctx.arg("path").to_string();
+            if path.is_empty() {
+                return ctx.reply(&json!({ "err": "launch requires a path" })).await;
+            }
+            // The command the provider contributes (from the caller's sniff), used as the child's
+            // tracking name; falls back to the path's file name.
+            let name = {
+                let n = ctx.arg("name");
+                if n.is_empty() {
+                    Path::new(&path)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone())
+                } else {
+                    n.to_string()
+                }
+            };
+            // Tell the child which socket to dial back (this daemon's own), so it connects + registers.
+            let args = vec![
+                "--socket".to_string(),
+                ctx.core.socket.display().to_string(),
+            ];
+            let started = ctx.core.launches.lock().await.start(
+                &name,
+                &path,
+                &args,
+                crate::launch::Relationship::Child,
+            );
+            match started {
+                Ok(pid) => {
+                    ctx.reply(&json!({ "ok": "launched", "name": name, "pid": pid }))
+                        .await
+                }
+                Err(e) => {
+                    ctx.reply(&json!({ "err": "launch-failed", "detail": e.to_string() }))
+                        .await
+                }
+            }
         })
     }
 }

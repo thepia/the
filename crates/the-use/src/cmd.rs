@@ -53,6 +53,14 @@ impl Target for Use {
         if let Some(path) = args.inspect {
             return inspect(&path);
         }
+        // A path-shaped positional (`the use ./chatd`) is the "run" tier: sniff it, then ask the running
+        // thepiad to spawn it as a supervised child (the-side run, vs the cli managed install; IMPL4).
+        // A bare name stays a use-subject.
+        if let Some(sub) = args.subject.as_deref()
+            && looks_like_path(sub)
+        {
+            return run_daemon(std::path::Path::new(sub));
+        }
         let action = Action::parse(args.subject.as_deref()).map_err(|bad| {
             Diagnostic::error(
                 "use-subject",
@@ -145,6 +153,109 @@ impl Results for InspectResults {
                 out,
                 "{}: not a thepia daemon (no embedded manifest)",
                 self.path
+            ),
+        }
+    }
+}
+
+/// Does this `use` positional look like a filesystem path (so it means "run this daemon") rather than
+/// a subject name? A path contains a separator or a leading `.`/`~`; a bare name (`language-server`)
+/// does not. Keeps `the use ./chatd` (run) distinct from `the use +language-server` (enable).
+fn looks_like_path(s: &str) -> bool {
+    s.contains('/') || s.starts_with('.') || s.starts_with('~')
+}
+
+/// `the use <path>`: the **run** tier (the-side). Sniff the binary's manifest (CAP8), then ask the
+/// running thepiad to spawn it as a supervised child (SUP3/SUP4) so it connects + registers. Ephemeral
+/// (lives with the hub); the persistent managed-service **install** is the `cli` tier (IMPL4). Refuses
+/// a binary that carries no thepia manifest (nothing to run).
+fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
+    let manifest = match tractor::sniff::read_manifest(path) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return Err(Diagnostic::error(
+                "use-run-not-daemon",
+                format!("{} is not a thepia daemon", path.display()),
+            )
+            .cause("the binary carries no embedded thepia manifest (CAP8)")
+            .help("inspect it first: `the use --inspect <path>`; only a thepia daemon can be run")
+            .exit(Exit::Usage));
+        }
+        Err(e) => {
+            return Err(Diagnostic::error(
+                "use-run-read",
+                format!("cannot read {}", path.display()),
+            )
+            .cause(e.to_string())
+            .help("give a filesystem path to a daemon binary")
+            .exit(Exit::NotFound));
+        }
+    };
+    // thepiad runs with its own CWD, so hand it an absolute path.
+    let abs = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string();
+    let name = manifest.commands.first().cloned().unwrap_or_else(|| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    let reply =
+        tractor::client::request("launch", serde_json::json!({ "path": abs, "name": name }))
+            .map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) {
+                    Diagnostic::error("use-run-no-daemon", "thepiad is not running")
+                        .cause(format!("cannot reach the control socket: {e}"))
+                        .help("start it: `the doctor daemon start`, then retry")
+                        .exit(Exit::NotFound)
+                } else {
+                    Diagnostic::error("use-run-io", "could not ask thepiad to run the daemon")
+                        .cause(e.to_string())
+                }
+            })?;
+
+    if let Some(err) = reply.get("err").and_then(|e| e.as_str()) {
+        let cause = match reply.get("detail").and_then(|d| d.as_str()) {
+            Some(detail) => format!("{err}: {detail}"),
+            None => err.to_string(),
+        };
+        return Err(
+            Diagnostic::error("use-run", format!("thepiad could not run `{name}`")).cause(cause),
+        );
+    }
+    let pid = reply.get("pid").and_then(|p| p.as_u64()).unwrap_or(0);
+    Ok(Box::new(RunResults {
+        name,
+        path: abs,
+        pid,
+    }))
+}
+
+/// The result of `the use <path>` (run): the provider now running as a thepiad child.
+struct RunResults {
+    name: String,
+    path: String,
+    pid: u64,
+}
+
+impl Results for RunResults {
+    fn render(&self, out: &mut dyn Write, form: Form) -> io::Result<()> {
+        match form {
+            Form::Json => writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "ran": self.name, "path": self.path, "pid": self.pid })
+            ),
+            _ => writeln!(
+                out,
+                "running `{}` from {} (pid {}); `the {}` is now available",
+                self.name, self.path, self.pid, self.name
             ),
         }
     }
@@ -299,6 +410,16 @@ mod tests {
             render_plain(out.as_ref()).contains("not a thepia daemon"),
             "a binary with no manifest reads as not-a-thepia-daemon"
         );
+    }
+
+    #[test]
+    fn path_shaped_positionals_are_run_not_subjects() {
+        assert!(looks_like_path("./chatd"));
+        assert!(looks_like_path("target/debug/chatd"));
+        assert!(looks_like_path("/abs/chatd"));
+        assert!(looks_like_path("~/chatd"));
+        assert!(!looks_like_path("language-server"));
+        assert!(!looks_like_path("chatd"));
     }
 
     #[test]

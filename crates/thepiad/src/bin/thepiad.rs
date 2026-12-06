@@ -76,6 +76,7 @@ async fn run_daemon() {
         shutdown: sd_tx.clone(),
         launches: launches.clone(),
         router: router.clone(),
+        socket: path.clone(),
     };
 
     let listener = match socket::bind(&path).await {

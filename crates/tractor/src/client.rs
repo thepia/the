@@ -31,38 +31,14 @@ pub enum Reply {
 /// `Ok(Reply::...)` so the caller can render a specific call-to-action rather than a raw error.
 #[cfg(unix)]
 pub fn invoke(command: &str, payload: Value) -> io::Result<Reply> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    use crate::{Envelope, hub_socket_path};
-
-    let mut s = UnixStream::connect(hub_socket_path())?;
-    s.set_read_timeout(Some(Duration::from_secs(15)))?;
-    s.set_write_timeout(Some(Duration::from_secs(15)))?;
+    use crate::Envelope;
 
     // Route as a WIRE1 request envelope, flattened under `op:"invoke"` so the control socket dispatches
     // it to the `invoke` edge.
     let env = Envelope::request(command, payload);
     let mut frame = serde_json::to_value(&env)?;
     frame["op"] = Value::String("invoke".into());
-    let body = serde_json::to_vec(&frame)?;
-    s.write_all(&(body.len() as u32).to_be_bytes())?;
-    s.write_all(&body)?;
-    s.flush()?;
-
-    let mut len = [0u8; 4];
-    s.read_exact(&mut len)?;
-    let n = u32::from_be_bytes(len) as usize;
-    if n > MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "reply too large",
-        ));
-    }
-    let mut buf = vec![0u8; n];
-    s.read_exact(&mut buf)?;
-    let v: Value = serde_json::from_slice(&buf)?;
+    let v = send_frame(&frame)?;
 
     if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
         return Ok(match err {
@@ -82,4 +58,56 @@ pub fn invoke(_command: &str, _payload: Value) -> io::Result<Reply> {
         io::ErrorKind::Unsupported,
         "the hub control socket is unix-only",
     ))
+}
+
+/// Send a one-shot control request `{"op": <op>, ...fields}` to the hub and return the reply frame
+/// verbatim. Blocking, runtime-free; for control edges other than `invoke` (e.g. `launch`, `status`),
+/// where the caller interprets the reply itself.
+#[cfg(unix)]
+pub fn request(op: &str, mut fields: Value) -> io::Result<Value> {
+    if !fields.is_object() {
+        fields = Value::Object(Default::default());
+    }
+    fields["op"] = Value::String(op.to_string());
+    send_frame(&fields)
+}
+
+#[cfg(not(unix))]
+pub fn request(_op: &str, _fields: Value) -> io::Result<Value> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the hub control socket is unix-only",
+    ))
+}
+
+/// One framed request/reply round-trip over the hub control socket (4-byte big-endian length prefix +
+/// JSON body, the framing the hub speaks). Shared by [`invoke`] and [`request`].
+#[cfg(unix)]
+fn send_frame(frame: &Value) -> io::Result<Value> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use crate::hub_socket_path;
+
+    let mut s = UnixStream::connect(hub_socket_path())?;
+    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+    s.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let body = serde_json::to_vec(frame)?;
+    s.write_all(&(body.len() as u32).to_be_bytes())?;
+    s.write_all(&body)?;
+    s.flush()?;
+
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len)?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reply too large",
+        ));
+    }
+    let mut buf = vec![0u8; n];
+    s.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
 }
