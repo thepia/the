@@ -1002,6 +1002,7 @@ dependencies = [
  "the-proxy",
  "the-skills",
  "the-use",
+ "tractor",
 ]
 
 [[package]]
