@@ -40,6 +40,12 @@ runtime = ["dep:tokio", "dep:ractor"]
 # `object`. A consumer that inspects binaries (e.g. `thepia use --inspect`) enables this; the base CLI
 # does not. The manifest CONTRACT (emit/parse) is always available without this feature.
 sniff = ["dep:object"]
+# Build-channel selection (SPEC-0009 CFG2): a binary enables exactly one to pick its channel (default
+# `release` = no feature). Drives the version suffix, the default track, and the daemon's self-reported
+# channel. A consumer propagates its own `dev`/`uat`/`rc` feature down to these.
+dev = []
+uat = []
+rc = []
 
 [dev-dependencies]
 # The `object` writer (tests only): synthesize an ELF and a Mach-O carrying the manifest section so the

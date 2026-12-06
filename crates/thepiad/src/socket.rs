@@ -43,15 +43,20 @@ pub struct DaemonInfo {
     pub name: String,
     pub version: String,
     pub build_id: String,
+    /// The build channel (`release`/`rc`/`uat`/`dev`, SPEC-0009 `CFG2`), so a client can confirm the
+    /// daemon it reached is the channel it expected for its track.
+    pub channel: String,
 }
 
 impl DaemonInfo {
-    /// Detect this running daemon's identity: `thepiad`, its crate version, and its binary build-id.
+    /// Detect this running daemon's identity: `thepiad`, its crate version, its build channel, and its
+    /// binary build-id.
     pub fn detect() -> Self {
         Self {
             name: "thepiad".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: crate::build::current_exe_id(),
+            channel: tractor::Channel::current().label().to_string(),
         }
     }
 }
@@ -266,6 +271,7 @@ impl Edge for StatusEdge {
                 "name": info.name,
                 "version": info.version,
                 "build_id": info.build_id,
+                "channel": info.channel,
                 "pid": std::process::id(),
                 "uptime_secs": uptime,
             }))

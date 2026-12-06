@@ -44,6 +44,11 @@ notify = { workspace = true }
 # <path>`), which exercises the core actors and writes the WORK-0047 claim report the spec repo
 # reconciles. Never enabled in a release build.
 conformance = []
+# Build channel (SPEC-0009 CFG2), propagated to tractor so a daemon self-reports its channel and binds
+# its track's socket by default. A dev daemon build enables `dev`, etc.; default is `release`.
+dev = ["tractor/dev"]
+uat = ["tractor/uat"]
+rc = ["tractor/rc"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

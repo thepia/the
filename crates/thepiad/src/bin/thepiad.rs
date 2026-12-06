@@ -15,17 +15,10 @@ use thepiad::{Echo, Ticker};
 use tokio::sync::watch;
 
 fn socket_path() -> PathBuf {
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(i) = args.iter().position(|a| a == "--socket")
-        && let Some(p) = args.get(i + 1)
-    {
-        return PathBuf::from(p);
-    }
-    // An env override (honored by `the doctor` too) so a test or dev run can isolate the socket.
-    if let Some(p) = std::env::var_os("THEPIA_DAEMON_SOCKET") {
-        return PathBuf::from(p);
-    }
-    std::env::temp_dir().join("thepiad.sock")
+    // Delegate to the shared resolver: `--socket` > `THEPIA_DAEMON_SOCKET` > the build channel's default
+    // track (SPEC-0009 CFG2), so a `-dev` daemon binds `thepiad-dev.sock` and never the production
+    // socket, and the daemon and client agree on the path for a given channel.
+    tractor::hub_socket_path()
 }
 
 /// The single-instance pidfile, beside the control socket (`thepiad.sock` -> `thepiad.pid`). Robust to

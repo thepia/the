@@ -10,6 +10,10 @@ use std::io;
 
 use serde_json::Value;
 
+/// The build channel (release/rc/uat/dev), re-exported so CLI-side consumers derive their version
+/// suffix + default track from the one source without depending on `tractor` directly.
+pub use tractor::Channel;
+
 /// Largest reply frame accepted (1 MiB), matching the hub's `MAX_FRAME`.
 const MAX_FRAME: usize = 1 << 20;
 

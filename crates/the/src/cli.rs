@@ -30,16 +30,25 @@ pub struct RootCli {
 
 /// Build the base clap command: the root globals, with a required subcommand so a bare `the` prints
 /// help (matching the prior behavior). The registry folds each command crate's subcommand onto this.
-/// The reported version. An ad-hoc `just run` build (the `dev` feature) suffixes `-dev` so a locally
-/// built binary is distinguishable from a release; a normal build reports the plain package version.
-#[cfg(feature = "dev")]
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
-#[cfg(not(feature = "dev"))]
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The reported version: the package version plus the build channel's suffix (SPEC-0009 CFG2) — `-dev`
+/// for an ad-hoc `just run`, `-uat`/`-rc` for those channels, nothing for a release. One source (the
+/// channel) so the version, the default track, and the daemon's self-report agree.
+fn version() -> &'static str {
+    // `the` parses one argv and exits, so a one-time leak to `'static` (what clap's `.version` wants)
+    // is the standard process-lifetime idiom, not a persistent allocation.
+    Box::leak(
+        format!(
+            "{}{}",
+            env!("CARGO_PKG_VERSION"),
+            thepiad_client::Channel::current().version_suffix()
+        )
+        .into_boxed_str(),
+    )
+}
 
 pub fn root_command() -> clap::Command {
     RootCli::command()
-        .version(VERSION)
+        .version(version())
         .subcommand_required(true)
         .arg_required_else_help(true)
 }

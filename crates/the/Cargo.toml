@@ -34,6 +34,9 @@ clap.workspace = true
 serde_json.workspace = true
 
 [features]
-# Ad-hoc local build (`just run`): suffix the reported version with `-dev` so a dev binary is
-# distinguishable from a release. Off by default; never enabled in a release build.
-dev = []
+# Build channel (SPEC-0009 CFG2), propagated to thepiad-client -> tractor. Exactly one, else `release`
+# (no feature). Drives the version suffix (`-dev`/`-uat`/`-rc`) and the default track the CLI dials, so
+# an ad-hoc `just run` (dev) isolates onto the dev daemon and never touches production. Off by default.
+dev = ["thepiad-client/dev"]
+uat = ["thepiad-client/uat"]
+rc = ["thepiad-client/rc"]
