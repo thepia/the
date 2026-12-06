@@ -26,6 +26,17 @@ pub use reconnect::ReconnectPolicy;
 // client (a std `UnixStream`, no tokio).
 pub mod client;
 
+// Runtime-free: the daemon manifest CONTRACT (SPEC-0009 CAP3, WORK-0073 identify layer) — what a
+// provider embeds in its binary so a host can read, without running it, what it claims to provide.
+// Lean (no `object` dep); the sniffer that reads it out of a binary is behind the `sniff` feature.
+pub mod manifest;
+pub use manifest::Manifest;
+
+// The static manifest sniffer (reads a binary's section via the `object` crate). Feature-gated so the
+// base lean CLI does not pull `object`; a consumer that inspects binaries enables `tractor/sniff`.
+#[cfg(feature = "sniff")]
+pub mod sniff;
+
 use std::path::PathBuf;
 
 /// The hub control-socket path every party agrees on: a `--socket <path>` CLI arg, else

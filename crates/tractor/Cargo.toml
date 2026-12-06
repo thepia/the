@@ -27,9 +27,21 @@ tokio = { workspace = true, optional = true }
 # The actor system (ADR-0007: ractor) — the router actor (hub) and the generic capability actor
 # (provider). Runtime-only, so the lean CLI never links it (crate-boundary gate).
 ractor = { workspace = true, optional = true }
+# Cross-format binary reader for the manifest sniffer (SPEC-0009 CAP3 identify layer). Pure Rust, no
+# runtime; optional + behind `sniff` so the base lean CLI does not link it.
+object = { version = "0.36", optional = true, default-features = false, features = ["read", "std"] }
 
 [features]
 # The daemon-side actor runtime + routing hub: the router actor (IMPL3), the capability-actor contract
 # + provider serve loop, and the provider registry. (The generic edge registry, supervision, launch,
 # watchdog, and the reconnect loop migrate in next.) Enables tokio + ractor.
 runtime = ["dep:tokio", "dep:ractor"]
+# The static manifest sniffer: read a provider binary's embedded manifest without executing it. Pulls
+# `object`. A consumer that inspects binaries (e.g. `thepia use --inspect`) enables this; the base CLI
+# does not. The manifest CONTRACT (emit/parse) is always available without this feature.
+sniff = ["dep:object"]
+
+[dev-dependencies]
+# The `object` writer (tests only): synthesize an ELF and a Mach-O carrying the manifest section so the
+# sniffer's cross-format read is proven on any host (not only the host's native format).
+object = { version = "0.36", default-features = false, features = ["read", "write", "std"] }

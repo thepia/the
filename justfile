@@ -85,6 +85,15 @@ test-runtime:
     . scripts/sccache-env.sh
     cargo test -p tractor --features runtime
 
+# tractor's `sniff` feature tests (the static manifest sniffer, SPEC-0009 CAP3 identify layer). Like
+# test-runtime, behind a feature a default `--workspace` run does not enable. In CI this runs on both
+# the ubuntu and macOS matrix legs, proving the embed-macro + sniff on real ELF and real Mach-O.
+test-sniff:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo test -p tractor --features sniff
+
 # Lints, warnings as errors.
 clippy:
     #!/usr/bin/env bash
@@ -137,7 +146,7 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime
+gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:

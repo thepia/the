@@ -7,6 +7,10 @@
 use serde_json::Value;
 use tractor::Capability;
 
+// Embed the manifest a host can sniff without running us (SPEC-0009 CAP3 identify layer): we declare
+// the `chat` command for the current actor protocol. Zero-cost, static, read by `tractor::sniff`.
+tractor::embed_manifest!(["chat"]);
+
 /// The chat capability: answer one `{"text": ...}` request with the demo reply. Business logic only,
 /// no socket, no presentation (`IMPL3`).
 struct Chat;

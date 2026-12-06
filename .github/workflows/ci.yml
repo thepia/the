@@ -51,6 +51,10 @@ jobs:
       # lives behind the `runtime` feature, which `--workspace` does not enable; lint + test it too.
       - run: cargo clippy -p tractor --features runtime --all-targets -- -D warnings
       - run: cargo test -p tractor --features runtime
+      # The `sniff` feature (static manifest sniffer, CAP3). This matrix runs ubuntu + macOS, so this
+      # step proves the embed-macro + sniff on real ELF *and* real Mach-O (the cross-OS validation).
+      - run: cargo clippy -p tractor --features sniff --all-targets -- -D warnings
+      - run: cargo test -p tractor --features sniff
       # The static gate (channel discipline + crate-boundary layering + unused deps). These live in
       # `just gate` and were CI-absent, so a kept spike once landed with a check silently red. Run them
       # here so a red check blocks the PR, not just a local `just gate` nobody re-ran.
