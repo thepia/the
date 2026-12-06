@@ -206,6 +206,18 @@ chatd:
     cargo build -p thepiad --bin thepiad
     cargo build -p chatd --features daemon --bin chatd
 
+# Dev loop (SPEC-0009 CFG2): build a DEV-channel `the` + `thepiad` and (re)start the dev daemon on the
+# dev track (`thepiad-dev.sock`). It matches a `just run` CLI (also dev channel) and leaves any
+# production daemon on `thepiad.sock` untouched. Use this, then `just run <cmd>`, for the dev loop.
+daemon-dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build --quiet -p thepia --features dev
+    cargo build --quiet -p thepiad --features dev
+    # A dev `the` dials the dev socket; restart spawns the sibling dev thepiad there (SUP: graceful).
+    target/debug/the doctor daemon restart
+
 # Use the repo's git hooks (.githooks/).
 install-hooks:
     git config core.hooksPath .githooks

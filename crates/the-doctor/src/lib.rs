@@ -131,8 +131,8 @@ fn snapshot_table() -> Table {
                 Cell::from("running"),
                 Cell::from(s.version),
                 Cell::from(format!(
-                    "build {short}{stale}; pid {}; up {}s",
-                    s.pid, s.uptime_secs
+                    "{} build {short}{stale}; pid {}; up {}s",
+                    s.channel, s.pid, s.uptime_secs
                 )),
             ]);
         }

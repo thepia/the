@@ -955,6 +955,7 @@ dependencies = [
  "clap",
  "serde_json",
  "the-output",
+ "thepiad-client",
 ]
 
 [[package]]

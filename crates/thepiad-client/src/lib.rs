@@ -10,9 +10,11 @@ use std::io;
 
 use serde_json::Value;
 
-/// The build channel (release/rc/uat/dev), re-exported so CLI-side consumers derive their version
-/// suffix + default track from the one source without depending on `tractor` directly.
-pub use tractor::Channel;
+/// The build channel + socket resolution, re-exported so CLI-side consumers derive their version
+/// suffix, default track, and control-socket path from the one source without depending on `tractor`
+/// directly. `hub_socket_path` is channel-aware (SPEC-0009 CFG2), so every consumer targets the same
+/// per-channel socket.
+pub use tractor::{Channel, hub_socket_path, socket_for_track};
 
 /// Largest reply frame accepted (1 MiB), matching the hub's `MAX_FRAME`.
 const MAX_FRAME: usize = 1 << 20;
