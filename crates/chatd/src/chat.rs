@@ -1,5 +1,5 @@
 //! The dumb-chat logic: a pure function from an incoming message to a reply. Deliberately trivial
-//! (echo + a couple of ping-pong canned replies) — the point of the spike is the actor/routing loop,
+//! (echo + a couple of ping-pong canned replies); the point of this demo is the actor/routing loop,
 //! not the conversation. Pure and runtime-free, so it is unit-tested in the normal gate without the
 //! `daemon` feature.
 

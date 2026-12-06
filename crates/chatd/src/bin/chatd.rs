@@ -23,5 +23,9 @@ impl Capability for Chat {
 }
 
 fn main() {
-    tractor::run_provider("chat", "echo / ping-pong demo chat (spike provider)", Chat);
+    tractor::run_provider(
+        "chat",
+        "echo / ping-pong demo chat (reference provider)",
+        Chat,
+    );
 }

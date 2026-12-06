@@ -33,15 +33,13 @@ build-nocache *args="--workspace":
     echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
     cargo build {{args}}
 
-# Run `the` with arguments, e.g. `just run skills list` or, with a provider daemon up
-# (`just chat-start`), `just run chat ping`. Built with the dev-only `spike` feature so daemon-
-# provided commands (e.g. `chat`) are present; the whole `thepia` package is built so the sibling
-# `thepia` binary `the` re-execs into (ensure_process_name) carries the feature too.
+# Run `the` with arguments, e.g. `just run skills list`. The whole `thepia` package is built so the
+# sibling `thepia` binary `the` re-execs into (ensure_process_name) is current too.
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo build --quiet -p thepia --features spike
+    cargo build --quiet -p thepia
     exec target/debug/the {{args}}
 
 # Emit the thepiad conformance report (WORK-0047) to target/daemon-conformance-report.json, behind
@@ -194,57 +192,18 @@ pypi-dry-run:
     uvx twine check dist/*.whl
     uvx --from dist/thepia-*.whl thepia --version
 
-# WORK-0070 / SPEC-0009 CAP3/VERB6: build the daemon-provided-command artifacts — thepiad (the hub
-# `register`/`invoke`/`commands` edges are a real, always-on capability now), the `chatd` reference
-# provider (dev `daemon` feature), and a `the` with the `chat` example command compiled in (dev `spike`
-# feature). thepiad ships the hub; the `chat` command + provider stay dev-only examples.
-spike:
+# WORK-0070 / SPEC-0009 CAP3/VERB6: build the reference provider-daemon artifacts — thepiad (the hub,
+# whose `register`/`invoke`/`commands`/`launch` edges are a real, always-on capability) and the `chatd`
+# reference provider (dev `daemon` feature). Dev-only; chatd is never shipped in a release. Exercise the
+# run tier with `just run use ./target/debug/chatd`: the resident thepiad spawns chatd as a supervised
+# child, which connects + registers. (Surfacing a provider's command on `the` is dynamic-grammar work,
+# SPEC-0009 CAP4/CAP7, not yet built; a provider's command is NOT compiled into the shipping binary.)
+chatd:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
     cargo build -p thepiad --bin thepiad
     cargo build -p chatd --features daemon --bin chatd
-    # All bins of `thepia`: `the` re-execs into its sibling `thepia`, so both must carry the feature.
-    cargo build -p thepia --features spike
-
-# SPIKE: run the full three-process loop (hub + provider + `the chat`) on an isolated socket, proving
-# a daemon-provided command end to end, then stop both daemons gracefully. See scripts/spike-chat-demo.sh.
-spike-demo:
-    bash scripts/spike-chat-demo.sh
-
-# SPIKE: start the hub (thepiad) + the chat provider (chatd) as background daemons on the DEFAULT
-# socket, so you can iterate with `just run chat <msg>`. Idempotent; builds the spike artifacts first.
-# thepiad starts via its graceful lifecycle (`the doctor daemon start`); chatd is tracked by a pidfile.
-chat-start: spike
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . scripts/sccache-env.sh
-    # Restart thepiad so you always test the freshly-built binary (the dev loop; `the` has no
-    # ensure-fresh yet, so a bare `start` would keep a stale resident daemon — ADR-0008).
-    target/debug/the doctor daemon restart
-    # Restart chatd too: kill any stale one, then start fresh, detached (survives this shell).
-    if [ -f target/chatd.pid ]; then
-        kill -TERM "$(cat target/chatd.pid)" 2>/dev/null || true
-        rm -f target/chatd.pid
-    fi
-    nohup target/debug/chatd >target/chatd.log 2>&1 &
-    echo $! > target/chatd.pid
-    disown
-    echo "started chatd (pid $(cat target/chatd.pid)); log: target/chatd.log" >&2
-
-# SPIKE: stop the chat provider + the hub, gracefully (SIGTERM, never -9; daemon-lifecycle rule).
-chat-stop:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . scripts/sccache-env.sh
-    if [ -f target/chatd.pid ]; then
-        kill -TERM "$(cat target/chatd.pid)" 2>/dev/null || true
-        rm -f target/chatd.pid
-        echo "stopped chatd" >&2
-    fi
-    if [ -x target/debug/the ]; then
-        target/debug/the doctor daemon stop || true
-    fi
 
 # Use the repo's git hooks (.githooks/).
 install-hooks:

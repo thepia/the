@@ -13,16 +13,12 @@ use the_output::command::{Registry, StreamState, dispatch};
 /// The built-in command registry: every command group is its own crate, registered here as a
 /// [`the_output::command::Target`]. Adding a group is a `register` + a crate dep, not a dispatch arm.
 fn registry() -> Registry {
-    let reg = Registry::new()
+    Registry::new()
         .register(Box::new(the_skills::Skills))
         .register(Box::new(the_agents::Agents))
         .register(Box::new(the_use::Use))
         .register(Box::new(the_proxy::Proxy))
-        .register(Box::new(the_doctor::Doctor));
-    // Dev-only provider-command spike (SPEC-0009 CAP3); absent from a release binary.
-    #[cfg(feature = "spike")]
-    let reg = reg.register(Box::new(chatd::Chat));
-    reg
+        .register(Box::new(the_doctor::Doctor))
 }
 
 pub fn run() -> ExitCode {

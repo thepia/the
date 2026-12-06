@@ -118,9 +118,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chatd"
 version = "0.6.0"
 dependencies = [
- "clap",
  "serde_json",
- "the-output",
  "tractor",
 ]
 
@@ -996,7 +994,6 @@ dependencies = [
 name = "thepia"
 version = "0.6.0"
 dependencies = [
- "chatd",
  "clap",
  "serde_json",
  "the-agents",
