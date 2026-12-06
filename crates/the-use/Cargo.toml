@@ -19,3 +19,7 @@ the-output = { path = "../the-output", version = "0.6.0" }
 clap.workspace = true
 # ~/.thepia/config.toml, edited in place (comments/formatting preserved) to record enabled subjects.
 toml_edit.workspace = true
+# `--inspect`: the manifest sniffer (SPEC-0009 CAP8 identify layer). The `sniff` feature pulls the
+# pure-Rust `object` reader (no async runtime), so this stays a lean crate (crate-boundary gate).
+tractor = { path = "../tractor", version = "0.6.0", features = ["sniff"] }
+serde_json = { workspace = true }

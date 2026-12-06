@@ -2,6 +2,8 @@
 //! optional `+`/`-` prefix (e.g. `+language-server`); `allow_hyphen_values` lets the `-` form through
 //! clap instead of being parsed as a flag. A bare `the use` lists the subjects.
 
+use std::path::PathBuf;
+
 use clap::Args;
 
 #[derive(Args, Debug)]
@@ -10,6 +12,13 @@ pub struct UseArgs {
     /// Omit to list the subjects and their state. A bare name (no prefix) enables.
     #[arg(value_name = "SUBJECT", allow_hyphen_values = true)]
     pub subject: Option<String>,
+
+    /// Inspect a daemon binary WITHOUT running it: read its embedded thepia manifest (the command(s)
+    /// it declares + the actor-protocol version) so you can see what it claims before hosting it.
+    /// Read-only identification, not a trust check (SPEC-0009 CAP8). Takes a filesystem PATH
+    /// (relative to the current directory, e.g. `./chatd`); it is not searched on `$PATH`.
+    #[arg(long, value_name = "PATH")]
+    pub inspect: Option<PathBuf>,
 }
 
 /// What the parsed `SUBJECT` token asks for.

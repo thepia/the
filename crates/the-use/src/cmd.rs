@@ -48,6 +48,11 @@ impl Target for Use {
                 .cause(e.to_string())
                 .exit(Exit::Usage)
         })?;
+        // `--inspect <path>` is a distinct read-only mode: sniff a candidate daemon's embedded manifest
+        // without running it (CAP8 identify layer), before any trust/host decision.
+        if let Some(path) = args.inspect {
+            return inspect(&path);
+        }
         let action = Action::parse(args.subject.as_deref()).map_err(|bad| {
             Diagnostic::error(
                 "use-subject",
@@ -81,6 +86,67 @@ impl Target for Use {
             h,
             err_term,
         }))
+    }
+}
+
+/// `the use --inspect <path>`: sniff the binary's embedded manifest (SPEC-0009 CAP8) WITHOUT running
+/// it, and render what it declares. A missing manifest is a RESULT ("not a thepia daemon"), not an
+/// error; an unreadable or unparseable file is a diagnostic.
+fn inspect(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
+    match tractor::sniff::read_manifest(path) {
+        Ok(manifest) => Ok(Box::new(InspectResults {
+            path: path.display().to_string(),
+            manifest,
+        })),
+        Err(e) => Err(Diagnostic::error(
+            "use-inspect",
+            format!("cannot inspect {}", path.display()),
+        )
+        .cause(e.to_string())
+        .help(
+            "give a filesystem path (e.g. `./chatd` or an absolute path), relative to the \
+                     current directory; `--inspect` reads a file, it does not search `$PATH`",
+        )
+        .exit(Exit::NotFound)),
+    }
+}
+
+/// The result of `--inspect`: the path and the manifest it carries (`None` = not a thepia daemon).
+/// stdout only (the result); the "not a thepia daemon" case is a normal result, exit 0.
+struct InspectResults {
+    path: String,
+    manifest: Option<tractor::Manifest>,
+}
+
+impl Results for InspectResults {
+    fn render(&self, out: &mut dyn Write, form: Form) -> io::Result<()> {
+        match (form, &self.manifest) {
+            (Form::Json, Some(m)) => writeln!(
+                out,
+                "{}",
+                serde_json::json!({
+                    "path": self.path, "thepia_daemon": true,
+                    "proto": m.proto, "commands": m.commands,
+                })
+            ),
+            (Form::Json, None) => writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "path": self.path, "thepia_daemon": false })
+            ),
+            (_, Some(m)) => writeln!(
+                out,
+                "{}: thepia daemon (actor protocol v{}); declares: {}",
+                self.path,
+                m.proto,
+                m.commands.join(", ")
+            ),
+            (_, None) => writeln!(
+                out,
+                "{}: not a thepia daemon (no embedded manifest)",
+                self.path
+            ),
+        }
     }
 }
 
@@ -216,6 +282,35 @@ mod tests {
             },
             header: true,
         }
+    }
+
+    fn render_plain(r: &dyn Results) -> String {
+        let mut buf = Vec::new();
+        r.render(&mut buf, Form::Plain).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn inspect_reports_not_a_thepia_daemon_for_a_plain_binary() {
+        // The test binary itself carries no thepia manifest section.
+        let exe = std::env::current_exe().unwrap();
+        let out = inspect(&exe).expect("inspect ok");
+        assert!(
+            render_plain(out.as_ref()).contains("not a thepia daemon"),
+            "a binary with no manifest reads as not-a-thepia-daemon"
+        );
+    }
+
+    #[test]
+    fn inspect_of_a_missing_path_is_a_diagnostic() {
+        let err = inspect(std::path::Path::new("/no/such/binary"))
+            .err()
+            .expect("missing path is an error");
+        let plain = Term {
+            color: false,
+            tty: false,
+        };
+        assert!(err.render(Format::Human, plain).contains("use-inspect"));
     }
 
     fn temp_home(tag: &str) -> PathBuf {
