@@ -224,7 +224,7 @@ async fn a_registered_edge_routes_with_zero_dispatch_change() {
 }
 
 // ---- provider-plugin loop (SPEC-0009 CAP3/VERB6/IMPL3): register -> invoke -> reply through the
-// real router actor, end to end over the socket. The `the-chat` crate is the runnable demo; these
+// real router actor, end to end over the socket. The `chatd` crate is the runnable demo; these
 // prove the hub half in the default gate.
 
 #[tokio::test]

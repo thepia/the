@@ -178,7 +178,7 @@ impl EdgeRegistry {
         r.register(Box::new(StallsEdge));
         // The provider-plugin edges (SPEC-0009 CAP3/VERB6, WORK-0070): the hub surface a connecting
         // daemon registers a command on and the CLI routes through. A real, always-present capability,
-        // inert until a provider connects. The `the-chat` crate is the reference provider for it.
+        // inert until a provider connects. The `chatd` crate is the reference provider for it.
         r.register(Box::new(RegisterEdge));
         r.register(Box::new(InvokeEdge));
         r.register(Box::new(CommandsEdge));
@@ -365,7 +365,7 @@ impl Edge for SubscribeEdge {
 // `invoke` (the CLI routes a command through the hub to the owning provider and awaits its correlated
 // reply), and `commands` (the surface of attached providers). All three feed the **router actor**
 // (`tractor::Router`): the edges are thin byte↔message I/O, the router owns the registry + correlation.
-// The demo that drives them is `the-chat`.
+// The demo that drives them is `chatd`.
 
 /// How long the `invoke` edge waits for a provider's reply before reporting a timeout (VERB7). The
 /// router drops its parked caller when this port closes, so the correlation entry is reclaimed.

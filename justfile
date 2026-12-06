@@ -186,7 +186,7 @@ pypi-dry-run:
     uvx --from dist/thepia-*.whl thepia --version
 
 # WORK-0070 / SPEC-0009 CAP3/VERB6: build the daemon-provided-command artifacts — thepiad (the hub
-# `register`/`invoke`/`commands` edges are a real, always-on capability now), the `the-chatd` reference
+# `register`/`invoke`/`commands` edges are a real, always-on capability now), the `chatd` reference
 # provider (dev `daemon` feature), and a `the` with the `chat` example command compiled in (dev `spike`
 # feature). thepiad ships the hub; the `chat` command + provider stay dev-only examples.
 spike:
@@ -194,7 +194,7 @@ spike:
     set -euo pipefail
     . scripts/sccache-env.sh
     cargo build -p thepiad --bin thepiad
-    cargo build -p the-chat --features daemon --bin the-chatd
+    cargo build -p chatd --features daemon --bin chatd
     # All bins of `thepia`: `the` re-execs into its sibling `thepia`, so both must carry the feature.
     cargo build -p thepia --features spike
 
@@ -203,9 +203,9 @@ spike:
 spike-demo:
     bash scripts/spike-chat-demo.sh
 
-# SPIKE: start the hub (thepiad) + the chat provider (the-chatd) as background daemons on the DEFAULT
+# SPIKE: start the hub (thepiad) + the chat provider (chatd) as background daemons on the DEFAULT
 # socket, so you can iterate with `just run chat <msg>`. Idempotent; builds the spike artifacts first.
-# thepiad starts via its graceful lifecycle (`the doctor daemon start`); the-chatd is tracked by a pidfile.
+# thepiad starts via its graceful lifecycle (`the doctor daemon start`); chatd is tracked by a pidfile.
 chat-start: spike
     #!/usr/bin/env bash
     set -euo pipefail
@@ -213,25 +213,25 @@ chat-start: spike
     # Restart thepiad so you always test the freshly-built binary (the dev loop; `the` has no
     # ensure-fresh yet, so a bare `start` would keep a stale resident daemon — ADR-0008).
     target/debug/the doctor daemon restart
-    # Restart the-chatd too: kill any stale one, then start fresh, detached (survives this shell).
-    if [ -f target/the-chatd.pid ]; then
-        kill -TERM "$(cat target/the-chatd.pid)" 2>/dev/null || true
-        rm -f target/the-chatd.pid
+    # Restart chatd too: kill any stale one, then start fresh, detached (survives this shell).
+    if [ -f target/chatd.pid ]; then
+        kill -TERM "$(cat target/chatd.pid)" 2>/dev/null || true
+        rm -f target/chatd.pid
     fi
-    nohup target/debug/the-chatd >target/the-chatd.log 2>&1 &
-    echo $! > target/the-chatd.pid
+    nohup target/debug/chatd >target/chatd.log 2>&1 &
+    echo $! > target/chatd.pid
     disown
-    echo "started the-chatd (pid $(cat target/the-chatd.pid)); log: target/the-chatd.log" >&2
+    echo "started chatd (pid $(cat target/chatd.pid)); log: target/chatd.log" >&2
 
 # SPIKE: stop the chat provider + the hub, gracefully (SIGTERM, never -9; daemon-lifecycle rule).
 chat-stop:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    if [ -f target/the-chatd.pid ]; then
-        kill -TERM "$(cat target/the-chatd.pid)" 2>/dev/null || true
-        rm -f target/the-chatd.pid
-        echo "stopped the-chatd" >&2
+    if [ -f target/chatd.pid ]; then
+        kill -TERM "$(cat target/chatd.pid)" 2>/dev/null || true
+        rm -f target/chatd.pid
+        echo "stopped chatd" >&2
     fi
     if [ -x target/debug/the ]; then
         target/debug/the doctor daemon stop || true

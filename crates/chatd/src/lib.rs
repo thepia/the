@@ -1,24 +1,24 @@
-//! `the-chat` — a spike + reusable TEMPLATE for a **daemon-provided CLI command** (WORK-0070 /
-//! SPEC-0009 `CAP3`/`VERB6`, PAT-14 manifest-advertised capability).
+//! `chatd` — a spike + reusable TEMPLATE for a **daemon-provided CLI command** (WORK-0070 / SPEC-0009
+//! `CAP3`/`VERB6`, PAT-14 manifest-advertised capability).
 //!
 //! It proves the full loop in reality, across three processes:
 //!
 //! ```text
-//!   the chat "ping"            thepiad (hub)                 the-chatd (provider)
-//!   ───────────────►  invoke ──────────────►  invoke+token ──────────────►  ChatActor
-//!       answer  ◄──── ok(reply) ◄──────────── reply+token  ◄────────────   "pong"
+//!   the chat "ping"            thepiad (hub)                 chatd (provider)
+//!   ---------------►  invoke ──────────────►  invoke+token ──────────────►  capability actor
+//!       answer  ◄──── reply ◄──────────────── reply+token  ◄────────────   "pong"
 //! ```
 //!
 //! The `Chat` [`Target`] (compiled into `the` only behind its `spike` feature) is a thin forwarder: it
-//! connects to thepiad's control socket and sends `{"op":"invoke","command":"chat","text":...}`. It
+//! routes through `tractor::client::invoke`, which sends the request to thepiad's control socket. It
 //! never talks to the provider directly; thepiad routes to the owning daemon and relays the correlated
-//! reply (PAT-13 routed messaging). The capability itself lives in the `the-chatd` daemon's actor.
+//! reply (PAT-13 routed messaging). The capability itself lives in the `chatd` daemon.
 //!
-//! This is a template, not a product command. When a real provider is built, copy this crate's shape:
-//! a lean `Target` forwarder here, the capability as an actor in the daemon, the manifest in `register`.
+//! This is a template, not a product command. The crate carries **zero infra**: socket discovery, the
+//! blocking invoke client, framing, correlation, the capability actor, reconnect, and shutdown all live
+//! in `tractor`. The demo is this `Target` (grammar + presentation) plus the `chatd` bin's `Capability`.
 
 pub mod chat;
-pub mod client;
 
 use std::io::{self, Write};
 
@@ -68,27 +68,35 @@ impl Target for Chat {
             .map(|vals| vals.map(String::as_str).collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
 
-        match client::invoke("chat", &message) {
-            Ok(client::Answer::Reply(answer)) => Ok(Box::new(ChatResults { answer })),
-            Ok(client::Answer::NoProvider) => Err(Diagnostic::error(
+        let answer = tractor::client::invoke("chat", serde_json::json!({ "text": message }));
+        match answer {
+            Ok(tractor::client::Reply::Ok(payload)) => {
+                // The chat reply payload is a string; render it directly, else its JSON form.
+                let answer = payload
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| payload.to_string());
+                Ok(Box::new(ChatResults { answer }))
+            }
+            Ok(tractor::client::Reply::NoProvider) => Err(Diagnostic::error(
                 "chat-no-provider",
                 "no `chat` provider is connected to thepiad",
             )
             .cause("the hub is running, but no daemon has registered the `chat` command")
-            .help("start the demo provider: `the-chatd` (dev build: `just spike`)")
+            .help("start the demo provider: `chatd` (dev build: `just spike`)")
             .exit(Exit::NotFound)),
-            Ok(client::Answer::Timeout) => Err(Diagnostic::error(
+            Ok(tractor::client::Reply::Timeout) => Err(Diagnostic::error(
                 "chat-timeout",
                 "the `chat` provider did not reply in time",
             )
             .cause("thepiad routed the message but the provider's reply timed out")
-            .help("check `the-chatd` is healthy, or restart it")),
-            Ok(client::Answer::ProviderGone) => Err(Diagnostic::error(
+            .help("check `chatd` is healthy, or restart it")),
+            Ok(tractor::client::Reply::ProviderGone) => Err(Diagnostic::error(
                 "chat-provider-gone",
                 "the `chat` provider disconnected mid-request",
             )
-            .help("restart `the-chatd`")),
-            Ok(client::Answer::Other(msg)) => Err(Diagnostic::error(
+            .help("restart `chatd`")),
+            Ok(tractor::client::Reply::Err(msg)) => Err(Diagnostic::error(
                 "chat-error",
                 format!("the hub reported: {msg}"),
             )),

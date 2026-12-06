@@ -21,6 +21,30 @@ use serde_json::Value;
 pub mod reconnect;
 pub use reconnect::ReconnectPolicy;
 
+// Runtime-free: the CLI-side blocking client that routes a command through the hub. One mechanism the
+// lean CLI (and any provider's CLI forwarder) share, so no demo or command crate hand-rolls a socket
+// client (a std `UnixStream`, no tokio).
+pub mod client;
+
+use std::path::PathBuf;
+
+/// The hub control-socket path every party agrees on: a `--socket <path>` CLI arg, else
+/// `$THEPIA_DAEMON_SOCKET`, else `<tmp>/thepiad.sock`. One source of truth so providers and the CLI
+/// never hand-roll socket discovery (the "zero per-provider infra" shape). Matches `thepiad`'s own
+/// default so a dev run can isolate the socket with the env var.
+pub fn hub_socket_path() -> PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--socket")
+        && let Some(p) = args.get(i + 1)
+    {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = std::env::var_os("THEPIA_DAEMON_SOCKET") {
+        return PathBuf::from(p);
+    }
+    std::env::temp_dir().join("thepiad.sock")
+}
+
 // The daemon-side runtime layer (SPEC-0009 IMPL1 `runtime` feature). The lean CLI takes tractor at
 // default features and never compiles this.
 #[cfg(feature = "runtime")]
@@ -28,7 +52,7 @@ pub mod provider;
 #[cfg(feature = "runtime")]
 pub mod router;
 #[cfg(feature = "runtime")]
-pub use provider::{Capability, CapabilityActor, serve_provider};
+pub use provider::{Capability, CapabilityActor, run_provider, serve_provider};
 #[cfg(feature = "runtime")]
 pub use router::{InvokeError, InvokeResult, Router, RouterMsg};
 

@@ -2,7 +2,7 @@
 # SPIKE (WORK-0070 / SPEC-0009 CAP3/VERB6): prove, in reality, that a daemon connecting to thepiad can
 # expose a `the <command>` and implement it with an actor. Three real processes on an ISOLATED socket:
 #
-#   the chat "ping"  ──►  thepiad (hub)  ──►  the-chatd (provider) ──► ChatActor ──► "pong"
+#   the chat "ping"  ──►  thepiad (hub)  ──►  chatd (provider) ──► ChatActor ──► "pong"
 #
 # It builds the dev-only artifacts (all behind cargo features; nothing release ships), starts the hub
 # and the demo provider, runs `the chat` a few times (human + JSON), then stops both gracefully
@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 . scripts/sccache-env.sh
 
 # An isolated socket so the demo never collides with a real resident daemon.
-RUNDIR="$(mktemp -d "${TMPDIR:-/tmp}/the-chat-spike.XXXXXX")"
+RUNDIR="$(mktemp -d "${TMPDIR:-/tmp}/chatd-spike.XXXXXX")"
 export THEPIA_DAEMON_SOCKET="$RUNDIR/thepiad.sock"
 BIN="target/debug"
 CHATD_PID=""
@@ -29,7 +29,7 @@ trap cleanup EXIT
 
 echo ">> building the spike artifacts (dev-only features)"
 cargo build --quiet -p thepiad --bin thepiad
-cargo build --quiet -p the-chat --features daemon --bin the-chatd
+cargo build --quiet -p chatd --features daemon --bin chatd
 # Build ALL bins of the `thepia` package with the feature: `the` re-execs into its sibling `thepia`
 # binary (ensure_process_name), so a stale non-spike `thepia` beside it would shadow the `chat` command.
 cargo build --quiet -p thepia --features spike
@@ -43,7 +43,7 @@ wait_for_socket() {
   exit 1
 }
 
-# `the chat` reporting no-provider until the-chatd finishes registering; retry briefly.
+# `the chat` reporting no-provider until chatd finishes registering; retry briefly.
 wait_for_provider() {
   for _ in $(seq 1 100); do
     if "$BIN/the" chat ping 2>/dev/null | grep -q .; then return 0; fi
@@ -62,8 +62,8 @@ echo ">> before the provider connects: a bare \`the chat\` is honest about why i
 "$BIN/the" chat "hello" || true
 echo
 
-echo ">> starting the-chatd (provider); it registers the \`chat\` command with thepiad"
-"$BIN/the-chatd" --socket "$THEPIA_DAEMON_SOCKET" &
+echo ">> starting chatd (provider); it registers the \`chat\` command with thepiad"
+"$BIN/chatd" --socket "$THEPIA_DAEMON_SOCKET" &
 CHATD_PID=$!
 wait_for_provider
 

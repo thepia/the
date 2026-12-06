@@ -11,11 +11,12 @@
 # rendering through the CLI `Results` type). The binary (`crates/the`) legitimately holds no command
 # logic. Keep this wired into `just gate`.
 #
-# `src/bin/` is also excluded: a binary is an ENTRY POINT (a daemon like `the-chatd`, or a CLI driver),
-# not a command crate's output surface. Per the cli-diagnostics rule (R1/R3) a daemon writes its
-# lifecycle notices to stderr with `eprintln!` and returns structured diagnostics over its socket; the
-# `Results`-rendering discipline governs the library `Target` surface (lib.rs, client.rs, …), which this
-# check still scans. (the-chat is dual: a `the chat` command crate AND the demo provider daemon bin.)
+# `src/bin/` is also excluded: a binary is an ENTRY POINT (a daemon, or a CLI driver), not a command
+# crate's output surface. Per the cli-diagnostics rule (R1/R3) a daemon writes its lifecycle notices to
+# stderr with `eprintln!` and returns structured diagnostics over its socket; the `Results`-rendering
+# discipline governs the library `Target` surface (lib.rs, …), which this check still scans. (The
+# dev-only `chatd` demo crate is NOT a `the-*` crate, so it is out of this scan by name; its `Chat`
+# Target is a spike/template, not a shipped command.)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

@@ -21,7 +21,7 @@ fn registry() -> Registry {
         .register(Box::new(the_doctor::Doctor));
     // Dev-only provider-command spike (SPEC-0009 CAP3); absent from a release binary.
     #[cfg(feature = "spike")]
-    let reg = reg.register(Box::new(the_chat::Chat));
+    let reg = reg.register(Box::new(chatd::Chat));
     reg
 }
 

@@ -28,12 +28,12 @@ the-use = { path = "../the-use", version = "0.5.0" }
 the-proxy = { path = "../the-proxy", version = "0.5.0" }
 the-doctor = { path = "../the-doctor", version = "0.5.0" }
 # A spike/template command, compiled in only under the `spike` feature (dev-only, never in release).
-the-chat = { path = "../the-chat", version = "0.5.0", optional = true }
+chatd = { path = "../chatd", version = "0.5.0", optional = true }
 clap.workspace = true
 serde_json.workspace = true
 
 [features]
 # Dev-only: compile in the `the chat` EXAMPLE provider-command (WORK-0070 / SPEC-0009 CAP3). The hub
-# mechanism it exercises ships in thepiad (always-on); only this reference command + the `the-chatd`
+# mechanism it exercises ships in thepiad (always-on); only this reference command + the `chatd`
 # provider are dev-only. Kept as the template a real provider copies; never enabled in a release build.
-spike = ["dep:the-chat"]
+spike = ["dep:chatd"]

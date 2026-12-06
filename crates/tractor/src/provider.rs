@@ -121,6 +121,33 @@ async fn wait_for_shutdown() {
     }
 }
 
+/// Blocking entry point for a provider `main`: build a Tokio runtime, discover the hub socket
+/// ([`crate::hub_socket_path`]), and serve with the default reconnect policy, exiting non-zero on a
+/// fatal error. This is the whole of a hello-world provider's `main`: a [`Capability`] plus this one
+/// call, with zero infra of its own. A provider that needs control (a custom socket/policy, its own
+/// runtime) calls [`serve_provider`] directly instead.
+pub fn run_provider<C: Capability>(command: &str, about: &str, capability: C) {
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{command}: cannot start the runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    let socket = crate::hub_socket_path();
+    let served = rt.block_on(serve_provider(
+        &socket,
+        command,
+        about,
+        capability,
+        ReconnectPolicy::default(),
+    ));
+    if let Err(e) = served {
+        eprintln!("{command}: {e}");
+        std::process::exit(1);
+    }
+}
+
 /// How one connection to the hub ended, so the reconnect loop knows whether to stop or re-attach.
 enum ServeEnd {
     /// The process was signalled (SIGINT/SIGTERM): stop for good.
