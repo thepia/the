@@ -30,8 +30,16 @@ pub struct RootCli {
 
 /// Build the base clap command: the root globals, with a required subcommand so a bare `the` prints
 /// help (matching the prior behavior). The registry folds each command crate's subcommand onto this.
+/// The reported version. An ad-hoc `just run` build (the `dev` feature) suffixes `-dev` so a locally
+/// built binary is distinguishable from a release; a normal build reports the plain package version.
+#[cfg(feature = "dev")]
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+#[cfg(not(feature = "dev"))]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub fn root_command() -> clap::Command {
     RootCli::command()
+        .version(VERSION)
         .subcommand_required(true)
         .arg_required_else_help(true)
 }

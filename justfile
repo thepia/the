@@ -34,12 +34,13 @@ build-nocache *args="--workspace":
     cargo build {{args}}
 
 # Run `the` with arguments, e.g. `just run skills list`. The whole `thepia` package is built so the
-# sibling `thepia` binary `the` re-execs into (ensure_process_name) is current too.
+# sibling `thepia` binary `the` re-execs into (ensure_process_name) is current too. Built with the `dev`
+# feature so `--version` reports a `-dev` suffix (an ad-hoc local build, not a release).
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo build --quiet -p thepia
+    cargo build --quiet -p thepia --features dev
     exec target/debug/the {{args}}
 
 # Emit the thepiad conformance report (WORK-0047) to target/daemon-conformance-report.json, behind
