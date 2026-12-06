@@ -28,10 +28,10 @@ required-features = ["daemon"]
 [dependencies]
 # The CLI side (the `Chat` Target compiled into `the`) is deliberately lean: no async runtime. It
 # routes through tractor's runtime-free blocking client, exactly like `the-doctor`.
-the-output = { path = "../the-output", version = "0.5.0" }
+the-output = { path = "../the-output", version = "0.6.0" }
 # tractor (Thepia Routing Actor): the CLI client routes through its runtime-free core; the daemon bin
 # uses its `runtime` layer (run_provider / the capability-actor contract), enabled by `daemon`.
-tractor = { path = "../tractor", version = "0.5.0" }
+tractor = { path = "../tractor", version = "0.6.0" }
 clap = { workspace = true }
 serde_json = { workspace = true }
 
