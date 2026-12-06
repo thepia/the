@@ -942,6 +942,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "the-config"
+version = "0.6.0"
+dependencies = [
+ "toml_edit",
+]
+
+[[package]]
 name = "the-doctor"
 version = "0.6.0"
 dependencies = [
@@ -1015,6 +1022,7 @@ dependencies = [
  "ractor",
  "serde_json",
  "the-agents",
+ "the-config",
  "the-skills",
  "tokio",
  "tokio-tungstenite",
@@ -1026,6 +1034,7 @@ name = "thepiad-client"
 version = "0.6.0"
 dependencies = [
  "serde_json",
+ "toml_edit",
  "tractor",
 ]
 

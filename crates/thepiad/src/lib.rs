@@ -22,6 +22,7 @@ pub mod watchdog;
 
 pub use launch::{LaunchManager, Launched, Relationship};
 pub use socket::{Core, DaemonInfo};
+pub use the_config::ConfigStore;
 pub use watchdog::StallMonitor;
 
 /// Conformance self-report (WORK-0047), compiled only behind the `conformance` cargo feature.

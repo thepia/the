@@ -1,0 +1,19 @@
+# the-config — the daemon-side configuration implementation (SPEC-0009 CFG4): the ConfigStore that owns
+# the plain TOML config file (~/.thepia/config.toml), edits it with toml_edit so the user's comments and
+# the-use's `[use]` table survive a round-trip, and persists atomically (temp file + rename). DAEMONS
+# depend on this (thepiad now); CLI/client code uses `thepiad-client` instead, never this crate.
+[package]
+name = "the-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "the_config"
+path = "src/lib.rs"
+
+[dependencies]
+toml_edit = { workspace = true }

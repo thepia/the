@@ -4,6 +4,7 @@
 //! warnings and notes go to stderr. `--format human|json` is the single switch for both.
 
 mod cli;
+mod config;
 mod providers;
 
 use std::collections::HashSet;
@@ -23,6 +24,7 @@ fn registry() -> Registry {
         .register(Box::new(the_use::Use))
         .register(Box::new(the_proxy::Proxy))
         .register(Box::new(the_doctor::Doctor))
+        .register(Box::new(config::Config))
 }
 
 /// Fold daemon-provided commands from the live hub onto the static registry (SPEC-0009 `CAP4`, opaque

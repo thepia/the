@@ -19,3 +19,6 @@ path = "src/lib.rs"
 [dependencies]
 tractor = { path = "../tractor", version = "0.6.0" }
 serde_json = { workspace = true }
+# For the config client's direct-read fallback (CFG4: a get/list may read the plain file when the daemon
+# is down) + the minimal bootstrap read. Read-only here; the daemon-side writer lives in `the-config`.
+toml_edit = { workspace = true }

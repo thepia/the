@@ -27,6 +27,8 @@ use tokio::sync::{Mutex, mpsc, watch};
 
 use tractor::{Envelope, InvokeError, Router, RouterMsg};
 
+use the_config::ConfigStore;
+
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
 use crate::launch::LaunchManager;
@@ -73,6 +75,10 @@ pub struct Core {
     /// This daemon's own control-socket path, so the `launch` edge can tell a spawned provider which
     /// socket to dial back (`--socket`). The hub-side run of a provider (SPEC-0009 SUP3/SUP4).
     pub socket: PathBuf,
+    /// The configuration store the `config` edge serializes writes to (SPEC-0009 `CFG4`): thepiad is
+    /// the config authority, so `config set` is atomic (one `Mutex`, single-writer). Behind an `Arc`
+    /// so every connection's edge shares the one store.
+    pub config: Arc<Mutex<ConfigStore>>,
 }
 
 impl Core {
@@ -94,6 +100,7 @@ impl Core {
             launches: Arc::new(Mutex::new(LaunchManager::new())),
             router,
             socket: std::env::temp_dir().join("thepiad.sock"),
+            config: Arc::new(Mutex::new(ConfigStore::at(ConfigStore::default_path()))),
         }
     }
 }
@@ -187,6 +194,9 @@ impl EdgeRegistry {
         r.register(Box::new(InvokeEdge));
         r.register(Box::new(CommandsEdge));
         r.register(Box::new(LaunchEdge));
+        // Config (SPEC-0009 CFG4): thepiad is the config authority; this edge serializes get/set/list/
+        // unset through the owned `ConfigStore` so a write is atomic.
+        r.register(Box::new(ConfigEdge));
         r
     }
 
@@ -566,6 +576,56 @@ impl Edge for LaunchEdge {
                         .await
                 }
             }
+        })
+    }
+}
+
+/// `config`: the thepiad-owned configuration surface (SPEC-0009 `CFG4`). The client sends
+/// `{op:"config", action:"get|set|list|unset", key, value}`; thepiad serializes the op through its
+/// `ConfigStore` (one `Mutex`, single-writer) so a `set`/`unset` is atomic and never tears the file.
+/// Daemon-mediated config lives here; the direct-read bootstrap (`track`) is the client's own concern.
+struct ConfigEdge;
+impl Edge for ConfigEdge {
+    fn op(&self) -> &'static str {
+        "config"
+    }
+    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        Box::pin(async move {
+            let action = ctx.arg("action").to_string();
+            let key = ctx.arg("key").to_string();
+            let val = ctx.arg("value").to_string();
+            let store = ctx.core.config.clone();
+            // Build the reply while holding the lock (serializing writers), then drop it before the
+            // await on reply so the guard is never held across the socket write.
+            let reply = {
+                let guard = store.lock().await;
+                match action.as_str() {
+                    "get" => match guard.get(&key) {
+                        Ok(Some(v)) => json!({ "value": v }),
+                        Ok(None) => json!({ "value": Value::Null }),
+                        Err(e) => json!({ "err": e.to_string() }),
+                    },
+                    "set" => match guard.set(&key, &val) {
+                        Ok(()) => json!({ "ok": "set", "key": key, "value": val }),
+                        Err(e) => json!({ "err": e.to_string() }),
+                    },
+                    "unset" => match guard.unset(&key) {
+                        Ok(existed) => json!({ "ok": "unset", "key": key, "existed": existed }),
+                        Err(e) => json!({ "err": e.to_string() }),
+                    },
+                    "list" => match guard.list() {
+                        Ok(entries) => json!({
+                            "entries": entries
+                                .into_iter()
+                                .map(|(k, v)| json!({ "key": k, "value": v }))
+                                .collect::<Vec<_>>()
+                        }),
+                        Err(e) => json!({ "err": e.to_string() }),
+                    },
+                    other => json!({ "err": format!("unknown config action: {other}") }),
+                }
+            };
+            ctx.reply(&reply).await
         })
     }
 }

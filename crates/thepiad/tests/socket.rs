@@ -55,6 +55,33 @@ impl Server {
         }
     }
 
+    /// Like [`start_with`], but point the daemon's config store at an explicit file (so a config test
+    /// writes to a temp path, not the real `~/.thepia/config.toml`).
+    async fn start_with_config(tag: &str, cfg: PathBuf) -> Self {
+        let path = temp_sock(tag);
+        let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
+        let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let mut core = Core::new(echo.clone(), ticker.clone()).await;
+        core.shutdown = sd_tx.clone();
+        core.socket = path.clone();
+        core.config = Arc::new(tokio::sync::Mutex::new(thepiad::ConfigStore::at(cfg)));
+        let listener = socket::bind(&path).await.expect("bind");
+        let handle = tokio::spawn(socket::serve(
+            listener,
+            core,
+            Arc::new(EdgeRegistry::with_builtins()),
+            sd_rx,
+        ));
+        Server {
+            path,
+            sd_tx,
+            handle,
+            echo,
+            ticker,
+        }
+    }
+
     async fn stop(self) {
         let _ = self.sd_tx.send(true);
         let _ = self.handle.await;
@@ -169,8 +196,80 @@ fn builtin_edge_ops_are_the_expected_set() {
             "commands",
             // The-side "run" tier: thepiad spawns an added provider as a supervised child (SUP3/SUP4).
             "launch",
+            // Config (SPEC-0009 CFG4): thepiad is the config authority; atomic get/set/list/unset.
+            "config",
         ]
     );
+}
+
+#[tokio::test]
+async fn config_edge_round_trips_set_get_list_unset() {
+    // One request per connection (handle_conn is one-shot), so a small reconnect helper.
+    async fn req(path: &std::path::Path, msg: serde_json::Value) -> serde_json::Value {
+        let mut c = Conn::connect(path).await.expect("connect");
+        c.send(&msg).await.expect("send");
+        c.recv().await.expect("recv").expect("some response")
+    }
+
+    let dir = std::env::temp_dir().join(format!("thepiad-cfg-edge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = dir.join("config.toml");
+    let srv = Server::start_with_config("config", cfg.clone()).await;
+
+    // set -> ok
+    let r = req(
+        &srv.path,
+        json!({"op":"config","action":"set","key":"track","value":"work"}),
+    )
+    .await;
+    assert_eq!(r.get("ok").and_then(|v| v.as_str()), Some("set"));
+
+    // get -> the value, and it is persisted to the file (atomic write)
+    let r = req(
+        &srv.path,
+        json!({"op":"config","action":"get","key":"track"}),
+    )
+    .await;
+    assert_eq!(r.get("value").and_then(|v| v.as_str()), Some("work"));
+    assert!(
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("track = \"work\""),
+        "set persisted to the file"
+    );
+
+    // list -> both keys (dotted nests)
+    let _ = req(
+        &srv.path,
+        json!({"op":"config","action":"set","key":"mesh.host","value":"true"}),
+    )
+    .await;
+    let r = req(&srv.path, json!({"op":"config","action":"list"})).await;
+    let entries = r
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .expect("entries");
+    assert_eq!(entries.len(), 2, "track + mesh.host");
+
+    // unset -> existed, then absent
+    let r = req(
+        &srv.path,
+        json!({"op":"config","action":"unset","key":"track"}),
+    )
+    .await;
+    assert_eq!(r.get("existed").and_then(|v| v.as_bool()), Some(true));
+    let r = req(
+        &srv.path,
+        json!({"op":"config","action":"get","key":"track"}),
+    )
+    .await;
+    assert!(
+        r.get("value").map(|v| v.is_null()).unwrap_or(false),
+        "unset key reads back null"
+    );
+
+    srv.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
