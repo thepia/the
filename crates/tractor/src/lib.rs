@@ -21,10 +21,9 @@ use serde_json::Value;
 pub mod reconnect;
 pub use reconnect::ReconnectPolicy;
 
-// Runtime-free: the CLI-side blocking client that routes a command through the hub. One mechanism the
-// lean CLI (and any provider's CLI forwarder) share, so no demo or command crate hand-rolls a socket
-// client (a std `UnixStream`, no tokio).
-pub mod client;
+// The CLI-side client that routes a command through the hub lives in its own crate, `thepiad-client`
+// (consumer-facing), not here: `tractor` is the protocol + runtime core. It depends on `tractor` for
+// the wire envelope + `hub_socket_path`.
 
 // Runtime-free: the daemon manifest CONTRACT (SPEC-0009 CAP3, WORK-0073 identify layer) — what a
 // provider embeds in its binary so a host can read, without running it, what it claims to provide.

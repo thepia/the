@@ -1,0 +1,21 @@
+# thepiad-client — the client-side library for reaching the actor network (tractor daemons) via
+# thepiad: command invoke, generic control request, the Reply type (and the config client next).
+# CLI-side crates (`the`, `the-use`) and external codebases depend on THIS, never on the daemon crates;
+# it is lean and runtime-free (a std UnixStream speaking the hub's framing), depending only on the
+# protocol core `tractor` for the wire envelope + socket path.
+[package]
+name = "thepiad-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "thepiad_client"
+path = "src/lib.rs"
+
+[dependencies]
+tractor = { path = "../tractor", version = "0.6.0" }
+serde_json = { workspace = true }

@@ -203,22 +203,21 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
             .into_owned()
     });
 
-    let reply =
-        tractor::client::request("launch", serde_json::json!({ "path": abs, "name": name }))
-            .map_err(|e| {
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) {
-                    Diagnostic::error("use-run-no-daemon", "thepiad is not running")
-                        .cause(format!("cannot reach the control socket: {e}"))
-                        .help("start it: `the doctor daemon start`, then retry")
-                        .exit(Exit::NotFound)
-                } else {
-                    Diagnostic::error("use-run-io", "could not ask thepiad to run the daemon")
-                        .cause(e.to_string())
-                }
-            })?;
+    let reply = thepiad_client::request("launch", serde_json::json!({ "path": abs, "name": name }))
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) {
+                Diagnostic::error("use-run-no-daemon", "thepiad is not running")
+                    .cause(format!("cannot reach the control socket: {e}"))
+                    .help("start it: `the doctor daemon start`, then retry")
+                    .exit(Exit::NotFound)
+            } else {
+                Diagnostic::error("use-run-io", "could not ask thepiad to run the daemon")
+                    .cause(e.to_string())
+            }
+        })?;
 
     if let Some(err) = reply.get("err").and_then(|e| e.as_str()) {
         let cause = match reply.get("detail").and_then(|d| d.as_str()) {

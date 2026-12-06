@@ -22,4 +22,5 @@ toml_edit.workspace = true
 # `--inspect`: the manifest sniffer (SPEC-0009 CAP8 identify layer). The `sniff` feature pulls the
 # pure-Rust `object` reader (no async runtime), so this stays a lean crate (crate-boundary gate).
 tractor = { path = "../tractor", version = "0.6.0", features = ["sniff"] }
+thepiad-client = { path = "../thepiad-client", version = "0.6.0" }
 serde_json = { workspace = true }

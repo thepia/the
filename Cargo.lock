@@ -986,6 +986,7 @@ dependencies = [
  "clap",
  "serde_json",
  "the-output",
+ "thepiad-client",
  "toml_edit",
  "tractor",
 ]
@@ -1002,7 +1003,7 @@ dependencies = [
  "the-proxy",
  "the-skills",
  "the-use",
- "tractor",
+ "thepiad-client",
 ]
 
 [[package]]
@@ -1017,6 +1018,14 @@ dependencies = [
  "the-skills",
  "tokio",
  "tokio-tungstenite",
+ "tractor",
+]
+
+[[package]]
+name = "thepiad-client"
+version = "0.6.0"
+dependencies = [
+ "serde_json",
  "tractor",
 ]
 

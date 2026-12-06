@@ -21,7 +21,7 @@ use the_output::diag::{Diagnostic, Exit};
 /// Any failure (no hub, a malformed reply) yields an empty list: daemon-provided commands are simply
 /// absent, never an error that blocks the built-in CLI.
 pub fn live_commands() -> Vec<(String, String)> {
-    match tractor::client::request("commands", json!({})) {
+    match thepiad_client::request("commands", json!({})) {
         Ok(reply) => parse_commands(&reply),
         Err(_) => Vec::new(),
     }
@@ -54,7 +54,7 @@ pub fn dynamic_target(name: String, about: String) -> Box<dyn Target> {
 }
 
 /// A daemon-provided command: a thin forwarder that routes `the <name> [ARGS]...` through the hub to
-/// the owning provider's actor via `tractor::client::invoke` and renders the reply. It contributes no
+/// the owning provider's actor via `thepiad_client::invoke` and renders the reply. It contributes no
 /// static descriptor (it is not part of the compile-time command catalog, so [`Self::descriptors`] is
 /// empty); it exists only for this process, built from the live registration.
 struct DynamicCommand {
@@ -101,15 +101,15 @@ impl Target for DynamicCommand {
             Diagnostic::error("stdin-read", "could not read standard input").cause(e.to_string())
         })?;
 
-        match tractor::client::invoke(self.name, json!({ "args": args, "stdin": stdin })) {
-            Ok(tractor::client::Reply::Ok(payload)) => {
+        match thepiad_client::invoke(self.name, json!({ "args": args, "stdin": stdin })) {
+            Ok(thepiad_client::Reply::Ok(payload)) => {
                 let reply = payload
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| payload.to_string());
                 Ok(Box::new(DynResults { reply }))
             }
-            Ok(tractor::client::Reply::NoProvider) => Err(Diagnostic::error(
+            Ok(thepiad_client::Reply::NoProvider) => Err(Diagnostic::error(
                 "provider-detached",
                 format!("no provider serves `{}` right now", self.name),
             )
@@ -119,16 +119,16 @@ impl Target for DynamicCommand {
                 self.name
             ))
             .exit(Exit::NotFound)),
-            Ok(tractor::client::Reply::Timeout) => Err(Diagnostic::error(
+            Ok(thepiad_client::Reply::Timeout) => Err(Diagnostic::error(
                 "provider-timeout",
                 format!("the `{}` provider did not reply in time", self.name),
             )
             .cause("the hub routed the request but the provider's reply timed out")),
-            Ok(tractor::client::Reply::ProviderGone) => Err(Diagnostic::error(
+            Ok(thepiad_client::Reply::ProviderGone) => Err(Diagnostic::error(
                 "provider-gone",
                 format!("the `{}` provider disconnected mid-request", self.name),
             )),
-            Ok(tractor::client::Reply::Err(msg)) => Err(Diagnostic::error(
+            Ok(thepiad_client::Reply::Err(msg)) => Err(Diagnostic::error(
                 "provider-error",
                 format!("the hub reported: {msg}"),
             )),

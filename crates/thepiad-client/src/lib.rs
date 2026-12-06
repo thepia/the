@@ -1,8 +1,10 @@
-//! The CLI-side blocking client for routing a command through the hub (SPEC-0009 `VERB6`/`VERB7`).
-//! Lean and runtime-free: a std `UnixStream` speaking the same 4-byte length-prefix + JSON framing the
-//! hub does, so the lean CLI and any provider's CLI forwarder route through **one** mechanism instead
-//! of each hand-rolling a socket client. The async hub/provider side is [`crate::router`] /
-//! [`crate::provider`] (runtime feature); this is the client half the non-async CLI uses.
+//! `thepiad-client` — the client-side library for reaching the actor network (tractor daemons) via
+//! thepiad. CLI-side crates (`the`, `the-use`) and external codebases depend on **this**, not on the
+//! daemon crates; it is the one place a consumer connects to the hub, routes a command, and (soon)
+//! reads/writes config. Lean and runtime-free: a std `UnixStream` speaking the same 4-byte
+//! length-prefix + JSON framing the hub does, so every consumer routes through **one** mechanism
+//! instead of hand-rolling a socket client. The async hub/provider side is [`tractor::router`] /
+//! [`tractor::provider`] (tractor's `runtime` feature); this is the client half.
 
 use std::io;
 
@@ -26,12 +28,12 @@ pub enum Reply {
     Err(String),
 }
 
-/// Route `command` with `payload` through the hub at [`crate::hub_socket_path`] and return the mapped
+/// Route `command` with `payload` through the hub at [`tractor::hub_socket_path`] and return the mapped
 /// [`Reply`]. A connection failure (no hub) is an `Err(io::Error)`; a protocol-level `{"err":...}` is an
 /// `Ok(Reply::...)` so the caller can render a specific call-to-action rather than a raw error.
 #[cfg(unix)]
 pub fn invoke(command: &str, payload: Value) -> io::Result<Reply> {
-    use crate::Envelope;
+    use tractor::Envelope;
 
     // Route as a WIRE1 request envelope, flattened under `op:"invoke"` so the control socket dispatches
     // it to the `invoke` edge.
@@ -88,7 +90,7 @@ fn send_frame(frame: &Value) -> io::Result<Value> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    use crate::hub_socket_path;
+    use tractor::hub_socket_path;
 
     let mut s = UnixStream::connect(hub_socket_path())?;
     s.set_read_timeout(Some(Duration::from_secs(15)))?;
