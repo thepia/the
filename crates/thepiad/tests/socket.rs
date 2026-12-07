@@ -189,6 +189,7 @@ fn builtin_ops_are_the_expected_set() {
             "status",
             "shutdown",
             "children",
+            "daemons",
             "stalls",
             // Provider-plugin hub ops (SPEC-0009 CAP3/VERB6, WORK-0070): a real, always-on capability.
             "register",
@@ -498,6 +499,57 @@ async fn launch_spawns_a_supervised_child_and_reports_pid() {
         arr.iter()
             .any(|k| k.get("name").and_then(|n| n.as_str()) == Some("demo")),
         "the launched child is a tracked, supervised child"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn daemons_op_lists_launched_providers_with_state() {
+    // The catalog view `the use` reads: a provider launched via the `launch` tier shows up as a
+    // configured provider daemon with a reconciled running/stopped state (SPEC-0009 CAP6).
+    let echo = std::path::Path::new("/bin/echo");
+    if !echo.exists() {
+        return;
+    }
+    let srv = Server::start("daemons").await;
+
+    // No launched daemons yet: an empty catalog.
+    let mut c0 = Conn::connect(&srv.path).await.expect("connect");
+    c0.send(&json!({"op":"daemons"})).await.expect("send");
+    let empty = c0.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        empty
+            .get("daemons")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(0),
+        "no configured daemons before any launch"
+    );
+
+    // Launch one as a supervised child.
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"launch","path":"/bin/echo","name":"chat"}))
+        .await
+        .expect("send");
+    let _ = c.recv().await.expect("recv").expect("response");
+
+    // It now appears in the catalog as a provider, with a running|stopped state.
+    let mut c2 = Conn::connect(&srv.path).await.expect("connect");
+    c2.send(&json!({"op":"daemons"})).await.expect("send");
+    let reply = c2.recv().await.expect("recv").expect("response");
+    let daemons = reply
+        .get("daemons")
+        .and_then(|v| v.as_array())
+        .expect("daemons array");
+    let chat = daemons
+        .iter()
+        .find(|d| d.get("name").and_then(|n| n.as_str()) == Some("chat"))
+        .expect("the launched provider is listed");
+    assert_eq!(chat.get("kind").and_then(|k| k.as_str()), Some("provider"));
+    let state = chat.get("state").and_then(|s| s.as_str()).unwrap_or("");
+    assert!(
+        state == "running" || state == "stopped",
+        "state is a reconciled running|stopped, got {state:?}"
     );
     srv.stop().await;
 }

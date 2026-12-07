@@ -193,6 +193,7 @@ impl OpRegistry {
         r.register(Box::new(StatusOp));
         r.register(Box::new(ShutdownOp));
         r.register(Box::new(ChildrenOp));
+        r.register(Box::new(DaemonsOp));
         r.register(Box::new(StallsOp));
         // The provider-plugin ops (SPEC-0009 CAP3/VERB6, WORK-0070): the hub surface a connecting
         // daemon registers a command on and the CLI routes through. A real, always-present capability,
@@ -324,6 +325,38 @@ impl Op for ChildrenOp {
                 .collect();
             drop(mgr);
             ctx.reply(&json!({ "children": children })).await
+        })
+    }
+}
+
+/// `daemons`: the **configured provider daemons** thepiad was told to run via `the use <path>` (the
+/// launch tier, tracked as `Child`), each reconciled against liveness → `running` | `stopped`. This is
+/// the catalog view `the use` lists (SPEC-0009 CAP6): distinct from `children` (the raw supervisor view
+/// incl. forks/siblings, for diagnostics) and from `commands` (what is *routable* right now). Runtime
+/// register for now (the launcher's in-memory list); durable config is a later increment.
+struct DaemonsOp;
+impl Op for DaemonsOp {
+    fn name(&self) -> &'static str {
+        "daemons"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            let mgr = ctx.core.launches.lock().await;
+            let daemons: Vec<Value> = mgr
+                .launched()
+                .iter()
+                .filter(|l| l.relationship == crate::launch::Relationship::Child)
+                .map(|l| {
+                    json!({
+                        "name": l.name,
+                        "kind": "provider",
+                        "state": if l.alive() { "running" } else { "stopped" },
+                        "pid": l.pid,
+                    })
+                })
+                .collect();
+            drop(mgr);
+            ctx.reply(&json!({ "daemons": daemons })).await
         })
     }
 }

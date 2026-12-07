@@ -67,6 +67,11 @@ pub trait Subject {
     /// Stable routing id, the token after `use` (e.g. `"vscode"`).
     fn id(&self) -> &'static str;
 
+    /// The subject's kind, shown in the catalog's KIND column (e.g. `"extension"`, `"plugin"`). A
+    /// running provider daemon is also a catalog row but of kind `"provider"`, sourced from thepiad's
+    /// register rather than a compile-time [`Subject`] (SPEC-0009 CAP6).
+    fn kind(&self) -> &'static str;
+
     /// A one-line summary for the listing (lowercase, imperative-ish, no trailing period).
     fn summary(&self) -> &'static str;
 

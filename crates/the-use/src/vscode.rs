@@ -81,6 +81,10 @@ impl Subject for VscodeExtension {
         "vscode"
     }
 
+    fn kind(&self) -> &'static str {
+        "extension"
+    }
+
     fn summary(&self) -> &'static str {
         "Thepia agent-flows VS Code extension (thepiad backing)"
     }

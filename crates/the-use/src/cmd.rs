@@ -85,9 +85,15 @@ impl Target for Use {
 
         let reg = SubjectRegistry::with_builtins();
         let env = UseEnv::detect();
-        // `the use` renders exactly one table: the subjects and their state. Daemon/provider liveness
-        // is `doctor`'s job, not `use` (it is not duplicated here).
-        let built = run_action(&reg, &env, action, h)?;
+        // `the use` renders exactly ONE catalog table across kinds. The bare list view also folds in the
+        // provider daemons thepiad has configured (live detection via the `daemons` op; empty when the
+        // hub is down). thepiad the *hub* itself is not a catalog row — its health lives in `doctor`.
+        let providers = if matches!(action, Action::List) {
+            provider_rows()
+        } else {
+            Vec::new()
+        };
+        let built = run_action(&reg, &env, action, &providers, h)?;
         Ok(Box::new(UseResults {
             report: built.report,
             notes: built.notes,
@@ -275,11 +281,12 @@ pub(crate) fn run_action(
     reg: &SubjectRegistry,
     env: &UseEnv,
     action: Action,
+    providers: &[(String, String)],
     _h: Human,
 ) -> Result<Built, Diagnostic> {
     match action {
         Action::List => Ok(Built {
-            report: Report::new().table("subjects", status_table(reg, env, None)),
+            report: Report::new().table("subjects", catalog_table(reg, env, None, providers)),
             notes: Vec::new(),
             exit: 0,
         }),
@@ -287,7 +294,8 @@ pub(crate) fn run_action(
             let subject = lookup(reg, &id)?;
             let outcome = subject.activate(env)?;
             Ok(Built {
-                report: Report::new().table("subjects", status_table(reg, env, Some(subject.id()))),
+                report: Report::new()
+                    .table("subjects", catalog_table(reg, env, Some(subject.id()), &[])),
                 notes: outcome.notes,
                 exit: 0,
             })
@@ -296,7 +304,8 @@ pub(crate) fn run_action(
             let subject = lookup(reg, &id)?;
             let outcome = subject.deactivate(env)?;
             Ok(Built {
-                report: Report::new().table("subjects", status_table(reg, env, Some(subject.id()))),
+                report: Report::new()
+                    .table("subjects", catalog_table(reg, env, Some(subject.id()), &[])),
                 notes: outcome.notes,
                 exit: 0,
             })
@@ -314,14 +323,24 @@ fn lookup<'a>(reg: &'a SubjectRegistry, id: &str) -> Result<&'a dyn Subject, Dia
     })
 }
 
-/// A table of subjects and their state. `only` limits it to one subject (the action view); `None`
-/// lists them all (the bare `use` view).
-fn status_table(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -> Table {
+/// The one `the use` catalog table: every enable/disable-able thing and its state, across kinds
+/// (`extension` / `plugin` from the compile-time subject registry, `provider` daemons from thepiad's
+/// runtime register). Columns: SUBJECT · KIND · ENABLED · STATE · SUMMARY, where STATE is the
+/// kind-appropriate liveness (an extension: installed/not-installed; a provider: running/stopped).
+/// `only` limits the static subjects to one (the action view, after `+`/`-`); `providers` are the
+/// daemon rows (empty for the action view and when the hub is down).
+fn catalog_table(
+    reg: &SubjectRegistry,
+    env: &UseEnv,
+    only: Option<&str>,
+    providers: &[(String, String)],
+) -> Table {
     let enabled = env.enabled_subjects();
     let mut t = Table::new(vec![
         Column::new("subject", "SUBJECT"),
-        Column::new("installed", "INSTALLED"),
+        Column::new("kind", "KIND"),
         Column::new("enabled", "ENABLED"),
+        Column::new("state", "STATE"),
         Column::new("summary", "SUMMARY").max_width(56),
     ]);
     for s in reg.iter() {
@@ -330,16 +349,64 @@ fn status_table(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -> Tabl
         {
             continue;
         }
-        let installed = s.probe(env).installed;
+        let state = if s.probe(env).installed {
+            Cell::toned(Tone::Ok, "installed")
+        } else {
+            Cell::toned(Tone::Dim, "not installed")
+        };
         let on = enabled.iter().any(|e| e == s.id());
         t.push(vec![
             Cell::from(s.id()),
-            yes_no(installed),
+            Cell::from(s.kind()),
             yes_no(on),
+            state,
             Cell::from(s.summary()),
         ]);
     }
+    // Provider daemons configured via `the use <path>` (thepiad's runtime register): always enabled
+    // (they are configured), state is the reconciled running/stopped from thepiad.
+    for (name, state) in providers {
+        let running = state == "running";
+        t.push(vec![
+            Cell::from(name.clone()),
+            Cell::from("provider"),
+            yes_no(true),
+            if running {
+                Cell::toned(Tone::Ok, "running")
+            } else {
+                Cell::toned(Tone::Dim, state.clone())
+            },
+            Cell::from(""),
+        ]);
+    }
     t
+}
+
+/// The provider daemons thepiad has configured (via `the use <path>`), as `(name, state)`, from the
+/// `daemons` op. Live detection; an unreachable hub yields an empty list (providers simply absent,
+/// never an error that blocks the catalog). Kept out of [`run_action`] so that stays deterministic.
+fn provider_rows() -> Vec<(String, String)> {
+    match thepiad_client::request("daemons", serde_json::json!({})) {
+        Ok(reply) => parse_daemons(&reply),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Pure: parse the `daemons` op reply `{"daemons":[{"name","state",...}]}` into `(name, state)` pairs.
+fn parse_daemons(reply: &serde_json::Value) -> Vec<(String, String)> {
+    reply
+        .get("daemons")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| {
+                    let name = d.get("name").and_then(|n| n.as_str())?;
+                    let state = d.get("state").and_then(|s| s.as_str()).unwrap_or("stopped");
+                    Some((name.to_string(), state.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn yes_no(b: bool) -> Cell {
@@ -484,7 +551,12 @@ mod tests {
         let home = temp_home("list");
         let env = UseEnv::at(&home);
         let reg = SubjectRegistry::with_builtins();
-        let built = run_action(&reg, &env, Action::List, plain_human()).unwrap();
+        // A couple of provider rows stand in for thepiad's register (no live hub in a unit test).
+        let providers = vec![
+            ("chat".to_string(), "running".to_string()),
+            ("weather".to_string(), "stopped".to_string()),
+        ];
+        let built = run_action(&reg, &env, Action::List, &providers, plain_human()).unwrap();
         let mut buf = Vec::new();
         UseResults {
             report: built.report,
@@ -499,8 +571,44 @@ mod tests {
         .render(&mut buf, Form::Plain)
         .unwrap();
         let text = String::from_utf8(buf).unwrap();
-        assert!(text.contains("vscode"), "lists the subject: {text}");
+        // One table carrying every kind: the extension subject and the provider daemons.
+        assert!(text.contains("SUBJECT"), "has the catalog header: {text}");
+        assert!(text.contains("KIND"), "has the KIND column: {text}");
+        assert!(text.contains("STATE"), "has the STATE column: {text}");
+        assert!(
+            text.contains("vscode"),
+            "lists the extension subject: {text}"
+        );
+        assert!(
+            text.contains("extension"),
+            "vscode is kind extension: {text}"
+        );
+        assert!(text.contains("chat"), "lists the provider: {text}");
+        assert!(text.contains("running"), "chat state running: {text}");
+        assert!(
+            text.contains("weather"),
+            "lists the stopped provider: {text}"
+        );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parse_daemons_reads_name_and_state_pairs() {
+        let reply = serde_json::json!({
+            "daemons": [
+                { "name": "chat", "kind": "provider", "state": "running", "pid": 5 },
+                { "name": "weather", "state": "stopped" },
+                { "kind": "provider" },          // no name -> skipped
+            ]
+        });
+        assert_eq!(
+            parse_daemons(&reply),
+            vec![
+                ("chat".to_string(), "running".to_string()),
+                ("weather".to_string(), "stopped".to_string()),
+            ]
+        );
+        assert!(parse_daemons(&serde_json::json!({})).is_empty());
     }
 
     #[test]
@@ -517,6 +625,7 @@ mod tests {
             &reg,
             &env,
             Action::Enable("vscode".to_string()),
+            &[],
             plain_human(),
         )
         .unwrap();
@@ -536,6 +645,7 @@ mod tests {
             &reg,
             &env,
             Action::Enable("nope".to_string()),
+            &[],
             plain_human(),
         )
         .err()

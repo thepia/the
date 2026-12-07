@@ -54,7 +54,7 @@ fn use_renders_exactly_one_table_with_the_subject_columns() {
     );
     assert_eq!(
         header_columns(&human),
-        ["SUBJECT", "INSTALLED", "ENABLED", "SUMMARY"],
+        ["SUBJECT", "KIND", "ENABLED", "STATE", "SUMMARY"],
         "use column headers"
     );
 
