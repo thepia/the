@@ -19,6 +19,7 @@ The release package is **`thepia`**, which installs the **`the`** CLI command (a
 - **`the skills`** - Inspect, validate, and refine agent skills across Claude Code, Gemini CLI, OpenCode, and Goose. See [docs/skills.md](docs/skills.md).
 - **`the agents`** - Find, inspect, and lint subagent definitions each assistant can load (runtime, model, tools, delegation quality, security). See [docs/agents.md](docs/agents.md).
 - **`the doctor`** - Diagnose thepia: the CLI version and the `thepiad` daemon's health. See [docs/doctor.md](docs/doctor.md).
+- **`the use`** - Install and enable Thepia features (editor extensions, plugins, provider daemons) and list their state. See [docs/use.md](docs/use.md).
 
 Run `the --help` or `the <subcommand> --help` for usage details.
 
@@ -37,7 +38,7 @@ A skill that is wrong does not error loudly; it is silently ignored, mis-routed,
 
 Thepia can be installed as an extension for
 
-- [VS Code]()
+- [VS Code](docs/use.md)
 
 Run it in a terminal
 
