@@ -262,7 +262,17 @@ fn ensure_thepia_dir() {
 #[cfg(unix)]
 pub fn ensure_running() -> bool {
     if is_reachable() {
-        return true;
+        // Dev-loop convenience: a `-dev` CLI refreshes its resident daemon when the on-disk binary has
+        // changed (ensure-fresh), so a rebuilt `thepiad` is picked up without a manual restart. **Dev
+        // channel only** — release/rc/uat NEVER auto-restart (an rc validates side-by-side; a release
+        // daemon is shared), and only the disposable dev daemon (isolated on its own track, CFG2) is
+        // safe to recycle. Gated by the same autostart switch. A restart reaps the daemon's children,
+        // which in the dev loop is the point (they were from the stale build).
+        if autostart_enabled() && Channel::current().label() == "dev" && resident_is_stale() {
+            eprintln!("restarting stale dev thepiad…");
+            restart_daemon();
+        }
+        return is_reachable();
     }
     if !autostart_enabled() {
         return false;
@@ -275,6 +285,57 @@ pub fn ensure_running() -> bool {
         return false;
     }
     wait_for_socket()
+}
+
+/// Whether the resident daemon's self-reported build id differs from the on-disk `thepiad` binary (a
+/// rebuild is waiting to be picked up). Indeterminate (unknown/missing either side) is **not** stale (a
+/// churn guard: never restart on a guess).
+#[cfg(unix)]
+fn resident_is_stale() -> bool {
+    let resident = request("status", serde_json::json!({}))
+        .ok()
+        .and_then(|v| v.get("build_id").and_then(|x| x.as_str()).map(String::from));
+    let on_disk = resolve_daemon_binary().and_then(|p| exe_id(&p));
+    stale(resident.as_deref(), on_disk.as_deref())
+}
+
+/// Pure staleness decision (unit-tested): stale only when both ids are known, the resident id is a real
+/// value (not `unknown`/empty), and they differ.
+fn stale(resident: Option<&str>, on_disk: Option<&str>) -> bool {
+    match (resident, on_disk) {
+        (Some(r), Some(d)) if !r.is_empty() && r != "unknown" => r != d,
+        _ => false,
+    }
+}
+
+/// A content-hash build id of the file at `path` (mirrors `thepiad::build::exe_id` + `the-doctor`, so a
+/// resident daemon's reported `build_id` compares equal when it is the same binary). `None` if unreadable.
+#[cfg(unix)]
+fn exe_id(path: &std::path::Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let bytes = std::fs::read(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(format!("{:016x}", h.finish()))
+}
+
+/// Graceful restart (dev ensure-fresh): ask the resident daemon to shut down (never a hard kill), wait
+/// for it to release the socket, then launch the current binary and wait for it to listen.
+#[cfg(unix)]
+fn restart_daemon() {
+    use std::time::Duration;
+    let _ = request("shutdown", serde_json::json!({}));
+    for _ in 0..100 {
+        if !is_reachable() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(bin) = resolve_daemon_binary()
+        && launch_daemon(&bin).is_ok()
+    {
+        wait_for_socket();
+    }
 }
 
 #[cfg(not(unix))]
@@ -354,6 +415,48 @@ mod autostart_tests {
             assert!(!autostart_enabled(), "env var must disable autostart");
             unsafe { std::env::remove_var("THEPIA_NO_AUTOSTART") };
         });
+    }
+
+    #[test]
+    fn stale_decision_is_churn_guarded() {
+        assert!(
+            super::stale(Some("aaaa"), Some("bbbb")),
+            "known + differ -> stale"
+        );
+        assert!(
+            !super::stale(Some("aaaa"), Some("aaaa")),
+            "equal -> not stale"
+        );
+        assert!(
+            !super::stale(Some("unknown"), Some("bbbb")),
+            "unknown resident -> not stale"
+        );
+        assert!(
+            !super::stale(Some(""), Some("bbbb")),
+            "empty resident -> not stale"
+        );
+        assert!(
+            !super::stale(None, Some("bbbb")),
+            "missing resident -> not stale"
+        );
+        assert!(
+            !super::stale(Some("aaaa"), None),
+            "missing on-disk -> not stale"
+        );
+    }
+
+    #[test]
+    fn exe_id_is_deterministic_and_content_sensitive() {
+        let dir = std::env::temp_dir().join(format!("thepiad-client-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, b"xy").unwrap();
+        std::fs::write(&b, b"xy").unwrap();
+        assert_eq!(super::exe_id(&a), super::exe_id(&b));
+        std::fs::write(&b, b"zz").unwrap();
+        assert_ne!(super::exe_id(&a), super::exe_id(&b));
+        assert_eq!(super::exe_id(&dir.join("absent")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
