@@ -341,17 +341,39 @@ impl Op for DaemonsOp {
     }
     fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
+            // The human `about` for each provider comes from its live CAP3 registration (the router),
+            // keyed by the command name (== the launch name). Present while attached; blank once stopped
+            // (the runtime register does not retain it — durable config will).
+            let abouts: std::collections::HashMap<String, String> =
+                ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply })
+                    .map(|pairs| pairs.into_iter().collect())
+                    .unwrap_or_default();
             let mgr = ctx.core.launches.lock().await;
             let daemons: Vec<Value> = mgr
                 .launched()
                 .iter()
                 .filter(|l| l.relationship == crate::launch::Relationship::Child)
                 .map(|l| {
+                    // State is the hub's real **connectivity** to the provider, not pid-liveness: a
+                    // provider is `running` only when its command is **registered** (its held connection
+                    // is live, so `the <cmd>` resolves — SUP7/SUP9). A pid that is alive but not
+                    // registered is `connecting` (first attach, or its connection dropped and it is
+                    // re-attaching) — never a false `running`. A dead pid is `stopped`. This is why
+                    // `the use` must read the router, not `kill -0`: the route IS the open connection.
+                    let registered = abouts.contains_key(&l.name);
+                    let state = if registered {
+                        "running"
+                    } else if l.alive() {
+                        "connecting"
+                    } else {
+                        "stopped"
+                    };
                     json!({
                         "name": l.name,
                         "kind": "provider",
-                        "state": if l.alive() { "running" } else { "stopped" },
+                        "state": state,
                         "pid": l.pid,
+                        "about": abouts.get(&l.name).cloned().unwrap_or_default(),
                     })
                 })
                 .collect();

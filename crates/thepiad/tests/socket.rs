@@ -547,11 +547,107 @@ async fn daemons_op_lists_launched_providers_with_state() {
         .expect("the launched provider is listed");
     assert_eq!(chat.get("kind").and_then(|k| k.as_str()), Some("provider"));
     let state = chat.get("state").and_then(|s| s.as_str()).unwrap_or("");
+    // /bin/echo is not a provider: it never registers a command, so the reconciled state must NEVER be
+    // `running` (the inconsistency this reconciliation fixes) — only `connecting` or `stopped`.
     assert!(
-        state == "running" || state == "stopped",
-        "state is a reconciled running|stopped, got {state:?}"
+        state == "connecting" || state == "stopped",
+        "a non-registering binary is never `running`, got {state:?}"
     );
     srv.stop().await;
+}
+
+/// Locate the built `chatd` (target/debug/chatd, a sibling of the test deps dir); build it if absent so
+/// the regression test is robust when run alone (a full `cargo test --workspace` already builds it).
+fn locate_chatd() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let target_dir = exe.parent()?.parent()?; // target/debug/deps/<test> -> target/debug
+    let chatd = target_dir.join("chatd");
+    if chatd.is_file() {
+        return Some(chatd);
+    }
+    let ok = std::process::Command::new(env!("CARGO"))
+        .args(["build", "-p", "chatd", "--bin", "chatd"])
+        .status()
+        .ok()?
+        .success();
+    (ok && chatd.is_file()).then_some(chatd)
+}
+
+#[tokio::test]
+async fn a_launched_provider_registers_and_the_catalog_reconciles_routability() {
+    // Regression (the reported inconsistency): `the use ./chatd` launches chatd, which MUST connect and
+    // register its command so `the chat` resolves (the `commands` op lists it); and the `daemons` catalog
+    // state MUST be reconciled against the router — `running` only when the command is actually routable,
+    // never merely because the pid is alive.
+    let Some(chatd) = locate_chatd() else {
+        return;
+    };
+    let srv = Server::start("provider-reg").await;
+
+    // Launch chatd as a supervised child pointing back at this hub.
+    let mut c = Conn::connect(&srv.path).await.expect("connect");
+    c.send(&json!({"op":"launch","path": chatd.to_string_lossy(), "name":"chat"}))
+        .await
+        .expect("send");
+    let resp = c.recv().await.expect("recv").expect("response");
+    assert_eq!(
+        resp.get("ok").and_then(|v| v.as_str()),
+        Some("launched"),
+        "launch ok: {resp}"
+    );
+    let pid = resp.get("pid").and_then(|v| v.as_u64());
+
+    // chatd connects + registers asynchronously (SUP7); poll the commands op until `chat` is routable.
+    let mut registered = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut q = Conn::connect(&srv.path).await.expect("connect");
+        q.send(&json!({"op":"commands"})).await.expect("send");
+        let cmds = q.recv().await.expect("recv").expect("response");
+        let has_chat = cmds
+            .get("commands")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .any(|c| c.get("command").and_then(|x| x.as_str()) == Some("chat"))
+            })
+            .unwrap_or(false);
+        if has_chat {
+            registered = true;
+            break;
+        }
+    }
+    assert!(
+        registered,
+        "chatd must register `chat` so `the chat` resolves (commands op)"
+    );
+
+    // The catalog reconciles: chat is `running` because it is routable (not merely pid-alive).
+    let mut d = Conn::connect(&srv.path).await.expect("connect");
+    d.send(&json!({"op":"daemons"})).await.expect("send");
+    let reply = d.recv().await.expect("recv").expect("response");
+    let chat = reply
+        .get("daemons")
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            a.iter()
+                .find(|x| x.get("name").and_then(|n| n.as_str()) == Some("chat"))
+        })
+        .expect("chat in the daemons catalog");
+    assert_eq!(
+        chat.get("state").and_then(|s| s.as_str()),
+        Some("running"),
+        "reconciled running: routable, not just pid-alive"
+    );
+
+    srv.stop().await;
+    // The harness Core does not reap launcher children on stop; terminate the chatd child we spawned.
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
+    }
 }
 
 #[tokio::test]
