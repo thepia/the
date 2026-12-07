@@ -1,5 +1,5 @@
 //! `echo` — the request/reply core worker. Returns its input unchanged; the simplest proof that an
-//! edge's request routes to a core actor and a reply routes back.
+//! op's request routes to a core actor and a reply routes back.
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 

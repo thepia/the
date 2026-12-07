@@ -1,7 +1,7 @@
 //! `thepiad` — the Thepia communications-hub daemon entry point (WORK-0047).
 //!
 //! Increment 2: a resident daemon serving the control socket. It spawns the actor core, binds the
-//! single-instance control socket, serves the `ping` / `tail` edges, and shuts down gracefully on
+//! single-instance control socket, serves the `ping` / `tail` ops, and shuts down gracefully on
 //! SIGINT/SIGTERM (draining the server, releasing the socket). Behind the `conformance` cargo feature
 //! (a debug/dev flag), `--emit-conformance <path>` writes the WORK-0047 claim report instead.
 
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ractor::Actor;
 use thepiad::launch::LaunchManager;
-use thepiad::socket::{self, Core, DaemonInfo, EdgeRegistry};
+use thepiad::socket::{self, Core, DaemonInfo, OpRegistry};
 use thepiad::{Echo, Ticker};
 use tokio::sync::watch;
 
@@ -47,7 +47,7 @@ async fn run_daemon() {
 
     // Install the process-global stall watchdog before the actors come up, so each actor handler is
     // timed and a blocking/CPU-bound handler is detected and attributable (observable via the `stalls`
-    // edge). A handler at/over 100ms blocks a tokio worker long enough to starve peers.
+    // op). A handler at/over 100ms blocks a tokio worker long enough to starve peers.
     thepiad::watchdog::install(std::time::Duration::from_millis(100));
 
     let (echo, _eh) = Actor::spawn(None, Echo, ()).await.expect("spawn echo");
@@ -57,8 +57,8 @@ async fn run_daemon() {
         .await
         .expect("spawn router");
 
-    // The daemon's lifecycle context: a shutdown signal the `shutdown` edge can fire, and the launcher
-    // registry (thepiad's supervisor role) shared between the `children` edge and the shutdown path.
+    // The daemon's lifecycle context: a shutdown signal the `shutdown` op can fire, and the launcher
+    // registry (thepiad's supervisor role) shared between the `children` op and the shutdown path.
     let (sd_tx, sd_rx) = watch::channel(false);
     let launches = Arc::new(tokio::sync::Mutex::new(LaunchManager::new()));
     let core = Core {
@@ -84,14 +84,14 @@ async fn run_daemon() {
     };
     eprintln!("thepiad: listening on {}", path.display());
 
-    let registry = Arc::new(EdgeRegistry::with_builtins());
+    let registry = Arc::new(OpRegistry::with_builtins());
     let server = tokio::spawn(socket::serve(listener, core, registry, sd_rx));
 
-    // Stop on a signal (SIGINT/SIGTERM) OR an edge-requested `shutdown` (which sets the same signal).
-    let mut edge_shutdown = sd_tx.subscribe();
+    // Stop on a signal (SIGINT/SIGTERM) OR an op-requested `shutdown` (which sets the same signal).
+    let mut op_shutdown = sd_tx.subscribe();
     tokio::select! {
         _ = wait_for_shutdown() => { let _ = sd_tx.send(true); }
-        _ = edge_shutdown.changed() => {}
+        _ = op_shutdown.changed() => {}
     }
 
     eprintln!("thepiad: shutting down");

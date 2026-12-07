@@ -11,7 +11,7 @@
 //! daemon `main` installs once via [`install`]; a live actor times each `handle()` by dropping a
 //! [`Timer`] scope ([`time`]) at the top of the handler, which records the handler's duration on drop.
 //! Off the daemon (tests, perf, conformance that spawn actors without installing a monitor) [`time`]
-//! returns `None` and the actors run unmeasured. The `stalls` control-socket edge is the
+//! returns `None` and the actors run unmeasured. The `stalls` control-socket op is the
 //! metrics/supervisor surface: it reads [`StallMonitor::stalls`] / [`StallMonitor::max_micros`] /
 //! [`StallMonitor::threshold_micros`] off the global.
 

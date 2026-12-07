@@ -1,8 +1,8 @@
 //! thepiad — the Thepia communications-hub daemon (WORK-0047 spike).
 //!
-//! The daemon is an **actor system** (ADR-0007: Tokio + ractor). Every protocol edge, session, and
+//! The daemon is an **actor system** (ADR-0007: Tokio + ractor). Every protocol op, session, and
 //! worker is an actor; this crate holds the thin core (the stand-in demo actors + the supervisor) and
-//! the registration points edges attach to (WORK-0046). The spike proves that heterogeneous edges
+//! the registration points ops attach to (WORK-0046). The spike proves that heterogeneous ops
 //! (AHP, MCP, ACP, LSP, the CLI RPC socket, tail) all route onto one core via the three verbs
 //! request/reply, stream, and cancel, plus supervision and location transparency.
 //!

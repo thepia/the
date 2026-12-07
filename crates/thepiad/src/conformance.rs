@@ -20,7 +20,7 @@ use crate::actors::hub::{Hub, HubMsg, MAX_RESTARTS};
 use crate::actors::slow::{Slow, SlowMsg, SlowOutcome};
 use crate::actors::ticker::{Ticker, TickerMsg};
 use crate::ahp::{self, AhpClient, Channel};
-use crate::socket::{self, Conn, Core, Edge, EdgeCtx, EdgeFuture, EdgeRegistry};
+use crate::socket::{self, Conn, Core, Op, OpCtx, OpFuture, OpRegistry};
 use crate::watchdog::StallMonitor;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -245,7 +245,7 @@ async fn check_restart_storm_bounded() -> Result<(), String> {
 
 // Break-finder S2: a bounded mailbox must hold under a fast-producer / slow-consumer flood. A bounded
 // channel sheds once full (try_send), so memory never grows past `cap` — the bounded-sink policy the
-// real edges adopt (ractor's own mailbox is unbounded, so edges wrap it in this).
+// real ops adopt (ractor's own mailbox is unbounded, so ops wrap it in this).
 async fn check_bounded_mailbox() -> Result<(), String> {
     use tokio::sync::mpsc;
     let cap = 1024usize;
@@ -376,7 +376,7 @@ async fn check_oversized_frame_rejected() -> Result<(), String> {
     let server = tokio::spawn(socket::serve(
         listener,
         core,
-        Arc::new(EdgeRegistry::with_builtins()),
+        Arc::new(OpRegistry::with_builtins()),
         sd_rx,
     ));
 
@@ -413,10 +413,10 @@ async fn check_oversized_frame_rejected() -> Result<(), String> {
     result
 }
 
-// Break-finder S10: flooding one edge must not starve an unrelated edge (hub edge-isolation). Sustain
-// a flood on the `emit` (ticker) edge while measuring `ping` (echo) latency; the unrelated edge must
+// Break-finder S10: flooding one op must not starve an unrelated op (hub op-isolation). Sustain
+// a flood on the `emit` (ticker) op while measuring `ping` (echo) latency; the unrelated op must
 // stay responsive. (The rigorous open-loop/HdrHistogram p99-knee version is the nightly S10 job.)
-async fn check_edge_isolation() -> Result<(), String> {
+async fn check_op_isolation() -> Result<(), String> {
     let path = temp_sock("s10");
     let (echo, _) = Actor::spawn(None, Echo, ())
         .await
@@ -430,12 +430,12 @@ async fn check_edge_isolation() -> Result<(), String> {
     let server = tokio::spawn(socket::serve(
         listener,
         core,
-        Arc::new(EdgeRegistry::with_builtins()),
+        Arc::new(OpRegistry::with_builtins()),
         sd_rx,
     ));
 
     let result = async {
-        // Sustained flood on the emit (ticker) edge.
+        // Sustained flood on the emit (ticker) op.
         let flood: Vec<_> = (0..16)
             .map(|_| {
                 let p = path.clone();
@@ -450,7 +450,7 @@ async fn check_edge_isolation() -> Result<(), String> {
             })
             .collect();
 
-        // Concurrently measure the ping (echo) edge; it must stay responsive.
+        // Concurrently measure the ping (echo) op; it must stay responsive.
         let mut max_ms = 0u128;
         for _ in 0..15 {
             let start = Instant::now();
@@ -476,7 +476,7 @@ async fn check_edge_isolation() -> Result<(), String> {
             Ok(())
         } else {
             Err(format!(
-                "ping p-max {max_ms}ms under emit flood — unrelated edge was starved"
+                "ping p-max {max_ms}ms under emit flood — unrelated op was starved"
             ))
         }
     }
@@ -490,15 +490,15 @@ async fn check_edge_isolation() -> Result<(), String> {
     result
 }
 
-// Claim C2: adding an edge is "register an adapter" with ZERO change to dispatch/core. Register a
-// fake `pong` edge into the registry; it must route, and the builtins must be undisturbed.
-async fn check_edge_registration() -> Result<(), String> {
-    struct PongEdge;
-    impl Edge for PongEdge {
-        fn op(&self) -> &'static str {
+// Claim C2: adding an op is "register an adapter" with ZERO change to dispatch/core. Register a
+// fake `pong` op into the registry; it must route, and the builtins must be undisturbed.
+async fn check_op_registration() -> Result<(), String> {
+    struct PongOp;
+    impl Op for PongOp {
+        fn name(&self) -> &'static str {
             "pong"
         }
-        fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+        fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
             Box::pin(async move { ctx.reply(&json!({ "ok": "pong" })).await })
         }
     }
@@ -511,8 +511,8 @@ async fn check_edge_registration() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let core = Core::new(echo.clone(), ticker.clone()).await;
-    let mut registry = EdgeRegistry::with_builtins();
-    registry.register(Box::new(PongEdge));
+    let mut registry = OpRegistry::with_builtins();
+    registry.register(Box::new(PongOp));
     let listener = socket::bind(&path).await.map_err(|e| e.to_string())?;
     let (sd_tx, sd_rx) = watch::channel(false);
     let server = tokio::spawn(socket::serve(listener, core, Arc::new(registry), sd_rx));
@@ -526,9 +526,9 @@ async fn check_edge_registration() -> Result<(), String> {
             .recv()
             .await
             .map_err(|e| e.to_string())?
-            .ok_or("no response from the registered edge")?;
+            .ok_or("no response from the registered op")?;
         if resp.get("ok").and_then(|v| v.as_str()) != Some("pong") {
-            return Err(format!("registered edge returned {resp:?}"));
+            return Err(format!("registered op returned {resp:?}"));
         }
         // The builtins still route (the drop-in did not disturb dispatch).
         let mut c2 = Conn::connect(&path).await.map_err(|e| e.to_string())?;
@@ -573,7 +573,7 @@ async fn check_two_wire_formats() -> Result<(), String> {
     let userver = tokio::spawn(socket::serve(
         ul,
         core,
-        Arc::new(EdgeRegistry::with_builtins()),
+        Arc::new(OpRegistry::with_builtins()),
         usd_rx,
     ));
 
@@ -589,7 +589,7 @@ async fn check_two_wire_formats() -> Result<(), String> {
     let wserver = tokio::spawn(ahp::serve_ahp(wl, channel.clone(), wsd_rx));
 
     let result = async {
-        // thepia-proto-style unix frame edge.
+        // thepia-proto-style unix frame op.
         let mut c = Conn::connect(&upath).await.map_err(|e| e.to_string())?;
         c.send(&json!({ "op": "ping", "msg": "u" }))
             .await
@@ -602,7 +602,7 @@ async fn check_two_wire_formats() -> Result<(), String> {
         if r.get("ok").and_then(|v| v.as_str()) != Some("u") {
             return Err(format!("unix ping returned {r:?}"));
         }
-        // AHP WebSocket edge.
+        // AHP WebSocket op.
         let mut a = AhpClient::connect(waddr).await.map_err(|e| e.to_string())?;
         let init = a
             .request("initialize", json!({}))
@@ -675,13 +675,13 @@ pub async fn run() -> Value {
         ),
     );
 
-    // C2: adding an edge is "register an adapter" with zero dispatch/core change.
-    let c2 = check_edge_registration().await;
+    // C2: adding an op is "register an adapter" with zero dispatch/core change.
+    let c2 = check_op_registration().await;
     vectors.insert(
         "C2".to_string(),
         vector(
             c2,
-            "a fake `pong` edge registered into the registry routes with zero dispatch change; builtins undisturbed",
+            "a fake `pong` op registered into the registry routes with zero dispatch change; builtins undisturbed",
         ),
     );
 
@@ -745,13 +745,13 @@ pub async fn run() -> Value {
         ),
     );
 
-    // S10 (break-finder): flooding one edge does not starve an unrelated edge.
-    let s10 = check_edge_isolation().await;
+    // S10 (break-finder): flooding one op does not starve an unrelated op.
+    let s10 = check_op_isolation().await;
     vectors.insert(
         "S10".to_string(),
         break_vector(
             s10,
-            "sustained emit-edge flood; ping-edge p-max stays under 500ms (envelope-load isolation; HdrHistogram knee is the nightly job)",
+            "sustained emit-op flood; ping-op p-max stays under 500ms (envelope-load isolation; HdrHistogram knee is the nightly job)",
         ),
     );
 

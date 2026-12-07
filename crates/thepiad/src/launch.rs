@@ -99,7 +99,7 @@ impl LaunchManager {
         Ok(pid)
     }
 
-    /// Every started daemon (for a `children`/status edge).
+    /// Every started daemon (for a `children`/status op).
     pub fn launched(&self) -> &[Launched] {
         &self.launched
     }

@@ -1,5 +1,5 @@
 //! Integration tests for the thepiad control socket (WORK-0047 increment 2): the `ping` request/reply
-//! edge and the `tail` stream edge route onto the actor core, and an oversized frame is rejected
+//! op and the `tail` stream op route onto the actor core, and an oversized frame is rejected
 //! without taking the daemon down.
 
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use ractor::{Actor, ActorRef};
 use serde_json::json;
 use thepiad::actors::echo::EchoMsg;
 use thepiad::actors::ticker::TickerMsg;
-use thepiad::socket::{self, Conn, Core, Edge, EdgeCtx, EdgeFuture, EdgeRegistry};
+use thepiad::socket::{self, Conn, Core, Op, OpCtx, OpFuture, OpRegistry};
 use thepiad::{Echo, Ticker};
 use tokio::sync::watch;
 
@@ -31,15 +31,15 @@ struct Server {
 
 impl Server {
     async fn start(tag: &str) -> Self {
-        Self::start_with(tag, EdgeRegistry::with_builtins()).await
+        Self::start_with(tag, OpRegistry::with_builtins()).await
     }
 
-    async fn start_with(tag: &str, registry: EdgeRegistry) -> Self {
+    async fn start_with(tag: &str, registry: OpRegistry) -> Self {
         let path = temp_sock(tag);
         let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
         let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
         let (sd_tx, sd_rx) = watch::channel(false);
-        // Wire the core's shutdown signal to the same channel serve() watches, so the `shutdown` edge
+        // Wire the core's shutdown signal to the same channel serve() watches, so the `shutdown` op
         // actually stops this server (as it does in the real daemon).
         let mut core = Core::new(echo.clone(), ticker.clone()).await;
         core.shutdown = sd_tx.clone();
@@ -70,7 +70,7 @@ impl Server {
         let handle = tokio::spawn(socket::serve(
             listener,
             core,
-            Arc::new(EdgeRegistry::with_builtins()),
+            Arc::new(OpRegistry::with_builtins()),
             sd_rx,
         ));
         Server {
@@ -132,7 +132,7 @@ async fn tail_streams_an_emitted_note() {
 }
 
 #[tokio::test]
-async fn status_edge_reports_identity_and_children_is_empty() {
+async fn status_op_reports_identity_and_children_is_empty() {
     let srv = Server::start("status").await;
     let mut c = Conn::connect(&srv.path).await.expect("connect");
     c.send(&json!({"op":"status"})).await.expect("send");
@@ -159,7 +159,7 @@ async fn status_edge_reports_identity_and_children_is_empty() {
 }
 
 #[tokio::test]
-async fn shutdown_edge_acknowledges_and_stops_the_server() {
+async fn shutdown_op_acknowledges_and_stops_the_server() {
     let srv = Server::start("shutdown").await;
     let mut c = Conn::connect(&srv.path).await.expect("connect");
     c.send(&json!({"op":"shutdown"})).await.expect("send");
@@ -168,10 +168,10 @@ async fn shutdown_edge_acknowledges_and_stops_the_server() {
         resp.get("ok").and_then(|v| v.as_str()),
         Some("shutting down")
     );
-    // The edge fired the daemon's shutdown signal: the server task must now finish on its own.
+    // The op fired the daemon's shutdown signal: the server task must now finish on its own.
     tokio::time::timeout(std::time::Duration::from_secs(5), srv.handle)
         .await
-        .expect("server stops after the shutdown edge")
+        .expect("server stops after the shutdown op")
         .expect("server task joins");
     let _ = std::fs::remove_file(&srv.path);
     srv.echo.stop(None);
@@ -179,9 +179,9 @@ async fn shutdown_edge_acknowledges_and_stops_the_server() {
 }
 
 #[test]
-fn builtin_edge_ops_are_the_expected_set() {
+fn builtin_ops_are_the_expected_set() {
     assert_eq!(
-        EdgeRegistry::with_builtins().ops(),
+        OpRegistry::with_builtins().ops(),
         vec![
             "ping",
             "emit",
@@ -190,7 +190,7 @@ fn builtin_edge_ops_are_the_expected_set() {
             "shutdown",
             "children",
             "stalls",
-            // Provider-plugin hub edges (SPEC-0009 CAP3/VERB6, WORK-0070): a real, always-on capability.
+            // Provider-plugin hub ops (SPEC-0009 CAP3/VERB6, WORK-0070): a real, always-on capability.
             "register",
             "invoke",
             "commands",
@@ -202,7 +202,7 @@ fn builtin_edge_ops_are_the_expected_set() {
 
 #[tokio::test]
 async fn config_builtin_round_trips_via_invoke_and_is_advertised() {
-    // `config` is a thepiad BUILT-IN command (SPEC-0009 CFG2/CFG4): not a bespoke control edge, but a
+    // `config` is a thepiad BUILT-IN command (SPEC-0009 CFG2/CFG4): not a bespoke control op, but a
     // command served through the same `invoke` path a provider command takes, with opaque-passthrough
     // args `{"args":[action, key, value?]}`. One request per connection (handle_conn is one-shot).
     async fn invoke(path: &std::path::Path, args: &[&str]) -> serde_json::Value {
@@ -283,8 +283,8 @@ async fn config_builtin_round_trips_via_invoke_and_is_advertised() {
 }
 
 #[tokio::test]
-async fn stalls_edge_reports_watchdog_metrics() {
-    // Install the process-global stall monitor (as `run_daemon` does); the edge must then report it
+async fn stalls_op_reports_watchdog_metrics() {
+    // Install the process-global stall monitor (as `run_daemon` does); the op must then report it
     // enabled and carry the metric fields.
     thepiad::watchdog::install(std::time::Duration::from_millis(100));
     let srv = Server::start("stalls").await;
@@ -294,7 +294,7 @@ async fn stalls_edge_reports_watchdog_metrics() {
     assert_eq!(
         resp.get("enabled").and_then(|v| v.as_bool()),
         Some(true),
-        "the stalls edge reports the installed monitor as enabled"
+        "the stalls op reports the installed monitor as enabled"
     );
     assert!(
         resp.get("threshold_micros")
@@ -309,22 +309,22 @@ async fn stalls_edge_reports_watchdog_metrics() {
     srv.stop().await;
 }
 
-// A fake edge defined outside the socket module, proving an edge is a drop-in adapter.
-struct PongEdge;
-impl Edge for PongEdge {
-    fn op(&self) -> &'static str {
+// A fake op defined outside the socket module, proving an op is a drop-in adapter.
+struct PongOp;
+impl Op for PongOp {
+    fn name(&self) -> &'static str {
         "pong"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move { ctx.reply(&json!({ "ok": "pong" })).await })
     }
 }
 
 #[tokio::test]
-async fn a_registered_edge_routes_with_zero_dispatch_change() {
-    // Registering an edge is the ONLY change needed — serve/handle_conn are untouched (C2).
-    let mut reg = EdgeRegistry::with_builtins();
-    reg.register(Box::new(PongEdge));
+async fn a_registered_op_routes_with_zero_dispatch_change() {
+    // Registering an op is the ONLY change needed — serve/handle_conn are untouched (C2).
+    let mut reg = OpRegistry::with_builtins();
+    reg.register(Box::new(PongOp));
     let srv = Server::start_with("c2", reg).await;
 
     let mut c = Conn::connect(&srv.path).await.expect("connect");
@@ -345,7 +345,7 @@ async fn provider_register_invoke_reply_round_trips_through_the_router() {
     let srv = Server::start("provider").await;
 
     // 1. A provider registers `chat` and holds its connection as the route (its I/O is the register
-    //    edge's thin loop; the router owns the registry + correlation).
+    //    op's thin loop; the router owns the registry + correlation).
     let mut provider = Conn::connect(&srv.path).await.expect("connect provider");
     provider
         .send(&json!({"op":"register","command":"chat","about":"demo"}))
@@ -415,7 +415,7 @@ async fn invoke_with_no_provider_reports_it_without_hang() {
 }
 
 #[tokio::test]
-async fn commands_edge_reflects_an_attached_provider() {
+async fn commands_op_reflects_an_attached_provider() {
     let srv = Server::start("commands").await;
 
     // Names on the commands surface right now (sorted). thepiad's own built-ins (e.g. `config`) are
@@ -468,7 +468,7 @@ async fn commands_edge_reflects_an_attached_provider() {
 
 #[tokio::test]
 async fn launch_spawns_a_supervised_child_and_reports_pid() {
-    // The `the`-side "run" tier: the `launch` edge spawns a provider as a thepiad child (SUP3/SUP4).
+    // The `the`-side "run" tier: the `launch` op spawns a provider as a thepiad child (SUP3/SUP4).
     // Use /bin/echo as a harmless stand-in binary (it exits at once; we only assert spawn + tracking).
     let echo = std::path::Path::new("/bin/echo");
     if !echo.exists() {
@@ -486,7 +486,7 @@ async fn launch_spawns_a_supervised_child_and_reports_pid() {
         "launch reports the child pid"
     );
 
-    // thepiad now tracks it as a child (the `children` edge sees it).
+    // thepiad now tracks it as a child (the `children` op sees it).
     let mut c2 = Conn::connect(&srv.path).await.expect("connect");
     c2.send(&json!({"op":"children"})).await.expect("send");
     let kids = c2.recv().await.expect("recv").expect("response");

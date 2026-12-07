@@ -436,7 +436,7 @@ fn status_detail(v: &serde_json::Value) -> (String, String) {
     ("running".into(), format!("{channel} build; pid {pid}"))
 }
 
-/// Daemon-provided commands currently attached (running provider daemons), from the `commands` edge.
+/// Daemon-provided commands currently attached (running provider daemons), from the `commands` op.
 /// `None` when the hub is down or nothing is attached.
 fn attached_providers() -> Option<(String, String)> {
     let v = thepiad_client::request("commands", serde_json::json!({})).ok()?;

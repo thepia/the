@@ -4,7 +4,7 @@
 //! installable/enable-able feature (a descriptor row + an impl of [`Subject`]), and the registry is
 //! the single source of truth that routing, listing, and the drift check all read, rather than a set
 //! of per-feature match arms (see the rust-metadata-tables norm; this mirrors the daemon's
-//! `EdgeRegistry` and the command catalog).
+//! `OpRegistry` and the command catalog).
 //!
 //! - `thepia use` — list the subjects and their state.
 //! - `thepia use +<subject>` — install the feature and configure it to run from then on (enable).
