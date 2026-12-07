@@ -26,6 +26,31 @@ pub fn resolve_thepiad() -> Option<PathBuf> {
     thepiad_client::resolve_daemon_binary()
 }
 
+/// Read a binary's version by running `<path> --version` and taking the trailing dotted-number token
+/// (`thepia 0.6.0` -> `0.6.0`). `None` if it cannot be run, exits non-zero, or prints nothing
+/// version-like. Used by the DOC7 stale-install check. (Note: for a re-exec'ing binary this reports the
+/// re-exec target's version, which is exactly what we want — the code that actually runs.)
+pub fn binary_version(path: &Path) -> Option<String> {
+    let out = std::process::Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .rev()
+        .find(|tok| {
+            let core = tok.split('-').next().unwrap_or(tok);
+            core.contains('.')
+                && core
+                    .split('.')
+                    .all(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
+        })
+        .map(|s| s.to_string())
+}
+
 /// A content-hash build id of the file at `path` (mirrors `thepiad::build::exe_id`, dep-free). Used
 /// to compare the on-disk binary against a resident daemon's reported id (the stale / ensure-fresh
 /// signal). `None` if unreadable.

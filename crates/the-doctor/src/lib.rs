@@ -148,7 +148,77 @@ fn snapshot_table() -> Table {
             ]);
         }
     }
+    // SPEC-0007 DOC7: flag a stale / version-skewed install in ~/.thepia/bin (the class behind the
+    // stale-re-exec LSP crash). Absent when nothing is installed (nothing to report).
+    if let Some((state, version, detail)) = installed_cli_status() {
+        t.push(vec![
+            Cell::from("cli install"),
+            Cell::from(state),
+            Cell::from(version),
+            Cell::from(detail),
+        ]);
+    }
     t
+}
+
+/// The installed `the`-family CLI in `~/.thepia/bin`, checked for staleness vs the current build
+/// (SPEC-0007 DOC7). Returns `(state, version, detail)` for a doctor row, or `None` when nothing is
+/// installed there. The canonical **re-exec target `thepia`** is what `the proxy lsp` ultimately runs,
+/// so its freshness is what matters; a bare symlink target (the INS4-violation trap that points into a
+/// stale `.app`) is called out specifically.
+fn installed_cli_status() -> Option<(String, String, String)> {
+    let home = std::env::var_os("HOME")?;
+    let bin = std::path::PathBuf::from(home).join(".thepia").join("bin");
+    let thepia = bin.join("thepia");
+    let the = bin.join("the");
+    if !thepia.exists() && !the.exists() {
+        return None;
+    }
+    let is_symlink = std::fs::symlink_metadata(&thepia)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let installed = daemon::binary_version(&thepia).or_else(|| daemon::binary_version(&the));
+    let (state, detail) =
+        classify_install(installed.as_deref(), env!("CARGO_PKG_VERSION"), is_symlink);
+    Some((
+        state.to_string(),
+        installed.unwrap_or_else(|| "?".into()),
+        detail,
+    ))
+}
+
+/// Pure staleness verdict for the installed CLI (unit-tested). `installed` is the re-exec target's
+/// reported version, `current` the running build, `symlink` whether the re-exec target is a bare
+/// symlink (the stale-`.app` trap). Stale when the target is a symlink, or older than current, or
+/// unreadable; the fix is always a reinstall.
+fn classify_install(
+    installed: Option<&str>,
+    current: &str,
+    symlink: bool,
+) -> (&'static str, String) {
+    if symlink {
+        return (
+            "stale",
+            "re-exec target `thepia` is a symlink (likely a stale .app); reinstall: `the use +vscode`"
+                .into(),
+        );
+    }
+    // Compare the numeric core only: a channel suffix (`0.6.0-dev` vs `0.6.0`) is the same code version,
+    // not stale.
+    let core = |s: &str| s.split('-').next().unwrap_or(s).to_string();
+    match installed {
+        Some(v) if core(v) == core(current) => {
+            ("ok", format!("~/.thepia/bin (matches current {current})"))
+        }
+        Some(v) => (
+            "stale",
+            format!("installed {v}, current is {current}; reinstall: `the use +vscode`"),
+        ),
+        None => (
+            "stale",
+            "installed binary did not report a version; reinstall: `the use +vscode`".into(),
+        ),
+    }
 }
 
 /// A built-but-unrendered `doctor` result (mirrors `the-use`'s `UseResults`).
@@ -184,6 +254,24 @@ impl Results for DoctorResults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_install_flags_symlink_stale_and_skew() {
+        // DOC7: a bare symlink re-exec target is the stale-.app trap (the incident).
+        assert_eq!(classify_install(Some("0.6.0"), "0.6.0", true).0, "stale");
+        // An older installed version is stale and names the reinstall.
+        let (st, detail) = classify_install(Some("0.2.0"), "0.6.0", false);
+        assert_eq!(st, "stale");
+        assert!(
+            detail.contains("the use +vscode"),
+            "names the fix: {detail}"
+        );
+        // A channel suffix is the same code version, not stale.
+        assert_eq!(classify_install(Some("0.6.0-dev"), "0.6.0", false).0, "ok");
+        assert_eq!(classify_install(Some("0.6.0"), "0.6.0", false).0, "ok");
+        // Unreadable version is treated as stale (conservative) with a fix.
+        assert_eq!(classify_install(None, "0.6.0", false).0, "stale");
+    }
 
     #[test]
     fn descriptors_match_the_clap_tree() {
