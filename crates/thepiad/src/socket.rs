@@ -331,7 +331,7 @@ impl Op for ChildrenOp {
 
 /// `daemons`: the **configured provider daemons** thepiad was told to run via `the use <path>` (the
 /// launch tier, tracked as `Child`), each reconciled against liveness → `running` | `stopped`. This is
-/// the catalog view `the use` lists (SPEC-0009 CAP6): distinct from `children` (the raw supervisor view
+/// the catalog view `the use` lists (SPEC-0009 CAP10): distinct from `children` (the raw supervisor view
 /// incl. forks/siblings, for diagnostics) and from `commands` (what is *routable* right now). Runtime
 /// register for now (the launcher's in-memory list); durable config is a later increment.
 struct DaemonsOp;

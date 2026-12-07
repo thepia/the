@@ -506,7 +506,7 @@ async fn launch_spawns_a_supervised_child_and_reports_pid() {
 #[tokio::test]
 async fn daemons_op_lists_launched_providers_with_state() {
     // The catalog view `the use` reads: a provider launched via the `launch` tier shows up as a
-    // configured provider daemon with a reconciled running/stopped state (SPEC-0009 CAP6).
+    // configured provider daemon with a reconciled running/stopped state (SPEC-0009 CAP10).
     let echo = std::path::Path::new("/bin/echo");
     if !echo.exists() {
         return;
