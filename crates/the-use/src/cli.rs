@@ -1,5 +1,5 @@
 //! The `the use` clap grammar. A single optional positional `SUBJECT` carries the subject with an
-//! optional `+`/`-` prefix (e.g. `+language-server`); `allow_hyphen_values` lets the `-` form through
+//! optional `+`/`-` prefix (e.g. `+vscode`); `allow_hyphen_values` lets the `-` form through
 //! clap instead of being parsed as a flag. A bare `the use` lists the subjects.
 
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use clap::Args;
 
 #[derive(Args, Debug)]
 pub struct UseArgs {
-    /// A use subject, optionally prefixed `+` to enable or `-` to disable (e.g. `+language-server`).
+    /// A use subject, optionally prefixed `+` to enable or `-` to disable (e.g. `+vscode`).
     /// Omit to list the subjects and their state. A bare name (no prefix) enables.
     #[arg(value_name = "SUBJECT", allow_hyphen_values = true)]
     pub subject: Option<String>,
@@ -66,16 +66,16 @@ mod tests {
     fn parses_the_action_grammar() {
         assert_eq!(Action::parse(None).unwrap(), Action::List);
         assert_eq!(
-            Action::parse(Some("+language-server")).unwrap(),
-            Action::Enable("language-server".to_string())
+            Action::parse(Some("+vscode")).unwrap(),
+            Action::Enable("vscode".to_string())
         );
         assert_eq!(
-            Action::parse(Some("-language-server")).unwrap(),
-            Action::Disable("language-server".to_string())
+            Action::parse(Some("-vscode")).unwrap(),
+            Action::Disable("vscode".to_string())
         );
         assert_eq!(
-            Action::parse(Some("language-server")).unwrap(),
-            Action::Enable("language-server".to_string())
+            Action::parse(Some("vscode")).unwrap(),
+            Action::Enable("vscode".to_string())
         );
         assert!(Action::parse(Some("+")).is_err());
         assert!(Action::parse(Some("")).is_err());

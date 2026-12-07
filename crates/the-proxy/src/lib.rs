@@ -116,7 +116,7 @@ fn run_lsp(thepiad: &PathBuf) -> Result<Box<dyn Results>, Diagnostic> {
 }
 
 /// Resolve the `thepiad` backend: a sibling of the running `the` executable (they are distributed
-/// together), else the `thepia use +language-server` install at `~/.thepia/bin/thepiad`, else `$PATH`.
+/// together), else the `thepia use +vscode` install at `~/.thepia/bin/thepiad`, else `$PATH`.
 fn resolve_backend() -> Result<PathBuf, Diagnostic> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(sibling) = exe.parent().map(|d| d.join(BINARY))
@@ -138,7 +138,7 @@ fn resolve_backend() -> Result<PathBuf, Diagnostic> {
         "cannot find the `thepiad` language-server backend",
     )
     .cause("not beside `the`, not in ~/.thepia/bin, and not on PATH")
-    .help("install it with `the use +language-server`")
+    .help("install it with `the use +vscode`")
     .exit(Exit::NotFound))
 }
 

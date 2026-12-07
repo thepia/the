@@ -36,9 +36,8 @@ impl Target for Use {
 
     fn augment(&self, root: Command) -> Command {
         root.subcommand(
-            UseArgs::augment_args(Command::new("use")).about(
-                "Install and enable Thepia features (use subjects), e.g. `+language-server`.",
-            ),
+            UseArgs::augment_args(Command::new("use"))
+                .about("Install and enable Thepia features (use subjects), e.g. `+vscode`."),
         )
     }
 
@@ -67,7 +66,7 @@ impl Target for Use {
                 format!("not a usable subject token: `{bad}`"),
             )
             .cause("a subject is a name, optionally prefixed `+` (enable) or `-` (disable)")
-            .help("e.g. `the use +language-server`; run `the use` to list subjects")
+            .help("e.g. `the use +vscode`; run `the use` to list subjects")
             .exit(Exit::Usage)
         })?;
 
@@ -86,14 +85,9 @@ impl Target for Use {
 
         let reg = SubjectRegistry::with_builtins();
         let env = UseEnv::detect();
-        let is_list = matches!(action, Action::List);
-        let mut built = run_action(&reg, &env, action, h)?;
-        // The bare `the use` view also surfaces the installed VS Code extension and the daemons
-        // known/running on this channel's track (live detection; kept out of `run_action` so that
-        // stays deterministic and unit-testable).
-        if is_list {
-            built.report = built.report.table("integrations", integrations_table());
-        }
+        // `the use` renders exactly one table: the subjects and their state. Daemon/provider liveness
+        // is `doctor`'s job, not `use` (it is not duplicated here).
+        let built = run_action(&reg, &env, action, h)?;
         Ok(Box::new(UseResults {
             report: built.report,
             notes: built.notes,
@@ -166,8 +160,8 @@ impl Results for InspectResults {
 }
 
 /// Does this `use` positional look like a filesystem path (so it means "run this daemon") rather than
-/// a subject name? A path contains a separator or a leading `.`/`~`; a bare name (`language-server`)
-/// does not. Keeps `the use ./chatd` (run) distinct from `the use +language-server` (enable).
+/// a subject name? A path contains a separator or a leading `.`/`~`; a bare name (`vscode`)
+/// does not. Keeps `the use ./chatd` (run) distinct from `the use +vscode` (enable).
 fn looks_like_path(s: &str) -> bool {
     s.contains('/') || s.starts_with('.') || s.starts_with('~')
 }
@@ -356,101 +350,6 @@ fn yes_no(b: bool) -> Cell {
     }
 }
 
-/// The Thepia VS Code extension id (publisher.name from editors/vscode/package.json).
-const VSCODE_EXT_ID: &str = "thepia.agent-flows";
-
-/// The installed VS Code extension + the daemons known/running on this channel's track (SPEC-0009
-/// CFG2), surfaced alongside the subjects in the bare `the use` view. Live detection.
-fn integrations_table() -> Table {
-    let mut t = Table::new(vec![
-        Column::new("integration", "INTEGRATION"),
-        Column::new("state", "STATE"),
-        Column::new("detail", "DETAIL").max_width(56),
-    ]);
-    let (state, detail) = vscode_extension();
-    t.push(vec![
-        Cell::from("vscode extension"),
-        Cell::from(state),
-        Cell::from(detail),
-    ]);
-    let (state, detail) = thepiad_state();
-    t.push(vec![
-        Cell::from("thepiad"),
-        Cell::from(state),
-        Cell::from(detail),
-    ]);
-    if let Some((state, detail)) = attached_providers() {
-        t.push(vec![
-            Cell::from("providers"),
-            Cell::from(state),
-            Cell::from(detail),
-        ]);
-    }
-    t
-}
-
-/// Is the Thepia VS Code extension installed? Queried via the `code` CLI; `unknown` if `code` is absent.
-fn vscode_extension() -> (String, String) {
-    let Some(code) = crate::which("code") else {
-        return ("unknown".into(), "`code` CLI not on PATH".into());
-    };
-    match std::process::Command::new(code)
-        .args(["--list-extensions", "--show-versions"])
-        .output()
-    {
-        Ok(o) if o.status.success() => parse_vscode_list(&String::from_utf8_lossy(&o.stdout)),
-        _ => (
-            "unknown".into(),
-            "could not query `code --list-extensions`".into(),
-        ),
-    }
-}
-
-/// Pure: find the Thepia extension in `code --list-extensions --show-versions` output.
-fn parse_vscode_list(output: &str) -> (String, String) {
-    match output
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with(VSCODE_EXT_ID))
-    {
-        Some(line) => ("installed".into(), line.to_string()),
-        None => (
-            "not installed".into(),
-            format!("install {VSCODE_EXT_ID} (editors/vscode)"),
-        ),
-    }
-}
-
-/// thepiad liveness on this channel's socket, via the shared client (thepiad-client).
-fn thepiad_state() -> (String, String) {
-    match thepiad_client::request("status", serde_json::json!({})) {
-        Ok(v) => status_detail(&v),
-        Err(_) => ("stopped".into(), "no daemon on this track".into()),
-    }
-}
-
-/// Pure: render a `status` reply's channel + pid.
-fn status_detail(v: &serde_json::Value) -> (String, String) {
-    let channel = v.get("channel").and_then(|x| x.as_str()).unwrap_or("?");
-    let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0);
-    ("running".into(), format!("{channel} build; pid {pid}"))
-}
-
-/// Daemon-provided commands currently attached (running provider daemons), from the `commands` op.
-/// `None` when the hub is down or nothing is attached.
-fn attached_providers() -> Option<(String, String)> {
-    let v = thepiad_client::request("commands", serde_json::json!({})).ok()?;
-    let cmds = v.get("commands").and_then(|c| c.as_array())?;
-    if cmds.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = cmds
-        .iter()
-        .filter_map(|c| c.get("command").and_then(|x| x.as_str()))
-        .collect();
-    Some((format!("{} attached", names.len()), names.join(", ")))
-}
-
 /// The `use` command result: the state table (stdout) and the action notes (stderr).
 pub struct UseResults {
     report: Report,
@@ -519,7 +418,7 @@ mod tests {
         assert!(looks_like_path("target/debug/chatd"));
         assert!(looks_like_path("/abs/chatd"));
         assert!(looks_like_path("~/chatd"));
-        assert!(!looks_like_path("language-server"));
+        assert!(!looks_like_path("vscode"));
         assert!(!looks_like_path("chatd"));
     }
 
@@ -600,32 +499,8 @@ mod tests {
         .render(&mut buf, Form::Plain)
         .unwrap();
         let text = String::from_utf8(buf).unwrap();
-        assert!(
-            text.contains("language-server"),
-            "lists the subject: {text}"
-        );
+        assert!(text.contains("vscode"), "lists the subject: {text}");
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn parse_vscode_list_detects_the_extension() {
-        let installed = "ms-python.python@2024.1\nthepia.agent-flows@0.5.0\n";
-        let (state, detail) = parse_vscode_list(installed);
-        assert_eq!(state, "installed");
-        assert_eq!(detail, "thepia.agent-flows@0.5.0");
-
-        let absent = "ms-python.python@2024.1\nrust-lang.rust-analyzer@0.3\n";
-        let (state, detail) = parse_vscode_list(absent);
-        assert_eq!(state, "not installed");
-        assert!(detail.contains("thepia.agent-flows"));
-    }
-
-    #[test]
-    fn status_detail_renders_channel_and_pid() {
-        let v = serde_json::json!({ "channel": "dev", "pid": 42 });
-        let (state, detail) = status_detail(&v);
-        assert_eq!(state, "running");
-        assert_eq!(detail, "dev build; pid 42");
     }
 
     #[test]
@@ -641,13 +516,13 @@ mod tests {
         let built = run_action(
             &reg,
             &env,
-            Action::Enable("language-server".to_string()),
+            Action::Enable("vscode".to_string()),
             plain_human(),
         )
         .unwrap();
         assert_eq!(built.exit, 0);
         assert!(!built.notes.is_empty(), "activate produced notes");
-        assert_eq!(env.enabled_subjects(), vec!["language-server".to_string()]);
+        assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -667,7 +542,7 @@ mod tests {
         .expect("unknown subject is an error");
         assert_eq!(err.code, "unknown-subject");
         assert_eq!(err.exit, Exit::NotFound);
-        assert!(err.help.unwrap().contains("language-server"));
+        assert!(err.help.unwrap().contains("vscode"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

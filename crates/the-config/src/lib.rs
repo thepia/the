@@ -228,16 +228,12 @@ mod tests {
         let s = temp_store();
         std::fs::create_dir_all(s.path().parent().unwrap()).unwrap();
         // A file the-use (or the user) authored: a comment + a `[use]` table.
-        std::fs::write(
-            s.path(),
-            "# user config\n[use]\nenabled = [\"+language-server\"]\n",
-        )
-        .unwrap();
+        std::fs::write(s.path(), "# user config\n[use]\nenabled = [\"+vscode\"]\n").unwrap();
         s.set("track", "work").unwrap();
         let text = std::fs::read_to_string(s.path()).unwrap();
         assert!(text.contains("# user config"), "comment survives: {text}");
         assert!(
-            text.contains("enabled = [\"+language-server\"]"),
+            text.contains("enabled = [\"+vscode\"]"),
             "the-use's [use] table survives: {text}"
         );
         assert!(text.contains("track = \"work\""), "new key present: {text}");

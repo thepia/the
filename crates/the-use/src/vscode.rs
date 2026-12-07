@@ -1,12 +1,14 @@
-//! The `language-server` use subject: the thepiad agent-config LSP (WORK-0046 #6, ST-13).
+//! The `vscode` use subject: the Thepia agent-flows VS Code extension and its thepiad backing
+//! (WORK-0046 #6, ST-13).
 //!
-//! `thepia use +language-server` installs the `thepiad` binary onto a stable, PATH-reachable path
-//! (`~/.thepia/bin/thepiad`) and records the enable; from then on the VS Code extension
-//! (`editors/vscode`) spawns `thepiad --lsp` for every session, so SKILL.md and agent-definition
-//! files get live diagnostics. This is the phased "front door": the binary install + enable are the
-//! deterministic core done here; the editor extension is installed separately (the activate notes
-//! give the exact step). The designed end-state is a resident daemon run as an OS service with a
-//! socket transport — a later increment behind the same `thepia use +language-server` command.
+//! `thepia use +vscode` installs the `thepiad` binary onto a stable, PATH-reachable path
+//! (`~/.thepia/bin/thepiad`), installs the `the` CLI beside it, and records the enable; from then on
+//! the VS Code extension (`editors/vscode`, `thepia.agent-flows`) spawns `thepiad --lsp` per session,
+//! so SKILL.md and agent-definition files get live diagnostics. The INSTALLED state is the **real
+//! extension** (detected via `code --list-extensions`); `the use` installs the backing and enables it,
+//! and the extension itself is installed from `editors/vscode` or the marketplace (the activate notes
+//! give the exact step). The designed end-state is a resident daemon run as an OS service with a socket
+//! transport — a later increment behind the same `thepia use +vscode` command.
 
 use std::path::{Path, PathBuf};
 
@@ -15,16 +17,19 @@ use the_output::diag::{Diagnostic, Exit};
 use crate::install::{self, Outcome};
 use crate::{Subject, SubjectOutcome, SubjectProbe, UseEnv, which};
 
+/// The Thepia VS Code extension id (publisher.name from editors/vscode/package.json).
+const VSCODE_EXT_ID: &str = "thepia.agent-flows";
+
 /// Phrase an [`install::Outcome`] as a user note (what happened to `~/.thepia/bin/thepiad`).
 fn install_note(outcome: &Outcome, dest: &std::path::Path) -> Diagnostic {
     let v = |o: &Option<String>| o.clone().unwrap_or_else(|| "?".to_string());
     match outcome {
         Outcome::Installed { version } => Diagnostic::note(
-            "ls-installed",
+            "vsc-installed",
             format!("installed thepiad {} to {}", v(version), dest.display()),
         ),
         Outcome::Upgraded { from, to } => Diagnostic::note(
-            "ls-upgraded",
+            "vsc-upgraded",
             format!(
                 "upgraded thepiad {} -> {} at {}",
                 v(from),
@@ -33,7 +38,7 @@ fn install_note(outcome: &Outcome, dest: &std::path::Path) -> Diagnostic {
             ),
         ),
         Outcome::Kept { dest: d, src } => Diagnostic::note(
-            "ls-kept",
+            "vsc-kept",
             format!(
                 "kept existing thepiad {} at {} (source {} is not newer)",
                 v(d),
@@ -47,9 +52,9 @@ fn install_note(outcome: &Outcome, dest: &std::path::Path) -> Diagnostic {
 /// The binary that hosts the language server (`thepiad --lsp`).
 const BINARY: &str = "thepiad";
 
-pub struct LanguageServer;
+pub struct VscodeExtension;
 
-impl LanguageServer {
+impl VscodeExtension {
     /// The install destination: `~/.thepia/bin/thepiad`.
     fn dest(env: &UseEnv) -> PathBuf {
         env.bin_dir().join(BINARY)
@@ -71,28 +76,23 @@ impl LanguageServer {
     }
 }
 
-impl Subject for LanguageServer {
+impl Subject for VscodeExtension {
     fn id(&self) -> &'static str {
-        "language-server"
+        "vscode"
     }
 
     fn summary(&self) -> &'static str {
-        "VS Code language server for SKILL.md and agent configs"
+        "Thepia agent-flows VS Code extension (thepiad backing)"
     }
 
-    fn probe(&self, env: &UseEnv) -> SubjectProbe {
-        let dest = Self::dest(env);
-        if dest.is_file() {
-            SubjectProbe {
-                installed: true,
-                detail: Some(format!("installed at {}", dest.display())),
-            }
-        } else {
-            SubjectProbe {
-                installed: false,
-                detail: Self::locate_source(env)
-                    .map(|s| format!("available to install from {}", s.display())),
-            }
+    /// INSTALLED reflects the **real extension** (via `code --list-extensions`), not the backing
+    /// binary: the extension is the thing that delivers live diagnostics. A missing `code` CLI or a
+    /// missing extension is `installed: false` with an honest detail.
+    fn probe(&self, _env: &UseEnv) -> SubjectProbe {
+        let (installed, detail) = detect_extension();
+        SubjectProbe {
+            installed,
+            detail: Some(detail),
         }
     }
 
@@ -104,7 +104,7 @@ impl Subject for LanguageServer {
         let installed_note = match Self::locate_source(env) {
             Some(source) => {
                 let outcome = install::ensure(&source, &dest).map_err(|e| {
-                    Diagnostic::error("ls-install", "could not install thepiad")
+                    Diagnostic::error("vsc-install", "could not install thepiad")
                         .cause(format!(
                             "install {} -> {}: {e}",
                             source.display(),
@@ -117,7 +117,7 @@ impl Subject for LanguageServer {
             // No external source. If a thepiad is already installed, that is fine (nothing to
             // upgrade from); otherwise there is nothing to install.
             None if dest.is_file() => Diagnostic::note(
-                "ls-installed",
+                "vsc-installed",
                 format!("thepiad already installed at {}", dest.display()),
             ),
             None => {
@@ -128,7 +128,7 @@ impl Subject for LanguageServer {
                 .cause("not beside the `thepia` executable, and not on PATH")
                 .help(
                     "build it with `just build` (or `cargo build --release -p thepiad`) and \
-                     ensure `thepiad` is on PATH, then re-run `thepia use +language-server`",
+                     ensure `thepiad` is on PATH, then re-run `thepia use +vscode`",
                 )
                 .exit(Exit::NotFound));
             }
@@ -142,7 +142,7 @@ impl Subject for LanguageServer {
         // 2. Record the enable in ~/.thepia/config.toml.
         env.set_enabled(self.id(), true).map_err(|e| {
             Diagnostic::error(
-                "ls-enable",
+                "vsc-enable",
                 "could not record the enable in ~/.thepia/config.toml",
             )
             .cause(e.to_string())
@@ -159,7 +159,7 @@ impl Subject for LanguageServer {
         if !dir_on_path(&env.bin_dir()) {
             outcome = outcome.note(
                 Diagnostic::warning(
-                    "ls-path",
+                    "vsc-path",
                     format!("{} is not on PATH", env.bin_dir().display()),
                 )
                 .cause("VS Code's default `thepia.lsp.serverPath` is `thepiad`, resolved via PATH")
@@ -188,7 +188,7 @@ impl Subject for LanguageServer {
              `thepiad --lsp` for SKILL.md and .claude/agents/*.md files"
         };
         outcome = outcome.note(
-            Diagnostic::note("ls-editor", "enable live diagnostics in your editor").help(ext_help),
+            Diagnostic::note("vsc-editor", "enable live diagnostics in your editor").help(ext_help),
         );
 
         Ok(outcome)
@@ -196,14 +196,14 @@ impl Subject for LanguageServer {
 
     fn deactivate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
         env.set_enabled(self.id(), false).map_err(|e| {
-            Diagnostic::error("ls-disable", "could not update ~/.thepia/config.toml")
+            Diagnostic::error("vsc-disable", "could not update ~/.thepia/config.toml")
                 .cause(e.to_string())
                 .exit(Exit::Generic)
         })?;
         let mut outcome = SubjectOutcome::new().note(
             Diagnostic::note(
-                "ls-disabled",
-                "language-server disabled; the installed binary was left in place",
+                "vsc-disabled",
+                "vscode extension disabled; the installed binary was left in place",
             )
             .help("remove the Thepia Personal Flows extension in VS Code to stop live diagnostics"),
         );
@@ -229,7 +229,7 @@ fn register_service(env: &UseEnv, dest: &Path, outcome: SubjectOutcome) -> Subje
                 " (enable lingering with `loginctl enable-linger` to run without a login session)"
             };
             outcome.note(Diagnostic::note(
-                "ls-service",
+                "vsc-service",
                 format!(
                     "registered thepiad as a systemd --user service at {}; enabled, started{linger}",
                     reg.unit_path.display()
@@ -238,7 +238,7 @@ fn register_service(env: &UseEnv, dest: &Path, outcome: SubjectOutcome) -> Subje
         }
         Err(e) => outcome.note(
             Diagnostic::warning(
-                "ls-service",
+                "vsc-service",
                 "could not register the thepiad systemd --user service",
             )
             .cause(e)
@@ -265,12 +265,12 @@ fn unregister_service(env: &UseEnv, outcome: SubjectOutcome) -> SubjectOutcome {
     }
     match crate::service::unregister() {
         Ok(()) => outcome.note(Diagnostic::note(
-            "ls-service",
+            "vsc-service",
             "stopped the thepiad systemd --user service (the unit file was left in place)",
         )),
         Err(e) => outcome.note(
             Diagnostic::warning(
-                "ls-service",
+                "vsc-service",
                 "could not stop the thepiad systemd --user service",
             )
             .cause(e),
@@ -296,13 +296,50 @@ fn install_cli(env: &UseEnv) -> Option<Diagnostic> {
     }
     match install::ensure(exe, &dest) {
         Ok(_) => Some(Diagnostic::note(
-            "ls-cli",
+            "vsc-cli",
             format!("installed the `the` CLI to {}", dest.display()),
         )),
         Err(e) => Some(
-            Diagnostic::warning("ls-cli", "could not install the `the` CLI")
+            Diagnostic::warning("vsc-cli", "could not install the `the` CLI")
                 .cause(e.to_string())
                 .help("the editor runs `the proxy lsp`; ensure `the` is on PATH"),
+        ),
+    }
+}
+
+/// Detect the Thepia VS Code extension via the `code` CLI (`code --list-extensions --show-versions`).
+/// Returns `(installed, detail)`. A missing `code` CLI or a failed query is `installed: false` with an
+/// honest detail (the extension simply is not detectable, never a crash).
+fn detect_extension() -> (bool, String) {
+    let Some(code) = which("code") else {
+        return (
+            false,
+            format!("`code` CLI not on PATH; install {VSCODE_EXT_ID} (editors/vscode)"),
+        );
+    };
+    match std::process::Command::new(code)
+        .args(["--list-extensions", "--show-versions"])
+        .output()
+    {
+        Ok(o) if o.status.success() => parse_vscode_list(&String::from_utf8_lossy(&o.stdout)),
+        _ => (
+            false,
+            "could not query `code --list-extensions`".to_string(),
+        ),
+    }
+}
+
+/// Pure: find the Thepia extension in `code --list-extensions --show-versions` output.
+fn parse_vscode_list(output: &str) -> (bool, String) {
+    match output
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(VSCODE_EXT_ID))
+    {
+        Some(line) => (true, line.to_string()),
+        None => (
+            false,
+            format!("not installed; install {VSCODE_EXT_ID} (editors/vscode)"),
         ),
     }
 }
@@ -330,10 +367,11 @@ mod tests {
         d
     }
 
-    /// activate installs the located binary, records the enable, and is reflected by probe; a second
-    /// activate is idempotent; deactivate clears the enable but keeps the binary.
+    /// activate installs the backing binary + records the enable; a second activate is idempotent;
+    /// deactivate clears the enable but keeps the binary. (INSTALLED/probe tracks the *extension* via
+    /// `code`, which is env-dependent, so this asserts the backing + enable state, not `probe()`.)
     #[test]
-    fn activate_installs_and_enables_then_deactivate_keeps_binary() {
+    fn activate_installs_backing_and_enables_then_deactivate_keeps_binary() {
         let home = temp_home("activate");
 
         // A fake versioned `thepiad` beside a fake `thepia` exe, so locate_source finds a sibling.
@@ -345,32 +383,25 @@ mod tests {
         std::fs::set_permissions(&fake_thepiad, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = UseEnv::at(&home).with_exe(fake_bin.join("thepia"));
 
-        // Not installed, but discoverable.
-        let p = LanguageServer.probe(&env);
-        assert!(!p.installed);
-        assert!(p.detail.unwrap().contains("available to install"));
-
-        let out = LanguageServer.activate(&env).unwrap();
-        assert!(LanguageServer::dest(&env).is_file(), "binary installed");
-        assert_eq!(env.enabled_subjects(), vec!["language-server".to_string()]);
-        assert!(out.notes.iter().any(|n| n.code == "ls-installed"));
-        assert!(out.notes.iter().any(|n| n.code == "ls-editor"));
+        let out = VscodeExtension.activate(&env).unwrap();
+        assert!(VscodeExtension::dest(&env).is_file(), "backing installed");
+        assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
+        assert!(out.notes.iter().any(|n| n.code == "vsc-installed"));
+        assert!(out.notes.iter().any(|n| n.code == "vsc-editor"));
 
         // Idempotent: re-activate keeps the equal-version binary, stays enabled.
-        let out2 = LanguageServer.activate(&env).unwrap();
+        let out2 = VscodeExtension.activate(&env).unwrap();
         assert!(
             out2.notes
                 .iter()
-                .any(|n| n.code == "ls-kept" || n.code == "ls-installed")
+                .any(|n| n.code == "vsc-kept" || n.code == "vsc-installed")
         );
-        assert_eq!(env.enabled_subjects(), vec!["language-server".to_string()]);
-        assert!(LanguageServer.probe(&env).installed);
+        assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
         // Deactivate clears the enable but leaves the installed binary.
-        LanguageServer.deactivate(&env).unwrap();
+        VscodeExtension.deactivate(&env).unwrap();
         assert!(env.enabled_subjects().is_empty());
-        assert!(LanguageServer::dest(&env).is_file(), "binary kept");
-        assert!(LanguageServer.probe(&env).installed);
+        assert!(VscodeExtension::dest(&env).is_file(), "binary kept");
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -386,9 +417,23 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
             return;
         }
-        let err = LanguageServer.activate(&env).unwrap_err();
+        let err = VscodeExtension.activate(&env).unwrap_err();
         assert_eq!(err.code, "thepiad-not-found");
         assert_eq!(err.exit, Exit::NotFound);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Pure: the extension is detected (or not) from `code --list-extensions --show-versions` output.
+    #[test]
+    fn parse_vscode_list_detects_the_extension() {
+        let (installed, detail) =
+            parse_vscode_list("ms-python.python@2024.1\nthepia.agent-flows@0.5.0\n");
+        assert!(installed);
+        assert_eq!(detail, "thepia.agent-flows@0.5.0");
+
+        let (installed, detail) =
+            parse_vscode_list("ms-python.python@2024.1\nrust-lang.rust-analyzer@0.3\n");
+        assert!(!installed);
+        assert!(detail.contains("thepia.agent-flows"));
     }
 }

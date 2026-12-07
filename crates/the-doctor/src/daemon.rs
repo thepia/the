@@ -109,7 +109,7 @@ pub fn start() -> Outcome {
     }
     let Some(bin) = resolve_thepiad() else {
         return Outcome::Failed(
-            "cannot find `thepiad` to start (install with `the use +language-server`)".into(),
+            "cannot find `thepiad` to start (install with `the use +vscode`)".into(),
         );
     };
     // The same launcher autostart uses (CFG6): the user-home launch template if set, else a detached
