@@ -19,6 +19,9 @@ path = "src/lib.rs"
 [dependencies]
 tractor = { path = "../tractor", version = "0.6.0" }
 serde_json = { workspace = true }
+# Read-only parse of the user-home bootstrap config (~/.thepia/config.toml) for the SPEC-0009 CFG6
+# autostart gate + launch template. Lean reader; no editing model (that is the daemon-only the-config).
+toml = { workspace = true }
 
 [features]
 # Build-channel selection (SPEC-0009 CFG2), propagated to tractor. A consumer (`the`) enables one; it

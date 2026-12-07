@@ -35,6 +35,12 @@ fn with_live_providers(mut reg: Registry) -> Registry {
         .get_subcommands()
         .map(|c| c.get_name().to_string())
         .collect();
+    // If the invoked token is not a built-in, it can only be a daemon-provided command (e.g. `config`),
+    // which must be surfaced from a live hub. Bring the daemon up on demand (SPEC-0009 CFG6; gated, via
+    // the user-home launch template) so the command enters the grammar instead of failing as unknown.
+    if invoked_token_needs_daemon(&builtin) {
+        thepiad_client::ensure_running();
+    }
     for (name, about) in providers::live_commands() {
         if builtin.contains(&name) {
             continue;
@@ -42,6 +48,25 @@ fn with_live_providers(mut reg: Registry) -> Registry {
         reg = reg.register(providers::dynamic_target(name, about));
     }
     reg
+}
+
+/// Whether the invoked argv names something that is **not** a built-in command, so it can only be
+/// served by a daemon-provided command and the daemon must be up to surface it. Returns false for a
+/// bare `the` / a global-flag-only invocation, for `help`, and for any built-in (those dispatch
+/// offline, no daemon needed). The only value-taking global flag is `--format`, so its value is skipped.
+fn invoked_token_needs_daemon(builtin: &HashSet<String>) -> bool {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--format" || a == "-f" {
+            let _ = args.next(); // skip the flag's value
+            continue;
+        }
+        if a.starts_with('-') {
+            continue; // any other flag
+        }
+        return a != "help" && !builtin.contains(&a);
+    }
+    false
 }
 
 pub fn run() -> ExitCode {

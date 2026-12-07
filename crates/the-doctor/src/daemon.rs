@@ -19,29 +19,11 @@ pub fn socket_path() -> PathBuf {
     thepiad_client::hub_socket_path()
 }
 
-/// Resolve the `thepiad` binary: a sibling of the running `the` executable, else the `thepia use`
-/// install at `~/.thepia/bin/thepiad`, else `$PATH`.
+/// Resolve the `thepiad` binary (sibling of the running `the`, else `~/.thepia/bin/thepiad`, else
+/// `$PATH`). Delegates to `thepiad-client` so autostart (CFG6) and explicit `doctor daemon start` share
+/// one resolution rule.
 pub fn resolve_thepiad() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(sibling) = exe.parent().map(|d| d.join(BINARY))
-        && sibling.is_file()
-    {
-        return Some(sibling);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let installed = PathBuf::from(home).join(".thepia").join("bin").join(BINARY);
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    which(BINARY)
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+    thepiad_client::resolve_daemon_binary()
 }
 
 /// A content-hash build id of the file at `path` (mirrors `thepiad::build::exe_id`, dep-free). Used
@@ -130,7 +112,9 @@ pub fn start() -> Outcome {
             "cannot find `thepiad` to start (install with `the use +language-server`)".into(),
         );
     };
-    match spawn_detached(&bin) {
+    // The same launcher autostart uses (CFG6): the user-home launch template if set, else a detached
+    // spawn bound to this channel's socket. So an explicit start also honors a host install's template.
+    match thepiad_client::launch_daemon(&bin) {
         Ok(()) => {
             if wait_until(true) {
                 Outcome::Noted(format!("started thepiad ({})", bin.display()))
@@ -167,32 +151,6 @@ pub fn restart() -> Outcome {
     match start() {
         Outcome::Noted(_) => Outcome::Noted("restarted thepiad".into()),
         other => other,
-    }
-}
-
-/// Spawn `thepiad` detached (its own process group), stdio silenced. Unix; a no-op error elsewhere.
-fn spawn_detached(bin: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-        Command::new(bin)
-            // Bind the daemon to the channel socket this CLI dials (SPEC-0009 CFG2), so a dev CLI's
-            // daemon lands on thepiad-dev.sock and never the production socket, regardless of how the
-            // resolved binary would default on its own.
-            .arg("--socket")
-            .arg(socket_path())
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = bin;
-        Err(std::io::Error::other("daemon control is unix-only"))
     }
 }
 

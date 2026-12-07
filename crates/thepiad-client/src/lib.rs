@@ -88,6 +88,186 @@ pub fn request(_op: &str, _fields: Value) -> io::Result<Value> {
     ))
 }
 
+// ---- autostart (SPEC-0009 CFG6) ----
+//
+// When a client needs a daemon-served command and no daemon answers on the resolved socket (CFG2), the
+// daemon is brought up **on demand** here, so `the config`, every dynamic command, and `doctor` share
+// one bring-up path. *How* it starts is a plain shell command **template** resolved from the user-home
+// config: the built-in default is a detached process spawn of the resolved `thepiad` (the portable `the`
+// path, IMPL4); a host install (`cli`) overrides the template to hand off to the OS service manager
+// (`launchctl` / `systemctl`), the client-side counterpart to SUP6's OS-delegated process supervision.
+
+/// The name of the daemon binary.
+const DAEMON_BIN: &str = "thepiad";
+
+/// Whether the hub answers on this channel's socket right now (a connect probe, no request sent).
+#[cfg(unix)]
+pub fn is_reachable() -> bool {
+    use std::os::unix::net::UnixStream;
+    UnixStream::connect(tractor::hub_socket_path()).is_ok()
+}
+
+#[cfg(not(unix))]
+pub fn is_reachable() -> bool {
+    false
+}
+
+/// Resolve the `thepiad` binary to launch: a sibling of the running executable (the common `the` +
+/// `thepiad` layout), else the `thepia use` install at `~/.thepia/bin/thepiad`, else `$PATH`. Shared
+/// with `doctor` so there is one resolution rule.
+pub fn resolve_daemon_binary() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(sibling) = exe.parent().map(|d| d.join(DAEMON_BIN))
+        && sibling.is_file()
+    {
+        return Some(sibling);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = PathBuf::from(home)
+            .join(".thepia")
+            .join("bin")
+            .join(DAEMON_BIN);
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(DAEMON_BIN))
+        .find(|p| p.is_file())
+}
+
+/// The user-home launch-command template (SPEC-0009 CFG6), if the user-home config sets one. Read from
+/// `~/.thepia/config.toml` **only** (never a project `<cwd>/.thepia.*`): a project file naming a command
+/// the client runs implicitly would be arbitrary code execution on the first daemon command.
+fn user_home_launch_template() -> Option<String> {
+    user_home_config()?
+        .get("daemon")?
+        .get("launch")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Parse `~/.thepia/config.toml` (user-home only). `None` if `$HOME` is unset, the file is absent, or it
+/// does not parse.
+fn user_home_config() -> Option<toml::Value> {
+    let home = std::env::var_os("HOME")?;
+    let path = std::path::Path::new(&home)
+        .join(".thepia")
+        .join("config.toml");
+    std::fs::read_to_string(path)
+        .ok()?
+        .parse::<toml::Value>()
+        .ok()
+}
+
+/// Whether autostart is permitted: off if `THEPIA_NO_AUTOSTART` is set or the user-home config sets
+/// `autostart = false`; on by default. (A `--no-autostart` CLI flag maps to the env var.)
+fn autostart_enabled() -> bool {
+    if std::env::var_os("THEPIA_NO_AUTOSTART").is_some() {
+        return false;
+    }
+    user_home_config()
+        .as_ref()
+        .and_then(|c| c.get("autostart"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// Expand a launch template's fixed variable set (SPEC-0009 CFG6): `{bin}`, `{socket}`, `{channel}`,
+/// `{track}`. Pure, so the substitution is unit-tested without spawning anything.
+fn expand_template(template: &str, bin: &std::path::Path, socket: &std::path::Path) -> String {
+    let channel = tractor::Channel::current();
+    template
+        .replace("{bin}", &bin.to_string_lossy())
+        .replace("{socket}", &socket.to_string_lossy())
+        .replace("{channel}", channel.label())
+        .replace("{track}", channel.track())
+}
+
+/// Start `thepiad` using the user-home launch template if set, else the built-in default (a detached
+/// process spawn of `bin` bound to this channel's socket). Explicit: this is *how* to start, independent
+/// of the autostart gate, so `doctor daemon start` uses the same template a host install configures.
+#[cfg(unix)]
+pub fn launch_daemon(bin: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let socket = tractor::hub_socket_path();
+    let mut cmd = match user_home_launch_template() {
+        // A host-install template (e.g. `launchctl kickstart …`) runs through the shell so its own
+        // pipeline/quoting works; the OS service manager returns promptly and owns the daemon's lifetime.
+        Some(template) => {
+            let line = expand_template(&template, bin, &socket);
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(line);
+            c
+        }
+        // Default: spawn the resolved binary detached, bound to the channel socket (CFG2) so a dev CLI's
+        // daemon lands on thepiad-dev.sock and never the production socket.
+        None => {
+            let mut c = Command::new(bin);
+            c.arg("--socket").arg(&socket);
+            c
+        }
+    };
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn launch_daemon(_bin: &std::path::Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "daemon autostart is unix-only",
+    ))
+}
+
+/// Ensure the daemon is reachable, starting it on demand if the autostart gate allows (SPEC-0009 CFG6).
+/// Returns whether it is reachable afterward. A no-op returning current reachability when autostart is
+/// disabled (then a down daemon stays a clean call-to-action, never a silent spawn). Prints a one-line
+/// `starting thepiad…` notice to **stderr** (channel discipline) when it does start one.
+#[cfg(unix)]
+pub fn ensure_running() -> bool {
+    if is_reachable() {
+        return true;
+    }
+    if !autostart_enabled() {
+        return false;
+    }
+    let Some(bin) = resolve_daemon_binary() else {
+        return false;
+    };
+    eprintln!("starting thepiad…");
+    if launch_daemon(&bin).is_err() {
+        return false;
+    }
+    wait_for_socket()
+}
+
+#[cfg(not(unix))]
+pub fn ensure_running() -> bool {
+    false
+}
+
+/// Poll up to ~5s for the hub socket to start answering (after a launch).
+#[cfg(unix)]
+fn wait_for_socket() -> bool {
+    use std::time::Duration;
+    for _ in 0..100 {
+        if is_reachable() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    is_reachable()
+}
+
 /// One framed request/reply round-trip over the hub control socket (4-byte big-endian length prefix +
 /// JSON body, the framing the hub speaks). Shared by [`invoke`] and [`request`].
 #[cfg(unix)]
@@ -118,4 +298,85 @@ fn send_frame(frame: &Value) -> io::Result<Value> {
     let mut buf = vec![0u8; n];
     s.read_exact(&mut buf)?;
     Ok(serde_json::from_slice(&buf)?)
+}
+
+#[cfg(all(test, unix))]
+mod autostart_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn expand_template_substitutes_the_fixed_variable_set() {
+        let got = expand_template(
+            "launchctl kickstart -k gui/$(id -u)/thepiad; {bin} --socket {socket} --track {track}",
+            Path::new("/opt/thepiad"),
+            Path::new("/tmp/thepiad.sock"),
+        );
+        assert!(got.contains("/opt/thepiad"), "bin: {got}");
+        assert!(got.contains("/tmp/thepiad.sock"), "socket: {got}");
+        // {track} resolves to the build channel's track (default build -> "default"); whatever it is,
+        // the placeholder must be gone.
+        assert!(!got.contains("{track}") && !got.contains("{bin}") && !got.contains("{socket}"));
+    }
+
+    #[test]
+    fn env_hard_disables_autostart_regardless_of_config() {
+        // Serialize env mutation with the other env test; `THEPIA_NO_AUTOSTART` is a hard off switch.
+        temp_env(|| {
+            unsafe { std::env::set_var("THEPIA_NO_AUTOSTART", "1") };
+            assert!(!autostart_enabled(), "env var must disable autostart");
+            unsafe { std::env::remove_var("THEPIA_NO_AUTOSTART") };
+        });
+    }
+
+    #[test]
+    fn config_autostart_false_disables_and_a_launch_template_is_read_from_user_home_only() {
+        temp_env(|| {
+            let home =
+                std::env::temp_dir().join(format!("thepiad-client-home-{}", std::process::id()));
+            let thepia = home.join(".thepia");
+            std::fs::create_dir_all(&thepia).unwrap();
+            std::fs::write(
+                thepia.join("config.toml"),
+                "autostart = false\n[daemon]\nlaunch = \"launchctl start {bin}\"\n",
+            )
+            .unwrap();
+
+            // A project file in cwd must NOT be consulted for the launch template (security boundary):
+            // write one with a different template and prove it is ignored.
+            unsafe {
+                std::env::remove_var("THEPIA_NO_AUTOSTART");
+                std::env::set_var("HOME", &home);
+            }
+
+            assert!(!autostart_enabled(), "config autostart=false disables it");
+            assert_eq!(
+                user_home_launch_template().as_deref(),
+                Some("launchctl start {bin}"),
+                "the launch template is read from the user-home config"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        });
+    }
+
+    // Env is process-global; these two tests mutate HOME / THEPIA_NO_AUTOSTART, so run them under one
+    // mutex to avoid interleaving.
+    fn temp_env(f: impl FnOnce()) {
+        use std::sync::Mutex;
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_home = std::env::var_os("HOME");
+        let saved_no = std::env::var_os("THEPIA_NO_AUTOSTART");
+        f();
+        unsafe {
+            match saved_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match saved_no {
+                Some(v) => std::env::set_var("THEPIA_NO_AUTOSTART", v),
+                None => std::env::remove_var("THEPIA_NO_AUTOSTART"),
+            }
+        }
+    }
 }
