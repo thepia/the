@@ -228,6 +228,33 @@ pub fn launch_daemon(_bin: &std::path::Path) -> io::Result<()> {
     ))
 }
 
+/// First-run / ensure-repair **setup skeleton** for `the` (SPEC-0009 CAP10 onboarding). An idempotent,
+/// portable ladder the commands that need the hub run at entry (`the use` is the first): ensure the
+/// `~/.thepia` base dir exists, then ensure the hub is running ([`ensure_running`], CFG6 autostart).
+/// Returns whether the hub is reachable afterward. **This is the skeleton**: the host build (`cli`,
+/// IMPL4) layers its richer onboarding (device-identity enrollment, iCloud mirror, OS-service install)
+/// on the same ensure-repair shape — each step idempotent, mending a partial setup, never erroring where
+/// it can self-heal (the call-to-action is the fallback, not the default).
+#[cfg(unix)]
+pub fn ensure_setup() -> bool {
+    ensure_thepia_dir();
+    ensure_running()
+}
+
+#[cfg(not(unix))]
+pub fn ensure_setup() -> bool {
+    ensure_thepia_dir();
+    false
+}
+
+/// Ensure `~/.thepia` exists (the per-user base dir; first-run step). Best-effort: a failure is not
+/// fatal (a later write surfaces the real error with its own diagnostic).
+fn ensure_thepia_dir() {
+    if let Some(home) = std::env::var_os("HOME") {
+        let _ = std::fs::create_dir_all(std::path::Path::new(&home).join(".thepia"));
+    }
+}
+
 /// Ensure the daemon is reachable, starting it on demand if the autostart gate allows (SPEC-0009 CFG6).
 /// Returns whether it is reachable afterward. A no-op returning current reachability when autostart is
 /// disabled (then a down daemon stays a clean call-to-action, never a silent spawn). Prints a one-line
@@ -326,6 +353,27 @@ mod autostart_tests {
             unsafe { std::env::set_var("THEPIA_NO_AUTOSTART", "1") };
             assert!(!autostart_enabled(), "env var must disable autostart");
             unsafe { std::env::remove_var("THEPIA_NO_AUTOSTART") };
+        });
+    }
+
+    #[test]
+    fn ensure_setup_creates_the_base_dir_and_is_gated() {
+        temp_env(|| {
+            let home =
+                std::env::temp_dir().join(format!("thepiad-client-setup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            unsafe {
+                std::env::set_var("HOME", &home);
+                // Never spawn a real daemon from a unit test: gate autostart off.
+                std::env::set_var("THEPIA_NO_AUTOSTART", "1");
+            }
+            let reachable = ensure_setup();
+            assert!(
+                home.join(".thepia").is_dir(),
+                "ensure_setup creates the ~/.thepia base dir"
+            );
+            assert!(!reachable, "gated: no hub started, so not reachable");
+            let _ = std::fs::remove_dir_all(&home);
         });
     }
 

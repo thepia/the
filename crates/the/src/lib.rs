@@ -4,6 +4,7 @@
 //! warnings and notes go to stderr. `--format human|json` is the single switch for both.
 
 mod cli;
+mod onboarding;
 mod providers;
 
 use std::collections::HashSet;
@@ -71,6 +72,11 @@ fn invoked_token_needs_daemon(builtin: &HashSet<String>) -> bool {
 
 pub fn run() -> ExitCode {
     ensure_process_name();
+    // Bare `the` (no arguments at all) is the onboarding surface (SPEC-0009 CAP10), not help: a
+    // read-only readiness checklist + next step. `the --help` / `the <cmd>` still go through dispatch.
+    if std::env::args_os().nth(1).is_none() {
+        return onboarding::render();
+    }
     let reg = with_live_providers(registry());
     let mut out = io::stdout().lock();
     let mut err = io::stderr().lock();

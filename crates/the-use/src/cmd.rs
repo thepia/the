@@ -48,10 +48,17 @@ impl Target for Use {
                 .exit(Exit::Usage)
         })?;
         // `--inspect <path>` is a distinct read-only mode: sniff a candidate daemon's embedded manifest
-        // without running it (CAP8 identify layer), before any trust/host decision.
+        // without running it (CAP8 identify layer), before any trust/host decision. It needs no hub, so
+        // it runs before setup.
         if let Some(path) = args.inspect {
             return inspect(&path);
         }
+        // `the use` is an auto-setup trigger (SPEC-0009 CAP10 onboarding): ensure the base dir + the hub
+        // (CFG6 autostart) before the run tier / catalog, so `the use ./chatd` brings thepiad up instead
+        // of dead-ending on "not running", and the bare list can show provider state. Idempotent and
+        // gated (THEPIA_NO_AUTOSTART / autostart=false leaves the hub down); the host build layers its
+        // richer onboarding on the same step.
+        let _ = thepiad_client::ensure_setup();
         // A path-shaped positional (`the use ./chatd`) is the "run" tier: sniff it, then ask the running
         // thepiad to spawn it as a supervised child (the-side run, vs the cli managed install; IMPL4).
         // A bare name stays a use-subject.

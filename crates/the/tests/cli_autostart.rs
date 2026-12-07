@@ -103,6 +103,31 @@ fn a_daemon_command_autostarts_the_daemon_when_none_is_running() {
 }
 
 #[test]
+fn the_use_run_tier_autostarts_the_hub_via_ensure_setup() {
+    // `the use <path>` is an auto-setup trigger (SPEC-0009 CAP10): it must bring the hub up rather than
+    // dead-ending on "thepiad is not running". /bin/echo is not a thepia daemon, so the command still
+    // fails — but at the SNIFF stage ("not a thepia daemon"), not the no-daemon stage, and the hub is up
+    // afterward, proving ensure_setup autostarted it.
+    if !Path::new("/bin/echo").exists() {
+        return;
+    }
+    let run = Run::new("run-tier");
+    assert!(!run.reachable(), "precondition: no daemon running yet");
+
+    let out = run.the(&["use", "/bin/echo"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("use-run-no-daemon"),
+        "the run tier must not dead-end on a missing daemon; it autostarts one: {stderr}"
+    );
+    assert!(
+        stderr.contains("use-run-not-daemon"),
+        "with the hub up, /bin/echo fails at the sniff (not a thepia daemon): {stderr}"
+    );
+    assert!(run.reachable(), "ensure_setup must have brought the hub up");
+}
+
+#[test]
 fn the_autostart_gate_keeps_the_daemon_down_and_the_command_absent() {
     let run = Run::new("gated");
     assert!(!run.reachable(), "precondition: no daemon running yet");
