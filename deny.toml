@@ -54,6 +54,7 @@ allow-wildcard-paths = false
 skip = [
     { crate = "syn", reason = "transitive proc-macro split across 2.x/3.x; not ours to dedupe" },
     { crate = "hashbrown", reason = "0.14 via dashmap/ractor, 0.17 elsewhere; transitive" },
+    { crate = "foldhash", reason = "0.1 vs 0.2 pulled by the split hashbrown lines above; transitive" },
 ]
 
 # --- Source trust: crates.io only; reject unknown registries and any git dependency ---------------

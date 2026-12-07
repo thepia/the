@@ -19,8 +19,15 @@ fn the_bin() -> &'static str {
 fn ensure_built(name: &str) -> PathBuf {
     let p = Path::new(the_bin()).with_file_name(name);
     if !p.exists() {
+        let mut args = vec!["build", "-p", name, "--bin", name];
+        // chatd's binary is feature-gated (the dev-only `daemon` feature); a plain
+        // `cargo build -p chatd --bin chatd` errors with "requires the features: daemon",
+        // so build it with that feature on. (Other siblings like thepiad need no feature.)
+        if name == "chatd" {
+            args.extend(["--features", "daemon"]);
+        }
         let ok = Command::new(env!("CARGO"))
-            .args(["build", "-p", name, "--bin", name])
+            .args(&args)
             .status()
             .expect("spawn cargo build")
             .success();
