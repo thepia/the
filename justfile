@@ -43,6 +43,11 @@ run *args:
     cargo build --quiet -p thepia --features dev
     exec target/debug/the {{args}}
 
+# Codebase KPIs (lines, types, tests, public surface, domain counts). Deterministic, via uv.
+stats:
+    @uv run scripts/stats.py
+
+
 # Emit the thepiad conformance report (WORK-0047) to target/daemon-conformance-report.json, behind
 # the `conformance` cargo feature (a debug/dev flag). The spec repo's `just daemon-conformance`
 # reconciles it against the claim manifest. Repeatable; needs no running daemon.
