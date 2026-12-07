@@ -196,41 +196,55 @@ fn builtin_edge_ops_are_the_expected_set() {
             "commands",
             // The-side "run" tier: thepiad spawns an added provider as a supervised child (SUP3/SUP4).
             "launch",
-            // Config (SPEC-0009 CFG4): thepiad is the config authority; atomic get/set/list/unset.
-            "config",
         ]
     );
 }
 
 #[tokio::test]
-async fn config_edge_round_trips_set_get_list_unset() {
-    // One request per connection (handle_conn is one-shot), so a small reconnect helper.
-    async fn req(path: &std::path::Path, msg: serde_json::Value) -> serde_json::Value {
+async fn config_builtin_round_trips_via_invoke_and_is_advertised() {
+    // `config` is a thepiad BUILT-IN command (SPEC-0009 CFG2/CFG4): not a bespoke control edge, but a
+    // command served through the same `invoke` path a provider command takes, with opaque-passthrough
+    // args `{"args":[action, key, value?]}`. One request per connection (handle_conn is one-shot).
+    async fn invoke(path: &std::path::Path, args: &[&str]) -> serde_json::Value {
+        let env = tractor::Envelope::request(
+            "config",
+            json!({ "args": args.iter().map(|s| s.to_string()).collect::<Vec<_>>() }),
+        );
+        let mut frame = serde_json::to_value(&env).expect("envelope");
+        frame["op"] = serde_json::Value::String("invoke".into());
         let mut c = Conn::connect(path).await.expect("connect");
-        c.send(&msg).await.expect("send");
+        c.send(&frame).await.expect("send");
         c.recv().await.expect("recv").expect("some response")
     }
 
-    let dir = std::env::temp_dir().join(format!("thepiad-cfg-edge-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("thepiad-cfg-builtin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = dir.join("config.toml");
     let srv = Server::start_with_config("config", cfg.clone()).await;
 
-    // set -> ok
-    let r = req(
-        &srv.path,
-        json!({"op":"config","action":"set","key":"track","value":"work"}),
-    )
-    .await;
-    assert_eq!(r.get("ok").and_then(|v| v.as_str()), Some("set"));
+    // thepiad advertises `config` as a command, so `the` surfaces it dynamically (and it vanishes when
+    // the daemon is down).
+    let mut cmds_conn = Conn::connect(&srv.path).await.expect("connect");
+    cmds_conn
+        .send(&json!({"op":"commands"}))
+        .await
+        .expect("commands");
+    let cmds = cmds_conn.recv().await.expect("recv").expect("response");
+    let advertised = cmds
+        .get("commands")
+        .and_then(|v| v.as_array())
+        .expect("commands array")
+        .iter()
+        .filter_map(|c| c.get("command").and_then(|v| v.as_str()))
+        .any(|c| c == "config");
+    assert!(advertised, "thepiad advertises the config command: {cmds}");
 
-    // get -> the value, and it is persisted to the file (atomic write)
-    let r = req(
-        &srv.path,
-        json!({"op":"config","action":"get","key":"track"}),
-    )
-    .await;
-    assert_eq!(r.get("value").and_then(|v| v.as_str()), Some("work"));
+    // set -> a confirmation payload, and it is persisted to the file (atomic write)
+    let r = invoke(&srv.path, &["set", "track", "work"]).await;
+    assert_eq!(
+        r.get("payload").and_then(|v| v.as_str()),
+        Some("set track = work")
+    );
     assert!(
         std::fs::read_to_string(&cfg)
             .unwrap()
@@ -238,34 +252,30 @@ async fn config_edge_round_trips_set_get_list_unset() {
         "set persisted to the file"
     );
 
-    // list -> both keys (dotted nests)
-    let _ = req(
-        &srv.path,
-        json!({"op":"config","action":"set","key":"mesh.host","value":"true"}),
-    )
-    .await;
-    let r = req(&srv.path, json!({"op":"config","action":"list"})).await;
-    let entries = r
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .expect("entries");
-    assert_eq!(entries.len(), 2, "track + mesh.host");
+    // get -> the value
+    let r = invoke(&srv.path, &["get", "track"]).await;
+    assert_eq!(r.get("payload").and_then(|v| v.as_str()), Some("work"));
 
-    // unset -> existed, then absent
-    let r = req(
-        &srv.path,
-        json!({"op":"config","action":"unset","key":"track"}),
-    )
-    .await;
-    assert_eq!(r.get("existed").and_then(|v| v.as_bool()), Some(true));
-    let r = req(
-        &srv.path,
-        json!({"op":"config","action":"get","key":"track"}),
-    )
-    .await;
+    // list -> both keys (dotted nests)
+    let _ = invoke(&srv.path, &["set", "mesh.host", "true"]).await;
+    let r = invoke(&srv.path, &["list"]).await;
+    let list = r.get("payload").and_then(|v| v.as_str()).expect("payload");
+    assert!(list.contains("track = work"), "list shows track: {list}");
     assert!(
-        r.get("value").map(|v| v.is_null()).unwrap_or(false),
-        "unset key reads back null"
+        list.contains("mesh.host = true"),
+        "list shows mesh.host: {list}"
+    );
+
+    // unset -> confirmation, then a later get is an error frame (missing key)
+    let r = invoke(&srv.path, &["unset", "track"]).await;
+    assert_eq!(
+        r.get("payload").and_then(|v| v.as_str()),
+        Some("removed track")
+    );
+    let r = invoke(&srv.path, &["get", "track"]).await;
+    assert!(
+        r.get("err").and_then(|v| v.as_str()).is_some(),
+        "a removed key reads back as an error frame: {r}"
     );
 
     srv.stop().await;
@@ -408,16 +418,30 @@ async fn invoke_with_no_provider_reports_it_without_hang() {
 async fn commands_edge_reflects_an_attached_provider() {
     let srv = Server::start("commands").await;
 
-    // No provider yet: the surface is empty (CAP5 — honest about what is attached).
-    let mut c = Conn::connect(&srv.path).await.expect("connect");
-    c.send(&json!({"op":"commands"})).await.expect("send");
-    let before = c.recv().await.expect("recv").expect("response");
-    assert_eq!(
-        before
-            .get("commands")
+    // Names on the commands surface right now (sorted). thepiad's own built-ins (e.g. `config`) are
+    // always present; external providers add to them.
+    async fn command_names(path: &std::path::Path) -> Vec<String> {
+        let mut c = Conn::connect(path).await.expect("connect");
+        c.send(&json!({"op":"commands"})).await.expect("send");
+        let resp = c.recv().await.expect("recv").expect("response");
+        resp.get("commands")
             .and_then(|v| v.as_array())
-            .map(Vec::len),
-        Some(0)
+            .expect("commands array")
+            .iter()
+            .filter_map(|c| c.get("command").and_then(|v| v.as_str()).map(String::from))
+            .collect()
+    }
+
+    // No external provider yet: the surface carries only thepiad's built-ins, never the provider
+    // command (CAP5 — honest about what is attached).
+    let before = command_names(&srv.path).await;
+    assert!(
+        before.contains(&"config".to_string()),
+        "built-in config is always advertised: {before:?}"
+    );
+    assert!(
+        !before.contains(&"chat".to_string()),
+        "no provider attached yet: {before:?}"
     );
 
     // A provider registers and holds its connection; the surface now lists it.
@@ -428,21 +452,14 @@ async fn commands_edge_reflects_an_attached_provider() {
         .expect("register");
     let _ack = provider.recv().await.expect("recv").expect("ack");
 
-    let mut c2 = Conn::connect(&srv.path).await.expect("connect");
-    c2.send(&json!({"op":"commands"})).await.expect("send");
-    let after = c2.recv().await.expect("recv").expect("response");
-    let cmds = after
-        .get("commands")
-        .and_then(|v| v.as_array())
-        .expect("commands array");
-    assert_eq!(cmds.len(), 1);
-    assert_eq!(
-        cmds[0].get("command").and_then(|v| v.as_str()),
-        Some("chat")
+    let after = command_names(&srv.path).await;
+    assert!(
+        after.contains(&"chat".to_string()),
+        "the attached provider's command now shows: {after:?}"
     );
-    assert_eq!(
-        cmds[0].get("about").and_then(|v| v.as_str()),
-        Some("ping-pong demo")
+    assert!(
+        after.contains(&"config".to_string()),
+        "the built-in is still advertised alongside the provider: {after:?}"
     );
 
     drop(provider);

@@ -199,9 +199,6 @@ impl EdgeRegistry {
         r.register(Box::new(InvokeEdge));
         r.register(Box::new(CommandsEdge));
         r.register(Box::new(LaunchEdge));
-        // Config (SPEC-0009 CFG4): thepiad is the config authority; this edge serializes get/set/list/
-        // unset through the owned `ConfigStore` so a write is atomic.
-        r.register(Box::new(ConfigEdge));
         r
     }
 
@@ -484,6 +481,11 @@ impl Edge for InvokeEdge {
             };
             let command = env.cap.clone();
 
+            // thepiad's own built-in commands (e.g. `config`) are served here, not routed to a provider.
+            if let Some(frame) = serve_builtin(ctx.core, &env).await {
+                return ctx.reply(&frame).await;
+            }
+
             // Ask the router to route it; its own reply port closing on timeout reclaims the parked
             // correlation entry (VERB7).
             let routed = ractor::call_t!(
@@ -518,16 +520,98 @@ impl Edge for CommandsEdge {
     }
     fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
         Box::pin(async move {
-            let list: Vec<Value> =
-                match ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
-                    Ok(pairs) => pairs
+            // thepiad's own built-in commands (served by the daemon itself, not an external provider),
+            // advertised so `the` surfaces them dynamically and they vanish when the daemon is down.
+            let mut list: Vec<Value> = BUILTIN_COMMANDS
+                .iter()
+                .map(|(command, about)| json!({ "command": command, "about": about }))
+                .collect();
+            if let Ok(pairs) = ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                list.extend(
+                    pairs
                         .into_iter()
-                        .map(|(command, about)| json!({ "command": command, "about": about }))
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
+                        .map(|(command, about)| json!({ "command": command, "about": about })),
+                );
+            }
             ctx.reply(&json!({ "commands": list })).await
         })
+    }
+}
+
+/// Commands thepiad serves itself (SPEC-0009 CFG2: `the`'s only native commands are proxy/use/doctor;
+/// the rest, incl. `config`, are daemon-provided and surfaced dynamically).
+const BUILTIN_COMMANDS: &[(&str, &str)] = &[(
+    "config",
+    "view and change thepia configuration (served by thepiad)",
+)];
+
+/// Serve a built-in command's `invoke` internally (not routed to an external provider). Returns the
+/// reply frame (a WIRE1 reply envelope, or an `{"err":...}` frame). `None` if `command` is not a
+/// built-in, so the caller routes it to the provider registry as usual.
+async fn serve_builtin(core: &Core, env: &Envelope) -> Option<Value> {
+    match env.cap.as_str() {
+        "config" => Some(config_builtin(core, env).await),
+        _ => None,
+    }
+}
+
+/// The `config` built-in (SPEC-0009 CFG4): thepiad is the config authority. Parses the opaque-passthrough
+/// args (`{"args": [action, key, value?]}`) and serves get/set/list/unset through the owned `ConfigStore`
+/// (one `Mutex`, single-writer → atomic). Replies with a string payload, or an `{"err":...}` frame.
+async fn config_builtin(core: &Core, env: &Envelope) -> Value {
+    let args: Vec<String> = env
+        .payload
+        .get("args")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let action = args.first().map(String::as_str).unwrap_or("");
+    let key = args.get(1).map(String::as_str).unwrap_or("");
+
+    let out: Result<String, String> = {
+        let store = core.config.lock().await;
+        match action {
+            "get" => match store.get(key) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(format!("`{key}` is not set")),
+                Err(e) => Err(e.to_string()),
+            },
+            "set" => {
+                let value = args.get(2).map(String::as_str).unwrap_or("");
+                match store.set(key, value) {
+                    Ok(()) => Ok(format!("set {key} = {value}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "list" => match store.list() {
+                Ok(entries) => Ok(entries
+                    .iter()
+                    .map(|(k, v)| format!("{k} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+                Err(e) => Err(e.to_string()),
+            },
+            "unset" => match store.unset(key) {
+                Ok(true) => Ok(format!("removed {key}")),
+                Ok(false) => Ok(format!("`{key}` was not set")),
+                Err(e) => Err(e.to_string()),
+            },
+            "" => Err("config: missing action (get/set/list/unset)".into()),
+            other => Err(format!("config: unknown action `{other}`")),
+        }
+    };
+    match out {
+        Ok(payload) => serde_json::to_value(Envelope::reply(
+            env.corr.unwrap_or(0),
+            "config",
+            Value::String(payload),
+        ))
+        .unwrap_or_else(|_| json!({ "err": "bad-envelope" })),
+        Err(e) => json!({ "err": e }),
     }
 }
 
@@ -582,56 +666,6 @@ impl Edge for LaunchEdge {
                         .await
                 }
             }
-        })
-    }
-}
-
-/// `config`: the thepiad-owned configuration surface (SPEC-0009 `CFG4`). The client sends
-/// `{op:"config", action:"get|set|list|unset", key, value}`; thepiad serializes the op through its
-/// `ConfigStore` (one `Mutex`, single-writer) so a `set`/`unset` is atomic and never tears the file.
-/// Daemon-mediated config lives here; the direct-read bootstrap (`track`) is the client's own concern.
-struct ConfigEdge;
-impl Edge for ConfigEdge {
-    fn op(&self) -> &'static str {
-        "config"
-    }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
-        Box::pin(async move {
-            let action = ctx.arg("action").to_string();
-            let key = ctx.arg("key").to_string();
-            let val = ctx.arg("value").to_string();
-            let store = ctx.core.config.clone();
-            // Build the reply while holding the lock (serializing writers), then drop it before the
-            // await on reply so the guard is never held across the socket write.
-            let reply = {
-                let guard = store.lock().await;
-                match action.as_str() {
-                    "get" => match guard.get(&key) {
-                        Ok(Some(v)) => json!({ "value": v }),
-                        Ok(None) => json!({ "value": Value::Null }),
-                        Err(e) => json!({ "err": e.to_string() }),
-                    },
-                    "set" => match guard.set(&key, &val) {
-                        Ok(()) => json!({ "ok": "set", "key": key, "value": val }),
-                        Err(e) => json!({ "err": e.to_string() }),
-                    },
-                    "unset" => match guard.unset(&key) {
-                        Ok(existed) => json!({ "ok": "unset", "key": key, "existed": existed }),
-                        Err(e) => json!({ "err": e.to_string() }),
-                    },
-                    "list" => match guard.list() {
-                        Ok(entries) => json!({
-                            "entries": entries
-                                .into_iter()
-                                .map(|(k, v)| json!({ "key": k, "value": v }))
-                                .collect::<Vec<_>>()
-                        }),
-                        Err(e) => json!({ "err": e.to_string() }),
-                    },
-                    other => json!({ "err": format!("unknown config action: {other}") }),
-                }
-            };
-            ctx.reply(&reply).await
         })
     }
 }
