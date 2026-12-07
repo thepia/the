@@ -138,10 +138,11 @@ impl Subject for VscodeExtension {
             }
         };
 
-        // 1b. Install the `the` CLI too. The editor runs `the proxy lsp` (ADR-0008), which resolves
-        // thepiad as its sibling, so a GUI VS Code with no shell PATH must find `the` at ~/.thepia/bin.
-        // The running executable IS a `the`-family binary (the/thepia/th), so install it as `the`.
-        let cli_note = install_cli(env);
+        // 1b. Install the `the`-family CLI too. The editor runs `the proxy lsp` (ADR-0008), which
+        // resolves thepiad as its sibling, so a GUI VS Code with no shell PATH must find it at
+        // ~/.thepia/bin. The running executable IS a `the`-family binary, and `the`/`th` re-exec into
+        // `thepia`, so install EVERY name — the canonical `thepia` + the aliases — coherently (INS7).
+        let cli_notes = install_cli(env);
 
         // 2. Record the enable in ~/.thepia/config.toml.
         env.set_enabled(self.id(), true).map_err(|e| {
@@ -154,7 +155,7 @@ impl Subject for VscodeExtension {
         })?;
 
         let mut outcome = SubjectOutcome::new().note(installed_note);
-        if let Some(note) = cli_note {
+        for note in cli_notes {
             outcome = outcome.note(note);
         }
 
@@ -292,23 +293,51 @@ fn unregister_service(_env: &UseEnv, outcome: SubjectOutcome) -> SubjectOutcome 
 /// so the editor, which runs `the proxy lsp` (ADR-0008), finds it without the shell PATH. Returns a
 /// note, or `None` when there is no known executable to install from (a test env) or it would install
 /// over itself.
-fn install_cli(env: &UseEnv) -> Option<Diagnostic> {
-    let exe = env.exe()?;
-    let dest = env.bin_dir().join("the");
-    if exe == dest.as_path() {
-        return None;
+/// Install the running `the`-family binary under **every name the product runs** (SPEC-0007 `INS7`):
+/// the canonical **re-exec target `thepia`** (version-aware, never downgrade) plus the `the` / `th`
+/// aliases that re-exec into it (refreshed to mirror it exactly). This is the fix for the stale-re-exec
+/// bug: installing only `the` left `the proxy lsp` re-exec'ing into a stale `thepia` (a symlink to an
+/// old `.app`), which hung the LSP. Returns a note per name acted on (or a warning on failure).
+fn install_cli(env: &UseEnv) -> Vec<Diagnostic> {
+    let Some(exe) = env.exe() else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    let canonical = env.bin_dir().join("thepia");
+
+    // 1. The canonical re-exec target, version-aware. (Skip if we are already running it.)
+    if exe != canonical.as_path() {
+        match install::ensure(exe, &canonical) {
+            Ok(_) => notes.push(Diagnostic::note(
+                "vsc-cli",
+                format!("installed `thepia` to {}", canonical.display()),
+            )),
+            Err(e) => {
+                notes.push(
+                    Diagnostic::warning("vsc-cli", "could not install `thepia`")
+                        .cause(e.to_string())
+                        .help("the editor runs `the proxy lsp`, which re-execs `thepia`; ensure it is fresh in ~/.thepia/bin"),
+                );
+                return notes; // no canonical to mirror the aliases from
+            }
+        }
     }
-    match install::ensure(exe, &dest) {
-        Ok(_) => Some(Diagnostic::note(
-            "vsc-cli",
-            format!("installed the `the` CLI to {}", dest.display()),
-        )),
-        Err(e) => Some(
-            Diagnostic::warning("vsc-cli", "could not install the `the` CLI")
-                .cause(e.to_string())
-                .help("the editor runs `the proxy lsp`; ensure `the` is on PATH"),
-        ),
+
+    // 2. The `the` / `th` aliases only re-exec into `thepia`; refresh them to mirror the canonical
+    //    exactly so a stale alias can never shadow the update (coherent variant set, INS7).
+    for alias in ["the", "th"] {
+        let dest = env.bin_dir().join(alias);
+        if dest == canonical || exe == dest.as_path() {
+            continue;
+        }
+        if let Err(e) = install::mirror(&canonical, &dest) {
+            notes.push(
+                Diagnostic::warning("vsc-cli", format!("could not refresh the `{alias}` alias"))
+                    .cause(e.to_string()),
+            );
+        }
     }
+    notes
 }
 
 /// Detect the Thepia VS Code extension via the `code` CLI (`code --list-extensions --show-versions`).
@@ -378,20 +407,34 @@ mod tests {
     fn activate_installs_backing_and_enables_then_deactivate_keeps_binary() {
         let home = temp_home("activate");
 
-        // A fake versioned `thepiad` beside a fake `thepia` exe, so locate_source finds a sibling.
+        // A fake versioned `thepiad` beside a real fake `thepia` exe (the running CLI), so locate_source
+        // finds the daemon sibling and install_cli has a real binary to install the variant set from.
         use std::os::unix::fs::PermissionsExt;
         let fake_bin = home.join("dist");
         std::fs::create_dir_all(&fake_bin).unwrap();
         let fake_thepiad = fake_bin.join("thepiad");
         std::fs::write(&fake_thepiad, b"#!/bin/sh\necho \"thepiad 0.4.0\"\n").unwrap();
         std::fs::set_permissions(&fake_thepiad, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let env = UseEnv::at(&home).with_exe(fake_bin.join("thepia"));
+        let fake_the = fake_bin.join("thepia");
+        std::fs::write(&fake_the, b"#!/bin/sh\necho \"thepia 0.4.0\"\n").unwrap();
+        std::fs::set_permissions(&fake_the, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = UseEnv::at(&home).with_exe(&fake_the);
 
         let out = VscodeExtension.activate(&env).unwrap();
         assert!(VscodeExtension::dest(&env).is_file(), "backing installed");
         assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
         assert!(out.notes.iter().any(|n| n.code == "vsc-installed"));
         assert!(out.notes.iter().any(|n| n.code == "vsc-editor"));
+
+        // INS7 regression: the whole variant set is installed — the canonical re-exec target `thepia`
+        // AND the `the`/`th` aliases — not just `the`. (The bug: only `the` was installed, so
+        // `the proxy lsp` re-exec'd into a stale `thepia`.)
+        for name in ["thepia", "the", "th", "thepiad"] {
+            assert!(
+                env.bin_dir().join(name).is_file(),
+                "`{name}` installed into ~/.thepia/bin"
+            );
+        }
 
         // Idempotent: re-activate keeps the equal-version binary, stays enabled.
         let out2 = VscodeExtension.activate(&env).unwrap();
@@ -407,6 +450,56 @@ mod tests {
         assert!(env.enabled_subjects().is_empty());
         assert!(VscodeExtension::dest(&env).is_file(), "binary kept");
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Regression for the exact 2026-12-07 incident: a **stale `thepia` symlink into an old `.app`**
+    /// already in `~/.thepia/bin` MUST be replaced by activate with the fresh binary (never written
+    /// through to the old bundle), so `the proxy lsp`'s re-exec lands on current code (SPEC-0007 INS7).
+    #[test]
+    fn activate_replaces_a_stale_thepia_symlink_into_an_old_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("stale-symlink");
+        let dist = home.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        for (name, body) in [
+            ("thepiad", "#!/bin/sh\necho \"thepiad 0.6.0\"\n"),
+            ("thepia", "#!/bin/sh\necho \"thepia 0.6.0\"\n"),
+        ] {
+            let p = dist.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = UseEnv::at(&home).with_exe(dist.join("thepia"));
+
+        // Pre-seed a STALE `thepia` as a symlink into a fake old "app binary" (0.2.0).
+        let bin = env.bin_dir();
+        std::fs::create_dir_all(&bin).unwrap();
+        let old_app = home.join("OldApp.bin");
+        std::fs::write(&old_app, b"#!/bin/sh\necho \"thepia 0.2.0\"\n").unwrap();
+        std::fs::set_permissions(&old_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&old_app, bin.join("thepia")).unwrap();
+
+        VscodeExtension.activate(&env).unwrap();
+
+        let installed = bin.join("thepia");
+        assert!(
+            !std::fs::symlink_metadata(&installed)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the stale `thepia` symlink was replaced by a real file"
+        );
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            std::fs::read(dist.join("thepia")).unwrap(),
+            "`thepia` is now the fresh 0.6.0 binary"
+        );
+        assert_eq!(
+            std::fs::read(&old_app).unwrap(),
+            b"#!/bin/sh\necho \"thepia 0.2.0\"\n",
+            "the old app binary was NOT written through the symlink"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
