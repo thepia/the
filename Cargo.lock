@@ -1035,7 +1035,6 @@ name = "thepiad-client"
 version = "0.6.0"
 dependencies = [
  "serde_json",
- "toml_edit",
  "tractor",
 ]
 

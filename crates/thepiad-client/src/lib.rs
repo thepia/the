@@ -120,57 +120,33 @@ fn send_frame(frame: &Value) -> io::Result<Value> {
     Ok(serde_json::from_slice(&buf)?)
 }
 
-/// The config client (SPEC-0009 `CFG4`): `the config get|set|list|unset` routes here. Writes go to the
-/// daemon (thepiad, the atomic single-writer); reads prefer the daemon but **fall back to a direct read
-/// of the plain config file when the daemon is down** (CFG4), so `get`/`list` work offline. The daemon
-/// owns durable mutation; this is the consumer side.
+/// The config client (SPEC-0009 `CFG4`): `the config get|set|list|unset` routes here. Config is owned
+/// and served by the daemon (thepiad, the atomic single-writer), so **every** op requires the daemon —
+/// there is no direct-file path on the client side. A down daemon is a clean error, never a silent
+/// local read or write. This is the consumer side; the authority is `the-config` in the daemon.
 pub mod config {
     use std::io;
-    use std::path::PathBuf;
 
     use serde_json::{Value, json};
 
-    /// The plain config file the direct-read fallback consults: `$THEPIA_CONFIG_FILE`, else
-    /// `~/.thepia/config.toml` (SPEC-0009 `CFG1`). The daemon's `the-config` store uses the same path.
-    pub fn config_path() -> PathBuf {
-        if let Some(p) = std::env::var_os("THEPIA_CONFIG_FILE") {
-            return PathBuf::from(p);
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        home.join(".thepia").join("config.toml")
-    }
-
-    /// Get a dotted `key`. Asks the daemon; if the daemon is unreachable, reads the file directly (CFG4).
+    /// Get a dotted `key` from the daemon.
     pub fn get(key: &str) -> io::Result<Option<String>> {
-        match super::request("config", json!({ "action": "get", "key": key })) {
-            Ok(reply) => {
-                check_err(&reply)?;
-                Ok(reply
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .map(String::from))
-            }
-            Err(e) if is_no_daemon(&e) => Ok(direct_get(key)),
-            Err(e) => Err(e),
-        }
+        let reply = super::request("config", json!({ "action": "get", "key": key }))?;
+        check_err(&reply)?;
+        Ok(reply
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(String::from))
     }
 
-    /// List all `(key, value)` leaves. Daemon first, direct-read fallback when it is down (CFG4).
+    /// List all `(key, value)` leaves from the daemon.
     pub fn list() -> io::Result<Vec<(String, String)>> {
-        match super::request("config", json!({ "action": "list" })) {
-            Ok(reply) => {
-                check_err(&reply)?;
-                Ok(parse_entries(&reply))
-            }
-            Err(e) if is_no_daemon(&e) => Ok(direct_list()),
-            Err(e) => Err(e),
-        }
+        let reply = super::request("config", json!({ "action": "list" }))?;
+        check_err(&reply)?;
+        Ok(parse_entries(&reply))
     }
 
-    /// Set a dotted `key` to `value`. **Requires the daemon** (atomic single-writer, CFG4): a down
-    /// daemon is a hard error, never a direct write (that would defeat the atomicity guarantee).
+    /// Set a dotted `key` to `value` through the daemon (atomic single-writer, CFG4).
     pub fn set(key: &str, value: &str) -> io::Result<()> {
         let reply = super::request(
             "config",
@@ -179,7 +155,7 @@ pub mod config {
         check_err(&reply)
     }
 
-    /// Unset a dotted `key`; returns whether it existed. Requires the daemon (as [`set`]).
+    /// Unset a dotted `key` through the daemon; returns whether it existed.
     pub fn unset(key: &str) -> io::Result<bool> {
         let reply = super::request("config", json!({ "action": "unset", "key": key }))?;
         check_err(&reply)?;
@@ -187,13 +163,6 @@ pub mod config {
             .get("existed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false))
-    }
-
-    fn is_no_daemon(e: &io::Error) -> bool {
-        matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-        )
     }
 
     fn check_err(reply: &Value) -> io::Result<()> {
@@ -223,57 +192,6 @@ pub mod config {
             .unwrap_or_default()
     }
 
-    // --- direct-read fallback (read-only; the daemon-side writer is `the-config::ConfigStore`) ---
-
-    fn load_doc() -> Option<toml_edit::DocumentMut> {
-        let text = std::fs::read_to_string(config_path()).ok()?;
-        text.parse::<toml_edit::DocumentMut>().ok()
-    }
-
-    fn direct_get(key: &str) -> Option<String> {
-        let doc = load_doc()?;
-        let segs: Vec<&str> = key.split('.').collect();
-        let (leaf, parents) = segs.split_last()?;
-        let mut tbl = doc.as_table();
-        for &seg in parents {
-            tbl = tbl.get(seg)?.as_table()?;
-        }
-        item_to_string(tbl.get(leaf)?)
-    }
-
-    fn direct_list() -> Vec<(String, String)> {
-        let Some(doc) = load_doc() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        flatten(doc.as_table(), "", &mut out);
-        out.sort();
-        out
-    }
-
-    fn item_to_string(item: &toml_edit::Item) -> Option<String> {
-        let v = item.as_value()?;
-        Some(match v {
-            toml_edit::Value::String(s) => s.value().clone(),
-            other => other.to_string().trim().to_string(),
-        })
-    }
-
-    fn flatten(tbl: &toml_edit::Table, prefix: &str, out: &mut Vec<(String, String)>) {
-        for (k, item) in tbl.iter() {
-            let key = if prefix.is_empty() {
-                k.to_string()
-            } else {
-                format!("{prefix}.{k}")
-            };
-            if let Some(t) = item.as_table() {
-                flatten(t, &key, out);
-            } else if let Some(s) = item_to_string(item) {
-                out.push((key, s));
-            }
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -297,27 +215,6 @@ pub mod config {
         fn check_err_maps_an_err_frame_to_an_error() {
             assert!(check_err(&json!({ "err": "boom" })).is_err());
             assert!(check_err(&json!({ "value": "ok" })).is_ok());
-        }
-
-        #[test]
-        fn direct_read_parses_dotted_keys_and_lists() {
-            // Point the fallback at a temp file (no daemon involved).
-            let path = std::env::temp_dir().join(format!("tpc-cfg-{}.toml", std::process::id()));
-            std::fs::write(&path, "track = \"work\"\n[mesh]\nhost = true\n").unwrap();
-            // SAFETY: single-threaded test; set + restore the override around the read.
-            unsafe { std::env::set_var("THEPIA_CONFIG_FILE", &path) };
-            assert_eq!(direct_get("track"), Some("work".to_string()));
-            assert_eq!(direct_get("mesh.host"), Some("true".to_string()));
-            assert_eq!(direct_get("missing"), None);
-            assert_eq!(
-                direct_list(),
-                vec![
-                    ("mesh.host".to_string(), "true".to_string()),
-                    ("track".to_string(), "work".to_string()),
-                ]
-            );
-            unsafe { std::env::remove_var("THEPIA_CONFIG_FILE") };
-            let _ = std::fs::remove_file(&path);
         }
     }
 }

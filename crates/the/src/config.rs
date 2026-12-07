@@ -96,12 +96,12 @@ impl Target for Config {
                         format!("`{key}` is not set"),
                     )
                     .exit(Exit::NotFound)),
-                    Err(e) => Err(read_error(e)),
+                    Err(e) => Err(daemon_error(e)),
                 }
             }
             Some(("list", _)) => match thepiad_client::config::list() {
                 Ok(entries) => Ok(Box::new(ConfigResults::List(entries))),
-                Err(e) => Err(read_error(e)),
+                Err(e) => Err(daemon_error(e)),
             },
             Some(("set", m)) => {
                 let key = m.get_one::<String>("key").expect("required");
@@ -110,7 +110,7 @@ impl Target for Config {
                     Ok(()) => Ok(Box::new(ConfigResults::note(format!(
                         "set {key} = {value}"
                     )))),
-                    Err(e) => Err(write_error(e)),
+                    Err(e) => Err(daemon_error(e)),
                 }
             }
             Some(("unset", m)) => {
@@ -120,7 +120,7 @@ impl Target for Config {
                     Ok(false) => Ok(Box::new(ConfigResults::note(format!(
                         "`{key}` was not set"
                     )))),
-                    Err(e) => Err(write_error(e)),
+                    Err(e) => Err(daemon_error(e)),
                 }
             }
             // `subcommand_required` makes clap reject a bare `config` before here.
@@ -129,25 +129,20 @@ impl Target for Config {
     }
 }
 
-/// A down daemon on a **write** is a clean call-to-action (writes must go through thepiad for
-/// atomicity, CFG4); any other error renders plainly.
-fn write_error(e: io::Error) -> Diagnostic {
+/// Config is served by the daemon (SPEC-0009 CFG4), so a down daemon is a clean call-to-action for any
+/// op; any other error renders plainly.
+fn daemon_error(e: io::Error) -> Diagnostic {
     if matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
     ) {
         Diagnostic::error("config-no-daemon", "thepiad is not running")
-            .cause("config writes go through thepiad so they are atomic (SPEC-0009 CFG4)")
+            .cause("config is served by thepiad (SPEC-0009 CFG4)")
             .help("start it: `the doctor daemon start`")
             .exit(Exit::NotFound)
     } else {
-        Diagnostic::error("config-error", "could not update configuration").cause(e.to_string())
+        Diagnostic::error("config-error", "config operation failed").cause(e.to_string())
     }
-}
-
-/// A read error (the daemon returned an `err` frame; a down daemon already fell back to the file).
-fn read_error(e: io::Error) -> Diagnostic {
-    Diagnostic::error("config-error", "could not read configuration").cause(e.to_string())
 }
 
 /// The config command's result. A read carries stdout data; a mutation carries only a stderr note.
