@@ -79,6 +79,17 @@ test:
     . scripts/sccache-env.sh
     cargo test --workspace
 
+# End-to-end provider test (opt-in; `#[ignore]`d out of the default gate). Builds `chatd` WITH its
+# `daemon` feature so its embedded manifest is present, then runs the one `cli_provider` e2e that spawns
+# a real hub + provider and asserts the `the use` catalog and `the <cmd>` surfacing agree. Heavy and
+# environment-sensitive (a stripped/feature-less chatd has no manifest), so it is not in `just test`.
+test-provider:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build -p chatd --bin chatd --features daemon
+    cargo test -p thepia --test cli_provider -- --ignored --nocapture
+
 # tractor's daemon-side runtime tests (the router actor + capability-actor contract, SPEC-0009 IMPL3).
 # They live behind the `runtime` feature, which a default `--workspace` run does NOT enable, so they
 # would otherwise never run in the gate. (The hub half is also covered end-to-end by thepiad's socket
