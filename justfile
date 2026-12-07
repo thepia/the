@@ -223,6 +223,24 @@ daemon-dev:
     # A dev `the` dials the dev socket; restart spawns the sibling dev thepiad there (SUP: graceful).
     target/debug/the doctor daemon restart
 
+# OpenSSF Scorecard (ossf/scorecard) on demand — the same supply-chain / security posture the hosted
+# securityscorecards.dev badge reports (and .github/workflows/scorecard.yml runs in CI), run locally.
+# Needs the CLI: `brew install scorecard`. The full scan is API-backed (branch protection, code review,
+# signed releases, …) so it needs a token; `just openssf local` runs only the file-based checks offline.
+#   just openssf          # full remote-backed scan of github.com/thepia/the (needs a token)
+#   just openssf local    # offline subset (Binary-Artifacts, Token-Permissions, Pinned-Deps, Dangerous-Workflow)
+openssf mode="remote":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v scorecard >/dev/null || { echo "scorecard not found — install it with: brew install scorecard" >&2; exit 127; }
+    if [ "{{mode}}" = "local" ]; then
+        scorecard --local . --show-details
+    else
+        export GITHUB_AUTH_TOKEN="${GITHUB_AUTH_TOKEN:-$(gh auth token 2>/dev/null || true)}"
+        [ -n "${GITHUB_AUTH_TOKEN}" ] || { echo "no token — set GITHUB_AUTH_TOKEN or run 'gh auth login' (the API-backed checks need one); or use 'just openssf local'" >&2; exit 1; }
+        scorecard --repo=github.com/thepia/the --show-details
+    fi
+
 # Use the repo's git hooks (.githooks/).
 install-hooks:
     git config core.hooksPath .githooks
