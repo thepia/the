@@ -38,8 +38,19 @@ let log: vscode.LogOutputChannel | undefined;
 
 // Server lifecycle as the extension sees it, kept distinct from the findings state so the status bar can
 // reflect both ("running, 3 issues" vs "failed to start").
-type ServerState = "idle" | "starting" | "running" | "error";
+// `scanning` is the honest UNKNOWN state: the server is up but has not yet published findings, so we do
+// NOT yet have a verdict (showing a `check` then would assert "all clear" before we know — PRX, the
+// reported icon bug). It resolves to the findings-based display once diagnostics arrive (or a short settle
+// for a genuinely clean workspace).
+type ServerState = "idle" | "starting" | "scanning" | "running" | "error";
 let serverState: ServerState = "idle";
+// Fallback: flip `scanning` -> `running` if no diagnostics arrive shortly (empty/clean workspace).
+let scanSettle: NodeJS.Timeout | undefined;
+// Set while WE stop/restart the client, so an unexpected Stopped (a real crash) is told apart from one
+// we initiated and only the real crash surfaces the actionable warning (PRX4).
+let intentionalStop = false;
+// The resolved server command path, remembered so a start-failure warning can name it.
+let resolvedCommand = "the";
 
 // Resolve the server command (the `the` CLI; the editor runs `the proxy lsp`). The extension ships a
 // BUNDLED `the` + `thepiad` under `bin/` so it is self-contained and immune to PATH gaps and to the
@@ -134,7 +145,7 @@ function buildTooltip(f: Findings): vscode.MarkdownString {
 
   if (serverState === "error") {
     md.appendMarkdown("$(circle-slash) **Thepia** — the language server failed to start.\n\n");
-    md.appendMarkdown("Set `thepia.lsp.serverPath`, or run `thepia use +language-server`.\n\n");
+    md.appendMarkdown("Set `thepia.lsp.serverPath`, or run `thepia use +vscode`.\n\n");
   } else if (serverState === "starting") {
     md.appendMarkdown("$(loading~spin) **Thepia** — the language server is starting…\n\n");
   } else if (serverState === "idle") {
@@ -212,6 +223,10 @@ function updateStatusBar(): void {
   } else if (serverState === "starting") {
     status.text = "$(loading~spin) Thepia";
     status.backgroundColor = undefined;
+  } else if (serverState === "scanning") {
+    // Unknown-yet: up but no verdict in. A distinct spinner, never a `check`/`warning`.
+    status.text = "$(sync~spin) Thepia";
+    status.backgroundColor = undefined;
   } else if (serverState === "error") {
     status.text = "$(circle-slash) Thepia";
     status.backgroundColor = errBg;
@@ -254,6 +269,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     context,
     vscode.workspace.getConfiguration("thepia.lsp").get<string>("serverPath", "the"),
   );
+  resolvedCommand = command;
 
   ensureStatusBar(context);
   serverState = "starting";
@@ -263,16 +279,33 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   client = makeClient(command);
   client.onDidChangeState((e) => {
     if (e.newState === State.Running) {
-      serverState = "running";
+      // Up, but findings are not in yet -> the honest `scanning` (unknown) state, not a premature verdict.
+      serverState = "scanning";
       const info = client?.initializeResult?.serverInfo;
       log?.info(`Language server ready${info ? `: ${info.name} ${info.version ?? ""}`.trimEnd() : ""}.`);
       const f = collectFindings();
       log?.info(`Workspace findings: ${f.errors + f.warnings + f.infos === 0 ? "none" : summaryLine(f)} (${f.files} file${f.files === 1 ? "" : "s"}).`);
+      // Resolve to the verdict once diagnostics arrive (onDidChangeDiagnostics), or after a short settle
+      // so a genuinely clean/empty workspace stops spinning and shows `check`.
+      if (scanSettle) clearTimeout(scanSettle);
+      scanSettle = setTimeout(() => {
+        if (serverState === "scanning") {
+          serverState = "running";
+          updateStatusBar();
+        }
+      }, 1500);
     } else if (e.newState === State.Starting) {
       serverState = "starting";
     } else {
       serverState = "error";
-      log?.warn("Language server stopped.");
+      if (intentionalStop) {
+        log?.info("Language server stopped (restart requested).");
+      } else {
+        // An UNEXPECTED stop (the crash-loop that VS Code eventually gives up on) gets an actionable
+        // warning naming the most common cause — a stale/mismatched installed binary (PRX4).
+        log?.warn("Language server stopped unexpectedly.");
+        warnStartFailure(resolvedCommand, "the language server stopped unexpectedly (it may be crash-looping)");
+      }
     }
     updateStatusBar();
   });
@@ -282,12 +315,50 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
   } catch (err) {
     serverState = "error";
     updateStatusBar();
-    log?.error(`Could not start the language server (\`${command} proxy lsp\`): ${err}`);
-    vscode.window.showErrorMessage(
-      `Thepia Personal Flows: could not start the language server (\`${command} proxy lsp\`). ` +
-        `Set \`thepia.lsp.serverPath\` to your \`the\` binary, or run \`thepia use +language-server\`. (${err})`,
-    );
+    warnStartFailure(command, `could not start the language server (${err})`);
   }
+}
+
+// An actionable start-failure / crash diagnostic (PRX4): name the most common cause — a stale or
+// mismatched installed binary — and the fix (reinstall + reload), with the resolved command in the log,
+// rather than leaning on VS Code's generic "server crashed N times" notice.
+function warnStartFailure(command: string, reason: string): void {
+  log?.error(`${reason}. Resolved server command: \`${command} proxy lsp\`.`);
+  void vscode.window
+    .showErrorMessage(
+      `Thepia Personal Flows: ${reason}. This is most often a stale or mismatched installed binary — ` +
+        `reinstall with \`thepia use +vscode\`, then reload the window. Server: \`${command}\`.`,
+      "Show Output",
+    )
+    .then((sel) => {
+      if (sel === "Show Output") log?.show();
+    });
+}
+
+// Rebuild the client from scratch (PRX5). Recovers even from the terminal `startFailed` state, where
+// `client.restart()`/`stop()` throw ("Client is not running and can't be stopped. … state is:
+// startFailed") and leave the indicator stuck — so recovery never needs a window reload. Dispose the
+// dead client and construct a NEW one.
+async function restartClient(context: vscode.ExtensionContext): Promise<void> {
+  intentionalStop = true;
+  if (client) {
+    try {
+      await client.stop();
+    } catch {
+      /* may be in a startFailed/stopped state; ignore and rebuild */
+    }
+    try {
+      await client.dispose();
+    } catch {
+      /* dispose is best-effort */
+    }
+  }
+  client = undefined;
+  started = false;
+  serverState = "idle";
+  updateStatusBar();
+  intentionalStop = false;
+  await startClient(context);
 }
 
 // Re-lint the whole workspace (req 4). Today this re-runs the server's whole-configuration discovery by
@@ -295,19 +366,23 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
 // A lighter server-side `$/thepia/relint` request is the planned optimisation (see WORK-0051 / the
 // re-lint-triggering plan); the extension only asks, it never lints.
 async function relint(context: vscode.ExtensionContext): Promise<void> {
-  if (!started || !client) {
-    await startClient(context);
+  // No live client, or it died (`error`): build a fresh one rather than restart a dead object (PRX5).
+  if (!started || !client || serverState === "error") {
+    await restartClient(context);
     return;
   }
-  serverState = "starting";
+  serverState = "scanning";
   updateStatusBar();
   log?.info("Re-linting the workspace (restarting the server to re-run whole-config discovery).");
+  intentionalStop = true;
   try {
     await client.restart();
   } catch (err) {
-    serverState = "error";
-    updateStatusBar();
-    vscode.window.showErrorMessage(`Thepia Personal Flows: re-lint failed. (${err})`);
+    // The client was in a terminal state after all — recreate it (never leave the indicator stuck).
+    log?.warn(`restart() failed (${err}); recreating the language client.`);
+    await restartClient(context);
+  } finally {
+    intentionalStop = false;
   }
 }
 
@@ -377,6 +452,8 @@ export function activate(context: vscode.ExtensionContext): void {
   let pending: NodeJS.Timeout | undefined;
   context.subscriptions.push(
     vscode.languages.onDidChangeDiagnostics(() => {
+      // First findings in -> the unknown `scanning` state resolves to the real verdict.
+      if (serverState === "scanning") serverState = "running";
       if (pending) clearTimeout(pending);
       pending = setTimeout(() => updateStatusBar(), 200);
     }),

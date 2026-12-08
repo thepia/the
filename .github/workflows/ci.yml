@@ -47,6 +47,28 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # tractor's daemon-side runtime (the router actor + capability-actor contract, SPEC-0009 IMPL3)
+      # lives behind the `runtime` feature, which `--workspace` does not enable; lint + test it too.
+      - run: cargo clippy -p tractor --features runtime --all-targets -- -D warnings
+      - run: cargo test -p tractor --features runtime
+      # The `sniff` feature (static manifest sniffer, CAP3). This matrix runs ubuntu + macOS, so this
+      # step proves the embed-macro + sniff on real ELF *and* real Mach-O (the cross-OS validation).
+      - run: cargo clippy -p tractor --features sniff --all-targets -- -D warnings
+      - run: cargo test -p tractor --features sniff
+      # The static gate (channel discipline + crate-boundary layering + unused deps). These live in
+      # `just gate` and were CI-absent, so a kept spike once landed with a check silently red. Run them
+      # here so a red check blocks the PR, not just a local `just gate` nobody re-ran.
+      - run: ./scripts/check-command-channels.sh
+      - run: ./scripts/check-crate-boundaries.sh
+      # Feature-gated test modules must have a --features run, or they silently never run (the
+      # kept-spike lesson). uv provides the pinned Python (python-uv-shebang rule).
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: ./scripts/check-feature-test-coverage.py
+      - name: Unused dependencies (cargo-machete)
+        run: |
+          # Pin to the 0.10.x line validated locally so CI and `just gate` agree on the findings.
+          cargo install cargo-machete --locked --version ^0.10
+          cargo machete
 
   audit:
     name: Supply-chain audit (cargo-deny)

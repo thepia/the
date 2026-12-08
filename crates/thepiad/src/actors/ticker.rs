@@ -1,6 +1,6 @@
 //! `ticker` — the pub/sub stream source. Holds a [`ractor::OutputPort`]; subscribers register an
 //! actor + a converter, and `Emit` fans a notification to every subscriber. This is the core proof of
-//! the **stream** verb (the `tail` edge and AHP/MCP/LSP notification streams all attach here).
+//! the **stream** verb (the `tail` op and AHP/MCP/LSP notification streams all attach here).
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ pub struct TickerState {
 pub enum TickerMsg {
     /// Hand back the output port so a caller can subscribe its own actor to the stream.
     GetPort(RpcReplyPort<Arc<OutputPort<String>>>),
-    /// Subscribe an mpsc channel to the stream (used by the socket `tail` edge). The channel is
+    /// Subscribe an mpsc channel to the stream (used by the socket `tail` op). The channel is
     /// bounded, so a slow consumer sheds notes rather than growing memory unbounded.
     SubscribeChannel(mpsc::Sender<String>),
     /// Fan a notification to every subscriber; the reply fires once the value has been published to

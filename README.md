@@ -19,6 +19,7 @@ The release package is **`thepia`**, which installs the **`the`** CLI command (a
 - **`the skills`** - Inspect, validate, and refine agent skills across Claude Code, Gemini CLI, OpenCode, and Goose. See [docs/skills.md](docs/skills.md).
 - **`the agents`** - Find, inspect, and lint subagent definitions each assistant can load (runtime, model, tools, delegation quality, security). See [docs/agents.md](docs/agents.md).
 - **`the doctor`** - Diagnose thepia: the CLI version and the `thepiad` daemon's health. See [docs/doctor.md](docs/doctor.md).
+- **`the use`** - Install and enable Thepia features (editor extensions, plugins, provider daemons) and list their state. See [docs/use.md](docs/use.md).
 
 Run `the --help` or `the <subcommand> --help` for usage details.
 
@@ -33,20 +34,25 @@ A skill that is wrong does not error loudly; it is silently ignored, mis-routed,
 - **Stays portable and self-contained.** Links, assets, and paths are checked so a skill resolves on a teammate's machine, not just where it was written.
 - **Clear, fixable diagnostics.** Every finding states what is wrong, why it matters, and the exact fix, with no opaque letter grade.
 
-## Install
+## Using
 
-With Nix:
+Thepia can be installed as an extension for
 
-```sh
-nix run github:Thepia/thepia -- --help          # try it
-nix profile install github:Thepia/thepia        # install
-```
+- [VS Code](docs/use.md)
 
-With Cargo (Rust 1.88 or newer):
+Run it in a terminal
 
-```sh
-cargo install --git https://github.com/Thepia/the thepia
-```
+- `uvx thepia <subcommand>`
+- `npx thepia <subcommand>`
+- `nix run github:Thepia/thepia -- --help`
+
+Install it in a terminal
+
+- `npm install -g thepia@latest`
+- `uv tool install thepia`
+- `nix profile install github:Thepia/thepia`
+- `curl --proto '=https' --tlsv1.2 -fsSL https://cdn.thepia.com/cli/install.sh | sh`
+- `cargo install --git https://github.com/Thepia/the thepia`
 
 From a GitHub release tarball (no package manager): download the bundle for your OS/CPU from the
 [releases page](https://github.com/Thepia/the/releases), then run the bundled `install.sh`. It installs
@@ -56,12 +62,6 @@ directory is writable, falling back to a one-line PATH instruction otherwise (no
 ```sh
 tar xzf thepia-v*-*.tar.gz && ./thepia-v*-*/install.sh
 ```
-
-## Development
-
-See [docs/DEVELOP.md](docs/DEVELOP.md) for architecture, design principles, and packaging details.
-
-`nix develop` (or rustup, which reads `rust-toolchain.toml`) gives the pinned toolchain. Common tasks are `just` recipes: `just test`, `just clippy`, `just gate` (everything CI runs on Rust), and `just nix-check`. `just install-hooks` enables the pre-commit gate.
 
 ## License
 

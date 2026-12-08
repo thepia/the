@@ -1,0 +1,36 @@
+# chatd — the hello-world provider-daemon demo (WORK-0070 / SPEC-0009 CAP3/VERB6/IMPL3). NOT a product
+# command: it exists to prove, in reality, that a daemon can connect to thepiad, register a command,
+# and answer invokes the hub routes to it, and to be copied when a real provider is built. Deliberately
+# tiny: a `Capability` plus one `tractor::run_provider` call, with ZERO infra of its own (socket
+# discovery, framing, correlation, the capability actor, reconnect, and shutdown all live in tractor).
+# Dev-only: the daemon bin needs `--features daemon` and is never shipped in a release.
+[package]
+name = "chatd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "chatd"
+path = "src/lib.rs"
+
+# The demo daemon. Only built with `--features daemon` (dev), so `cargo build --workspace` does not
+# compile it or pull tokio/ractor into a normal build.
+[[bin]]
+name = "chatd"
+path = "src/bin/chatd.rs"
+required-features = ["daemon"]
+
+[dependencies]
+# tractor (Thepia Routing Actor): the daemon bin uses its `runtime` layer (run_provider / the
+# capability-actor contract + manifest embed), enabled by `daemon`.
+tractor = { path = "../tractor", version = "0.6.0" }
+serde_json = { workspace = true }
+
+[features]
+# The demo daemon (`chatd`): implements `tractor::Capability` and calls `tractor::run_provider`. Enables
+# tractor's daemon-side `runtime` layer (which brings tokio + ractor transitively). Dev-only.
+daemon = ["tractor/runtime"]

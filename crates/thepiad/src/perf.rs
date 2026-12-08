@@ -1,6 +1,6 @@
 //! Performance harness (WORK-0047), behind the `conformance` dev feature. Measures the two latencies
 //! the spike needs real numbers for: the **in-process actor-call overhead** (routing a request through
-//! the ractor layer) and the **control-socket ping round-trip** (the full edge path:
+//! the ractor layer) and the **control-socket ping round-trip** (the full op path:
 //! connect + frame + route + reply). Run with `just perf`. Prints p50/p99/max; not a pass/fail gate.
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use tokio::sync::watch;
 
 use crate::actors::echo::{Echo, EchoMsg};
 use crate::actors::ticker::Ticker;
-use crate::socket::{self, Conn, Core, EdgeRegistry};
+use crate::socket::{self, Conn, Core, OpRegistry};
 
 fn pct(sorted: &[u128], p: f64) -> u128 {
     if sorted.is_empty() {
@@ -45,14 +45,14 @@ pub async fn run() {
     );
     echo.stop(None);
 
-    // 2) Control-socket ping round-trip (connect + send + recv through the edge registry).
+    // 2) Control-socket ping round-trip (connect + send + recv through the op registry).
     let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
     let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
-    let core = Core::new(echo.clone(), ticker.clone());
+    let core = Core::new(echo.clone(), ticker.clone()).await;
     let path = std::env::temp_dir().join(format!("thepiad-perf-{}.sock", std::process::id()));
     let listener = socket::bind(&path).await.expect("bind");
     let (sd_tx, sd_rx) = watch::channel(false);
-    let registry = Arc::new(EdgeRegistry::with_builtins());
+    let registry = Arc::new(OpRegistry::with_builtins());
     let server = tokio::spawn(socket::serve(listener, core, registry, sd_rx));
 
     for _ in 0..200 {

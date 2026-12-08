@@ -4,7 +4,10 @@
 //! warnings and notes go to stderr. `--format human|json` is the single switch for both.
 
 mod cli;
+mod onboarding;
+mod providers;
 
+use std::collections::HashSet;
 use std::io;
 use std::process::ExitCode;
 
@@ -12,6 +15,8 @@ use the_output::command::{Registry, StreamState, dispatch};
 
 /// The built-in command registry: every command group is its own crate, registered here as a
 /// [`the_output::command::Target`]. Adding a group is a `register` + a crate dep, not a dispatch arm.
+/// Static and I/O-free (the drift tests build it); daemon-provided commands are folded on separately
+/// at runtime by [`with_live_providers`].
 fn registry() -> Registry {
     Registry::new()
         .register(Box::new(the_skills::Skills))
@@ -21,12 +26,62 @@ fn registry() -> Registry {
         .register(Box::new(the_doctor::Doctor))
 }
 
+/// Fold daemon-provided commands from the live hub onto the static registry (SPEC-0009 `CAP4`, opaque
+/// passthrough). The hub being down or empty leaves the registry unchanged (honest absence, never an
+/// error that blocks the built-in CLI). A dynamic command whose name collides with a built-in is
+/// skipped: built-ins always win, so a provider can never shadow `the`'s own commands.
+fn with_live_providers(mut reg: Registry) -> Registry {
+    let builtin: HashSet<String> = reg
+        .augment_root(cli::root_command())
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    // If the invoked token is not a built-in, it can only be a daemon-provided command (e.g. `config`),
+    // which must be surfaced from a live hub. Bring the daemon up on demand (SPEC-0009 CFG6; gated, via
+    // the user-home launch template) so the command enters the grammar instead of failing as unknown.
+    if invoked_token_needs_daemon(&builtin) {
+        thepiad_client::ensure_running();
+    }
+    for (name, about) in providers::live_commands() {
+        if builtin.contains(&name) {
+            continue;
+        }
+        reg = reg.register(providers::dynamic_target(name, about));
+    }
+    reg
+}
+
+/// Whether the invoked argv names something that is **not** a built-in command, so it can only be
+/// served by a daemon-provided command and the daemon must be up to surface it. Returns false for a
+/// bare `the` / a global-flag-only invocation, for `help`, and for any built-in (those dispatch
+/// offline, no daemon needed). The only value-taking global flag is `--format`, so its value is skipped.
+fn invoked_token_needs_daemon(builtin: &HashSet<String>) -> bool {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--format" || a == "-f" {
+            let _ = args.next(); // skip the flag's value
+            continue;
+        }
+        if a.starts_with('-') {
+            continue; // any other flag
+        }
+        return a != "help" && !builtin.contains(&a);
+    }
+    false
+}
+
 pub fn run() -> ExitCode {
     ensure_process_name();
+    // Bare `the` (no arguments at all) is the onboarding surface (SPEC-0009 CAP10), not help: a
+    // read-only readiness checklist + next step. `the --help` / `the <cmd>` still go through dispatch.
+    if std::env::args_os().nth(1).is_none() {
+        return onboarding::render();
+    }
+    let reg = with_live_providers(registry());
     let mut out = io::stdout().lock();
     let mut err = io::stderr().lock();
     let code = dispatch(
-        &registry(),
+        &reg,
         cli::root_command(),
         std::env::args_os(),
         StreamState::stdout(),

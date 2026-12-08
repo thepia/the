@@ -1,0 +1,53 @@
+# tractor — Thepia Routing Actor: the runtime-free actor-protocol crate (SPEC-0009 IMPL1). It owns the
+# WIRE1 Envelope + ADDR2 Address + Verb, the CLI routing client, correlation, and (as they land) the
+# reconnect policy and address model — the ONE shape the CLI, the hub (thepiad), and a provider daemon
+# agree on, so a daemon-backed command routes through one mechanism, not a per-party ad-hoc JSON. No
+# async/actor runtime dep, so the lean CLI can route through it; thepiad builds ON it. New protocol
+# surface lands here, never as a new micro-crate. Codec is JSON now (WIRE3 control plane); postcard is
+# the deferred boundary default.
+[package]
+name = "tractor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "tractor"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The `runtime` layer (daemons only): the actor runtime + routing hub. Kept optional so the lean CLI,
+# which takes tractor at default features, never pulls it (SPEC-0009 IMPL1; crate-boundary gate).
+tokio = { workspace = true, optional = true }
+# The actor system (ADR-0007: ractor) — the router actor (hub) and the generic capability actor
+# (provider). Runtime-only, so the lean CLI never links it (crate-boundary gate).
+ractor = { workspace = true, optional = true }
+# Cross-format binary reader for the manifest sniffer (SPEC-0009 CAP3 identify layer). Pure Rust, no
+# runtime; optional + behind `sniff` so the base lean CLI does not link it.
+object = { version = "0.36", optional = true, default-features = false, features = ["read", "std"] }
+
+[features]
+# The daemon-side actor runtime + routing hub: the router actor (IMPL3), the capability-actor contract
+# + provider serve loop, and the provider registry. (The generic edge registry, supervision, launch,
+# watchdog, and the reconnect loop migrate in next.) Enables tokio + ractor.
+runtime = ["dep:tokio", "dep:ractor"]
+# The static manifest sniffer: read a provider binary's embedded manifest without executing it. Pulls
+# `object`. A consumer that inspects binaries (e.g. `thepia use --inspect`) enables this; the base CLI
+# does not. The manifest CONTRACT (emit/parse) is always available without this feature.
+sniff = ["dep:object"]
+# Build-channel selection (SPEC-0009 CFG2): a binary enables exactly one to pick its channel (default
+# `release` = no feature). Drives the version suffix, the default track, and the daemon's self-reported
+# channel. A consumer propagates its own `dev`/`uat`/`rc` feature down to these.
+dev = []
+uat = []
+rc = []
+
+[dev-dependencies]
+# The `object` writer (tests only): synthesize an ELF and a Mach-O carrying the manifest section so the
+# sniffer's cross-format read is proven on any host (not only the host's native format).
+object = { version = "0.36", default-features = false, features = ["read", "write", "std"] }

@@ -4,7 +4,7 @@
 //! installable/enable-able feature (a descriptor row + an impl of [`Subject`]), and the registry is
 //! the single source of truth that routing, listing, and the drift check all read, rather than a set
 //! of per-feature match arms (see the rust-metadata-tables norm; this mirrors the daemon's
-//! `EdgeRegistry` and the command catalog).
+//! `OpRegistry` and the command catalog).
 //!
 //! - `thepia use` — list the subjects and their state.
 //! - `thepia use +<subject>` — install the feature and configure it to run from then on (enable).
@@ -15,7 +15,7 @@
 //! the system (e.g. the presence of the installed binary), so the two are independent: a feature can
 //! be installed-but-disabled or enabled-but-not-yet-installed, and the listing shows both.
 //!
-//! The first subject is [`language_server::LanguageServer`] (the thepiad agent-config LSP, WORK-0046
+//! The first subject is [`vscode::VscodeExtension`] (the thepiad agent-config LSP, WORK-0046
 //! #6). It installs via the phased "front door" model: it places the `thepiad` binary on a stable
 //! path and records the enable, so the editor runs it from then on. The resident-daemon /
 //! OS-service hosting (launchd/systemd, socket transport) is the designed end-state it grows into.
@@ -27,8 +27,8 @@ use the_output::diag::Diagnostic;
 pub mod cli;
 pub mod cmd;
 pub mod install;
-pub mod language_server;
 pub mod service;
+pub mod vscode;
 
 pub use cmd::Use;
 
@@ -64,8 +64,13 @@ impl SubjectOutcome {
 /// One installable/enable-able feature. The registry holds these as trait objects and routes by
 /// [`id`](Subject::id); adding a feature is one `register`, not a dispatch arm.
 pub trait Subject {
-    /// Stable routing id, the token after `use` (e.g. `"language-server"`).
+    /// Stable routing id, the token after `use` (e.g. `"vscode"`).
     fn id(&self) -> &'static str;
+
+    /// The subject's kind, shown in the catalog's KIND column (e.g. `"extension"`, `"plugin"`). A
+    /// running provider daemon is also a catalog row but of kind `"provider"`, sourced from thepiad's
+    /// register rather than a compile-time [`Subject`] (SPEC-0009 CAP10).
+    fn kind(&self) -> &'static str;
 
     /// A one-line summary for the listing (lowercase, imperative-ish, no trailing period).
     fn summary(&self) -> &'static str;
@@ -91,7 +96,7 @@ impl SubjectRegistry {
     /// The registry with every built-in subject registered.
     pub fn with_builtins() -> Self {
         Self {
-            subjects: vec![Box::new(language_server::LanguageServer)],
+            subjects: vec![Box::new(vscode::VscodeExtension)],
         }
     }
 
@@ -288,19 +293,19 @@ mod config_tests {
         )
         .unwrap();
 
-        env.set_enabled("language-server", true).unwrap();
-        assert_eq!(env.enabled_subjects(), vec!["language-server".to_string()]);
+        env.set_enabled("vscode", true).unwrap();
+        assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
         let text = std::fs::read_to_string(env.config_path()).unwrap();
         assert!(text.contains("# my thepia config"), "comment preserved");
         assert!(text.contains("name = \"laptop\""), "other table preserved");
 
         // Enabling again is idempotent (no duplicate).
-        env.set_enabled("language-server", true).unwrap();
-        assert_eq!(env.enabled_subjects(), vec!["language-server".to_string()]);
+        env.set_enabled("vscode", true).unwrap();
+        assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
         // Disabling removes it, leaving an empty array.
-        env.set_enabled("language-server", false).unwrap();
+        env.set_enabled("vscode", false).unwrap();
         assert!(env.enabled_subjects().is_empty());
 
         let _ = std::fs::remove_dir_all(&home);

@@ -33,12 +33,20 @@ build-nocache *args="--workspace":
     echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
     cargo build {{args}}
 
-# Run `the` with arguments, e.g. `just run skills list`.
+# Run `the` with arguments, e.g. `just run skills list`. The whole `thepia` package is built so the
+# sibling `thepia` binary `the` re-execs into (ensure_process_name) is current too. Built with the `dev`
+# feature so `--version` reports a `-dev` suffix (an ad-hoc local build, not a release).
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo run --quiet --bin the -- {{args}}
+    cargo build --quiet -p thepia --features dev
+    exec target/debug/the {{args}}
+
+# Codebase KPIs (lines, types, tests, public surface, domain counts). Deterministic, via uv.
+stats:
+    @uv run scripts/stats.py
+
 
 # Emit the thepiad conformance report (WORK-0047) to target/daemon-conformance-report.json, behind
 # the `conformance` cargo feature (a debug/dev flag). The spec repo's `just daemon-conformance`
@@ -71,6 +79,36 @@ test:
     . scripts/sccache-env.sh
     cargo test --workspace
 
+# End-to-end provider test (opt-in; `#[ignore]`d out of the default gate). Builds `chatd` WITH its
+# `daemon` feature so its embedded manifest is present, then runs the one `cli_provider` e2e that spawns
+# a real hub + provider and asserts the `the use` catalog and `the <cmd>` surfacing agree. Heavy and
+# environment-sensitive (a stripped/feature-less chatd has no manifest), so it is not in `just test`.
+test-provider: build-chatd
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo test -p thepia --test cli_provider -- --ignored --nocapture
+    cargo test -p thepiad --test socket -- --ignored --nocapture
+
+# tractor's daemon-side runtime tests (the router actor + capability-actor contract, SPEC-0009 IMPL3).
+# They live behind the `runtime` feature, which a default `--workspace` run does NOT enable, so they
+# would otherwise never run in the gate. (The hub half is also covered end-to-end by thepiad's socket
+# integration tests, which DO run under `--workspace`.)
+test-runtime:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo test -p tractor --features runtime
+
+# tractor's `sniff` feature tests (the static manifest sniffer, SPEC-0009 CAP3 identify layer). Like
+# test-runtime, behind a feature a default `--workspace` run does not enable. In CI this runs on both
+# the ubuntu and macOS matrix legs, proving the embed-macro + sniff on real ELF and real Mach-O.
+test-sniff:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo test -p tractor --features sniff
+
 # Lints, warnings as errors.
 clippy:
     #!/usr/bin/env bash
@@ -94,6 +132,23 @@ links:
 command-channels:
     ./scripts/check-command-channels.sh
 
+# Crate-boundary / layering: the lean CLI stays runtime-free; tractor's runtime is feature-gated
+# (SPEC-0009 IMPL1). Fails if a default build drags tokio/ractor into a lean crate.
+crate-boundaries:
+    ./scripts/check-crate-boundaries.sh
+
+# Unused dependencies (catches a dep left dead after moving code between crates). Install once with
+# `cargo install cargo-machete --locked`. False positives (macro-only deps) go in a crate's
+# `[package.metadata.cargo-machete] ignored = [...]`.
+unused-deps:
+    cargo machete
+
+# Feature-gated test coverage: a `#[cfg(feature)]` test module does NOT run under `cargo test
+# --workspace` unless a `test-<feature>` run enables it. Fails if such a module has no `--features`
+# test wired into this justfile or CI (so feature-layered tests can't silently never run).
+feature-test-coverage:
+    ./scripts/check-feature-test-coverage.py
+
 # Supply-chain + dependency audit (cargo-deny: advisories, licenses, bans, sources). Config: deny.toml.
 # Install once with `brew install cargo-deny` (or `cargo install --locked cargo-deny`). CI enforces the
 # same check as a blocking job; this is the local parity. Advisories fetch the RustSec DB (needs network).
@@ -104,8 +159,9 @@ audit:
 bump level:
     ./scripts/bump-version.sh {{level}}
 
-# Everything CI checks on Rust: fmt-check + clippy + command-channels + full tests.
-gate: fmt-check clippy command-channels test
+# Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
+# boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
+gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:
@@ -152,6 +208,59 @@ pypi-dry-run:
     uvx maturin build --bindings bin -o dist
     uvx twine check dist/*.whl
     uvx --from dist/thepia-*.whl thepia --version
+
+# WORK-0070 / SPEC-0009 CAP3/VERB6: build the reference provider-daemon artifacts — thepiad (the hub,
+# whose `register`/`invoke`/`commands`/`launch` edges are a real, always-on capability) and the `chatd`
+# reference provider (dev `daemon` feature). Dev-only; chatd is never shipped in a release. Exercise the
+# run tier with `just run use ./target/debug/chatd`: the resident thepiad spawns chatd as a supervised
+# child, which connects + registers. (Surfacing a provider's command on `the` is dynamic-grammar work,
+# SPEC-0009 CAP4/CAP7, not yet built; a provider's command is NOT compiled into the shipping binary.)
+chatd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build -p thepiad --bin thepiad
+    cargo build -p chatd --features daemon --bin chatd
+
+# Dev loop (SPEC-0009 CFG2): build a DEV-channel `the` + `thepiad` and (re)start the dev daemon on the
+# dev track (`thepiad-dev.sock`). It matches a `just run` CLI (also dev channel) and leaves any
+# production daemon on `thepiad.sock` untouched. Use this, then `just run <cmd>`, for the dev loop.
+daemon-dev: build-chatd
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build --quiet -p thepia --features dev
+    cargo build --quiet -p thepiad --features dev
+    # A dev `the` dials the dev socket; restart spawns the sibling dev thepiad there (SUP: graceful).
+    target/debug/the doctor daemon restart
+
+# Build the dev-only `chatd` demo provider (needs its `daemon` feature; never in a release build, see
+# crates/chatd/Cargo.toml). Dev special-case: the dev loop (`daemon-dev`) builds it in addition so
+# `the use ./target/debug/chatd` has a provider to launch; `just test-provider` and the e2e tests build
+# it the same way. A plain `just build` / release build deliberately omits it.
+build-chatd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build -p chatd --bin chatd --features daemon
+
+# OpenSSF Scorecard (ossf/scorecard) on demand — the same supply-chain / security posture the hosted
+# securityscorecards.dev badge reports (and .github/workflows/scorecard.yml runs in CI), run locally.
+# Needs the CLI: `brew install scorecard`. The full scan is API-backed (branch protection, code review,
+# signed releases, …) so it needs a token; `just openssf local` runs only the file-based checks offline.
+#   just openssf          # full remote-backed scan of github.com/thepia/the (needs a token)
+#   just openssf local    # offline subset (Binary-Artifacts, Token-Permissions, Pinned-Deps, Dangerous-Workflow)
+openssf mode="remote":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v scorecard >/dev/null || { echo "scorecard not found — install it with: brew install scorecard" >&2; exit 127; }
+    if [ "{{mode}}" = "local" ]; then
+        scorecard --local . --show-details
+    else
+        export GITHUB_AUTH_TOKEN="${GITHUB_AUTH_TOKEN:-$(gh auth token 2>/dev/null || true)}"
+        [ -n "${GITHUB_AUTH_TOKEN}" ] || { echo "no token — set GITHUB_AUTH_TOKEN or run 'gh auth login' (the API-backed checks need one); or use 'just openssf local'" >&2; exit 1; }
+        scorecard --repo=github.com/thepia/the --show-details
+    fi
 
 # Use the repo's git hooks (.githooks/).
 install-hooks:

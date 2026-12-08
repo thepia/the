@@ -155,7 +155,7 @@ fn wait_socket(sock: &Path, up: bool) -> bool {
 
 /// The full lifecycle on the shipped binary: START (listens, reports its version + build-id over
 /// `status`, writes the singleton pidfile), a second start is REFUSED by the singleton, RESTART (the
-/// `shutdown` edge stops it, then a fresh start serves again), and STOP (graceful shutdown releases the
+/// `shutdown` op stops it, then a fresh start serves again), and STOP (graceful shutdown releases the
 /// socket and removes the pidfile). This is the daemon analogue of `the doctor daemon start/restart/stop`.
 #[cfg(unix)]
 #[test]

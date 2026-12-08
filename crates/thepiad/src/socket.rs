@@ -1,10 +1,10 @@
 //! The thepiad control socket (WORK-0047) — a Unix-domain socket speaking length-prefixed JSON frames.
 //!
-//! **Edges are registered adapters, not a hand-wired `match`** (the organisation the spike proves, C2;
-//! the daemon analogue of the command `Target`/`Registry`, ADR-0006/WORK-0038). Each edge is an
-//! [`Edge`] with an `op` key; [`serve`] dispatches a request by **registry lookup**, so adding an edge
-//! is `registry.register(Box::new(MyEdge))` with **zero change to the dispatch or the core**. The
-//! builtin edges are `ping` (request/reply → [`crate::actors::echo`]) and `tail` (`subscribe` + `emit`,
+//! **Ops are registered adapters, not a hand-wired `match`** (the organisation the spike proves, C2;
+//! the daemon analogue of the command `Target`/`Registry`, ADR-0006/WORK-0038). Each op is an
+//! [`Op`] with an `op` key; [`serve`] dispatches a request by **registry lookup**, so adding an op
+//! is `registry.register(Box::new(MyOp))` with **zero change to the dispatch or the core**. The
+//! builtin ops are `ping` (request/reply → [`crate::actors::echo`]) and `tail` (`subscribe` + `emit`,
 //! streaming → [`crate::actors::ticker`]). The public thin crate uses JSON frames here; the private
 //! `cli` build routes `thepia-proto`.
 //!
@@ -14,7 +14,7 @@
 
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +25,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
+use tractor::{Envelope, InvokeError, Router, RouterMsg};
+
+use the_config::ConfigStore;
+
 use crate::actors::echo::EchoMsg;
 use crate::actors::ticker::TickerMsg;
 use crate::launch::LaunchManager;
@@ -32,29 +36,34 @@ use crate::launch::LaunchManager;
 /// Largest control-socket frame accepted (1 MiB). Rejected before allocation.
 pub const MAX_FRAME: usize = 1 << 20;
 
-/// The daemon's own identity, reported by the `status` edge (and compared build-id vs on-disk for
+/// The daemon's own identity, reported by the `status` op (and compared build-id vs on-disk for
 /// `ensure-fresh`, ADR-0008).
 #[derive(Clone)]
 pub struct DaemonInfo {
     pub name: String,
     pub version: String,
     pub build_id: String,
+    /// The build channel (`release`/`rc`/`uat`/`dev`, SPEC-0009 `CFG2`), so a client can confirm the
+    /// daemon it reached is the channel it expected for its track.
+    pub channel: String,
 }
 
 impl DaemonInfo {
-    /// Detect this running daemon's identity: `thepiad`, its crate version, and its binary build-id.
+    /// Detect this running daemon's identity: `thepiad`, its crate version, its build channel, and its
+    /// binary build-id.
     pub fn detect() -> Self {
         Self {
             name: "thepiad".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: crate::build::current_exe_id(),
+            channel: tractor::Channel::current().label().to_string(),
         }
     }
 }
 
-/// The actor refs the socket edges route onto, plus the daemon's lifecycle context: its identity (for
-/// `status`), a shutdown signal (so the `shutdown` edge can request a graceful stop), and the launcher
-/// registry (thepiad's supervisor role, for the `children` edge and shutdown ordering).
+/// The actor refs the socket ops route onto, plus the daemon's lifecycle context: its identity (for
+/// `status`), a shutdown signal (so the `shutdown` op can request a graceful stop), and the launcher
+/// registry (thepiad's supervisor role, for the `children` op and shutdown ordering).
 #[derive(Clone)]
 pub struct Core {
     pub echo: ActorRef<EchoMsg>,
@@ -63,14 +72,30 @@ pub struct Core {
     pub started: Instant,
     pub shutdown: watch::Sender<bool>,
     pub launches: Arc<Mutex<LaunchManager>>,
+    /// The **router actor** (SPEC-0009 `IMPL3`): owns the provider registry + correlation table and
+    /// routes daemon-provided commands by `corr` (the `register` / `invoke` / `commands` ops feed it).
+    /// A real, always-present capability; inert with no provider connected. The ops hold its ref and
+    /// never touch its state directly (no `Arc<Mutex>` threaded through a coroutine).
+    pub router: ActorRef<RouterMsg>,
+    /// This daemon's own control-socket path, so the `launch` op can tell a spawned provider which
+    /// socket to dial back (`--socket`). The hub-side run of a provider (SPEC-0009 SUP3/SUP4).
+    pub socket: PathBuf,
+    /// The configuration store the `config` op serializes writes to (SPEC-0009 `CFG4`): thepiad is
+    /// the config authority, so `config set` is atomic (one `Mutex`, single-writer). Behind an `Arc`
+    /// so every connection's op shares the one store.
+    pub config: Arc<Mutex<ConfigStore>>,
 }
 
 impl Core {
     /// The actor refs with a **default** lifecycle context (a self-contained shutdown channel, detected
-    /// identity, empty launcher). For tests / perf / conformance that route edges but do not drive the
-    /// real lifecycle; the daemon overrides `shutdown` / `launches` with the ones it owns.
-    pub fn new(echo: ActorRef<EchoMsg>, ticker: ActorRef<TickerMsg>) -> Self {
+    /// identity, empty launcher, a freshly spawned router). For tests / perf / conformance that route
+    /// ops but do not drive the real lifecycle; the daemon overrides `shutdown` / `launches` with the
+    /// ones it owns and shares one long-lived `router`.
+    pub async fn new(echo: ActorRef<EchoMsg>, ticker: ActorRef<TickerMsg>) -> Self {
         let (shutdown, _rx) = watch::channel(false);
+        let (router, _h) = ractor::Actor::spawn(None, Router, ())
+            .await
+            .expect("spawn router actor");
         Self {
             echo,
             ticker,
@@ -78,6 +103,9 @@ impl Core {
             started: Instant::now(),
             shutdown,
             launches: Arc::new(Mutex::new(LaunchManager::new())),
+            router,
+            socket: std::env::temp_dir().join("thepiad.sock"),
+            config: Arc::new(Mutex::new(ConfigStore::at(ConfigStore::default_path()))),
         }
     }
 }
@@ -113,18 +141,18 @@ async fn write_json<W: AsyncWriteExt + Unpin>(w: &mut W, v: &Value) -> io::Resul
     w.flush().await
 }
 
-// ---- the edge-adapter contract (C2) ----
+// ---- the op-adapter contract (C2) ----
 
-/// Everything an edge needs to handle one request: the parsed request, the actor core, the connection
-/// to reply on, and the shutdown signal (for long-lived streaming edges).
-pub struct EdgeCtx<'a> {
+/// Everything an op needs to handle one request: the parsed request, the actor core, the connection
+/// to reply on, and the shutdown signal (for long-lived streaming ops).
+pub struct OpCtx<'a> {
     pub req: &'a Value,
     pub core: &'a Core,
     pub stream: &'a mut UnixStream,
     pub shutdown: &'a mut watch::Receiver<bool>,
 }
 
-impl EdgeCtx<'_> {
+impl OpCtx<'_> {
     /// A string argument from the request body (`""` if absent).
     pub fn arg(&self, key: &str) -> &str {
         self.req.get(key).and_then(|v| v.as_str()).unwrap_or("")
@@ -136,66 +164,79 @@ impl EdgeCtx<'_> {
     }
 }
 
-/// The boxed future an [`Edge::handle`] returns (so `dyn Edge` is object-safe).
-pub type EdgeFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+/// The boxed future an [`Op::handle`] returns (so `dyn Op` is object-safe).
+pub type OpFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 
-/// A control-socket edge: a routable adapter keyed by its `op`.
-pub trait Edge: Send + Sync {
-    /// The request `op` this edge handles (its routing key).
-    fn op(&self) -> &'static str;
+/// A control-socket op: a routable adapter keyed by its `op`.
+pub trait Op: Send + Sync {
+    /// The request `op` this op handles (its routing key).
+    fn name(&self) -> &'static str;
     /// Handle one request on the given connection.
-    fn handle<'a>(&'a self, ctx: EdgeCtx<'a>) -> EdgeFuture<'a>;
+    fn handle<'a>(&'a self, ctx: OpCtx<'a>) -> OpFuture<'a>;
 }
 
-/// The live registry of edges. Routing is a lookup, not a `match`, so a new edge is one `register`.
-pub struct EdgeRegistry {
-    edges: Vec<Box<dyn Edge>>,
+/// The live registry of ops. Routing is a lookup, not a `match`, so a new op is one `register`.
+pub struct OpRegistry {
+    handlers: Vec<Box<dyn Op>>,
 }
 
-impl EdgeRegistry {
-    /// The builtin edges: `ping`, `emit`, `subscribe`, plus the lifecycle/metrics edges `status`,
+impl OpRegistry {
+    /// The builtin ops: `ping`, `emit`, `subscribe`, plus the lifecycle/metrics ops `status`,
     /// `shutdown`, `children`, `stalls`.
     pub fn with_builtins() -> Self {
-        let mut r = Self { edges: Vec::new() };
-        r.register(Box::new(PingEdge));
-        r.register(Box::new(EmitEdge));
-        r.register(Box::new(SubscribeEdge));
-        r.register(Box::new(StatusEdge));
-        r.register(Box::new(ShutdownEdge));
-        r.register(Box::new(ChildrenEdge));
-        r.register(Box::new(StallsEdge));
+        let mut r = Self {
+            handlers: Vec::new(),
+        };
+        r.register(Box::new(PingOp));
+        r.register(Box::new(EmitOp));
+        r.register(Box::new(SubscribeOp));
+        r.register(Box::new(StatusOp));
+        r.register(Box::new(ShutdownOp));
+        r.register(Box::new(ChildrenOp));
+        r.register(Box::new(DaemonsOp));
+        r.register(Box::new(StallsOp));
+        // The provider-plugin ops (SPEC-0009 CAP3/VERB6, WORK-0070): the hub surface a connecting
+        // daemon registers a command on and the CLI routes through. A real, always-present capability,
+        // inert until a provider connects. The `chatd` crate is the reference provider for it.
+        r.register(Box::new(RegisterOp));
+        r.register(Box::new(InvokeOp));
+        r.register(Box::new(CommandsOp));
+        r.register(Box::new(LaunchOp));
         r
     }
 
-    /// Register an edge (drop-in; no dispatch change).
-    pub fn register(&mut self, edge: Box<dyn Edge>) -> &mut Self {
-        self.edges.push(edge);
+    /// Register an op (drop-in; no dispatch change).
+    pub fn register(&mut self, handler: Box<dyn Op>) -> &mut Self {
+        self.handlers.push(handler);
         self
     }
 
-    /// Route an `op` to its edge.
-    pub fn get(&self, op: &str) -> Option<&dyn Edge> {
-        self.edges.iter().map(|b| b.as_ref()).find(|e| e.op() == op)
+    /// Route an `op` to its op.
+    pub fn get(&self, op: &str) -> Option<&dyn Op> {
+        self.handlers
+            .iter()
+            .map(|b| b.as_ref())
+            .find(|e| e.name() == op)
     }
 
     /// The registered op set (for a drift test).
     pub fn ops(&self) -> Vec<&'static str> {
-        self.edges.iter().map(|e| e.op()).collect()
+        self.handlers.iter().map(|e| e.name()).collect()
     }
 }
 
-impl Default for EdgeRegistry {
+impl Default for OpRegistry {
     fn default() -> Self {
         Self::with_builtins()
     }
 }
 
-struct PingEdge;
-impl Edge for PingEdge {
-    fn op(&self) -> &'static str {
+struct PingOp;
+impl Op for PingOp {
+    fn name(&self) -> &'static str {
         "ping"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             let msg = ctx.arg("msg").to_string();
             let reply = ractor::call!(ctx.core.echo, EchoMsg::Ping, msg).map_err(to_io)?;
@@ -204,12 +245,12 @@ impl Edge for PingEdge {
     }
 }
 
-struct EmitEdge;
-impl Edge for EmitEdge {
-    fn op(&self) -> &'static str {
+struct EmitOp;
+impl Op for EmitOp {
+    fn name(&self) -> &'static str {
         "emit"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             let msg = ctx.arg("msg").to_string();
             ractor::call!(ctx.core.ticker, TickerMsg::Emit, msg).map_err(to_io)?;
@@ -220,12 +261,12 @@ impl Edge for EmitEdge {
 
 /// `status`: the daemon's identity + liveness (name, version, build-id, pid, uptime). The build-id
 /// lets a caller compare the resident daemon against the on-disk binary for `ensure-fresh` (ADR-0008).
-struct StatusEdge;
-impl Edge for StatusEdge {
-    fn op(&self) -> &'static str {
+struct StatusOp;
+impl Op for StatusOp {
+    fn name(&self) -> &'static str {
         "status"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             let info = ctx.core.info.clone();
             let uptime = ctx.core.started.elapsed().as_secs();
@@ -233,6 +274,7 @@ impl Edge for StatusEdge {
                 "name": info.name,
                 "version": info.version,
                 "build_id": info.build_id,
+                "channel": info.channel,
                 "pid": std::process::id(),
                 "uptime_secs": uptime,
             }))
@@ -244,12 +286,12 @@ impl Edge for StatusEdge {
 /// `shutdown`: request a graceful stop. Fires the daemon's shutdown signal (which stops owned child
 /// daemons, drains the server, and releases the socket + singleton), then acknowledges. The daemon
 /// analogue of `cli`'s control-socket `Shutdown` (the never-hard-kill path, daemon-lifecycle rule).
-struct ShutdownEdge;
-impl Edge for ShutdownEdge {
-    fn op(&self) -> &'static str {
+struct ShutdownOp;
+impl Op for ShutdownOp {
+    fn name(&self) -> &'static str {
         "shutdown"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             // Acknowledge first (the server loop will stop accepting once the signal propagates).
             ctx.reply(&json!({ "ok": "shutting down" })).await?;
@@ -261,12 +303,12 @@ impl Edge for ShutdownEdge {
 
 /// `children`: the daemons thepiad has started, with their relationship (sibling / child / fork),
 /// pid, and liveness. thepiad's supervisor role, made observable.
-struct ChildrenEdge;
-impl Edge for ChildrenEdge {
-    fn op(&self) -> &'static str {
+struct ChildrenOp;
+impl Op for ChildrenOp {
+    fn name(&self) -> &'static str {
         "children"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             let mgr = ctx.core.launches.lock().await;
             let children: Vec<Value> = mgr
@@ -287,15 +329,69 @@ impl Edge for ChildrenEdge {
     }
 }
 
+/// `daemons`: the **configured provider daemons** thepiad was told to run via `the use <path>` (the
+/// launch tier, tracked as `Child`), each reconciled against liveness → `running` | `stopped`. This is
+/// the catalog view `the use` lists (SPEC-0009 CAP10): distinct from `children` (the raw supervisor view
+/// incl. forks/siblings, for diagnostics) and from `commands` (what is *routable* right now). Runtime
+/// register for now (the launcher's in-memory list); durable config is a later increment.
+struct DaemonsOp;
+impl Op for DaemonsOp {
+    fn name(&self) -> &'static str {
+        "daemons"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            // The human `about` for each provider comes from its live CAP3 registration (the router),
+            // keyed by the command name (== the launch name). Present while attached; blank once stopped
+            // (the runtime register does not retain it — durable config will).
+            let abouts: std::collections::HashMap<String, String> =
+                ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply })
+                    .map(|pairs| pairs.into_iter().collect())
+                    .unwrap_or_default();
+            let mgr = ctx.core.launches.lock().await;
+            let daemons: Vec<Value> = mgr
+                .launched()
+                .iter()
+                .filter(|l| l.relationship == crate::launch::Relationship::Child)
+                .map(|l| {
+                    // State is the hub's real **connectivity** to the provider, not pid-liveness: a
+                    // provider is `running` only when its command is **registered** (its held connection
+                    // is live, so `the <cmd>` resolves — SUP7/SUP9). A pid that is alive but not
+                    // registered is `connecting` (first attach, or its connection dropped and it is
+                    // re-attaching) — never a false `running`. A dead pid is `stopped`. This is why
+                    // `the use` must read the router, not `kill -0`: the route IS the open connection.
+                    let registered = abouts.contains_key(&l.name);
+                    let state = if registered {
+                        "running"
+                    } else if l.alive() {
+                        "connecting"
+                    } else {
+                        "stopped"
+                    };
+                    json!({
+                        "name": l.name,
+                        "kind": "provider",
+                        "state": state,
+                        "pid": l.pid,
+                        "about": abouts.get(&l.name).cloned().unwrap_or_default(),
+                    })
+                })
+                .collect();
+            drop(mgr);
+            ctx.reply(&json!({ "daemons": daemons })).await
+        })
+    }
+}
+
 /// `stalls`: the stall-watchdog metrics (whether a monitor is installed, how many actor handlers have
 /// stalled past the threshold, the longest handler observed, and the threshold). thepiad's handler-
 /// starvation instrument made observable (the metrics/supervisor surface, `watchdog` module).
-struct StallsEdge;
-impl Edge for StallsEdge {
-    fn op(&self) -> &'static str {
+struct StallsOp;
+impl Op for StallsOp {
+    fn name(&self) -> &'static str {
         "stalls"
     }
-    fn handle<'a>(&'a self, mut ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             let reply = match crate::watchdog::global() {
                 Some(m) => json!({
@@ -311,12 +407,12 @@ impl Edge for StallsEdge {
     }
 }
 
-struct SubscribeEdge;
-impl Edge for SubscribeEdge {
-    fn op(&self) -> &'static str {
+struct SubscribeOp;
+impl Op for SubscribeOp {
+    fn name(&self) -> &'static str {
         "subscribe"
     }
-    fn handle<'a>(&'a self, ctx: EdgeCtx<'a>) -> EdgeFuture<'a> {
+    fn handle<'a>(&'a self, ctx: OpCtx<'a>) -> OpFuture<'a> {
         Box::pin(async move {
             // Destructure into disjoint locals so the stream write and the shutdown await don't
             // conflict on a borrow of `ctx`.
@@ -341,6 +437,299 @@ impl Edge for SubscribeEdge {
     }
 }
 
+// ---- provider-plugin ops (SPEC-0009 CAP3/VERB6/IMPL3, WORK-0070) ----
+//
+// `register` (a connecting daemon advertises a command and holds its connection open as a route),
+// `invoke` (the CLI routes a command through the hub to the owning provider and awaits its correlated
+// reply), and `commands` (the surface of attached providers). All three feed the **router actor**
+// (`tractor::Router`): the ops are thin byte↔message I/O, the router owns the registry + correlation.
+// The demo that drives them is `chatd`.
+
+/// How long the `invoke` op waits for a provider's reply before reporting a timeout (VERB7). The
+/// router drops its parked caller when this port closes, so the correlation entry is reclaimed.
+const INVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
+/// **route** the router owns. This op is the connection's thin I/O task (IMPL3): it pushes request
+/// [`Envelope`]s the router hands it onto the wire, reads reply envelopes back and forwards them to the
+/// router as [`RouterMsg::Reply`] (matched to the caller by `corr`, VERB6). The connection IS the
+/// provider's inbox (capability = reference, PAT-08); closing it unregisters the command, and the
+/// router fails that command's pending invokes (SUP9).
+struct RegisterOp;
+impl Op for RegisterOp {
+    fn name(&self) -> &'static str {
+        "register"
+    }
+    fn handle<'a>(&'a self, ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            let command = ctx.arg("command").to_string();
+            let about = ctx.arg("about").to_string();
+            // Destructure into disjoint locals so the split stream and the shutdown await don't
+            // conflict on a borrow of `ctx` (same shape as SubscribeOp).
+            let core = ctx.core;
+            let stream = ctx.stream;
+            let shutdown = ctx.shutdown;
+            if command.is_empty() {
+                return write_json(stream, &json!({ "err": "register requires a command" })).await;
+            }
+
+            // The router pushes outbound request envelopes onto this channel; the I/O loop below drains
+            // it to the wire. Registration is a call so the ack is the router's, not a local guess.
+            let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(64);
+            if ractor::call!(core.router, |ack| RouterMsg::Register {
+                command: command.clone(),
+                about,
+                outbound: out_tx,
+                ack,
+            })
+            .is_err()
+            {
+                return write_json(stream, &json!({ "err": "router unavailable" })).await;
+            }
+            write_json(stream, &json!({ "ok": "registered", "command": command })).await?;
+
+            // The held connection is now bidirectional: push request envelopes out, read reply
+            // envelopes in and hand them to the router, until the provider disconnects or we shut down.
+            let (mut rd, mut wr) = stream.split();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    out = out_rx.recv() => match out {
+                        Some(env) => {
+                            let Ok(frame) = serde_json::to_value(&env) else { continue };
+                            if write_json(&mut wr, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break, // the router dropped the route
+                    },
+                    inbound = read_frame(&mut rd, MAX_FRAME) => match inbound {
+                        Ok(Some(body)) => {
+                            // A reply envelope carries the correlation token in `corr` (VERB6); hand it
+                            // to the router to complete the parked caller.
+                            if let Ok(env) = serde_json::from_slice::<Envelope>(&body) {
+                                let _ = core.router.send_message(RouterMsg::Reply { env });
+                            }
+                        }
+                        _ => break, // clean EOF or a read error: the provider is gone
+                    },
+                }
+            }
+            // The route is gone: unregister so `invoke` reports it honestly (and SUP9 fails pendings).
+            let _ = core.router.send_message(RouterMsg::Unregister { command });
+            Ok(())
+        })
+    }
+}
+
+/// `invoke`: route a command to its provider and relay the correlated reply. The CLI sends a WIRE1
+/// [`Envelope`] (flattened under `op:"invoke"` for op routing); this op hands it to the router,
+/// which mints the correlation token (VERB6), forwards it to the provider, and answers when the
+/// matching reply arrives. The reply envelope is relayed to the caller **verbatim**. Terminate-never-
+/// hang (VERB7): a gone provider or a timeout yields an error frame, never a wedged caller. The hub
+/// does **not** interpret the payload — it is the provider's actor-message, opaque to routing (CAP3).
+struct InvokeOp;
+impl Op for InvokeOp {
+    fn name(&self) -> &'static str {
+        "invoke"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            // The frame is a WIRE1 request envelope (plus `op`, which deserialization ignores).
+            let Ok(env) = serde_json::from_value::<Envelope>(ctx.req.clone()) else {
+                return ctx.reply(&json!({ "err": "bad-envelope" })).await;
+            };
+            let command = env.cap.clone();
+
+            // thepiad's own built-in commands (e.g. `config`) are served here, not routed to a provider.
+            if let Some(frame) = serve_builtin(ctx.core, &env).await {
+                return ctx.reply(&frame).await;
+            }
+
+            // Ask the router to route it; its own reply port closing on timeout reclaims the parked
+            // correlation entry (VERB7).
+            let routed = ractor::call_t!(
+                ctx.core.router,
+                |reply| RouterMsg::Invoke { env, reply },
+                INVOKE_TIMEOUT.as_millis() as u64
+            );
+            let frame = match routed {
+                Ok(Ok(reply_env)) => serde_json::to_value(&reply_env)
+                    .unwrap_or_else(|_| json!({ "err": "bad-envelope" })),
+                Ok(Err(InvokeError::NoProvider)) => {
+                    json!({ "err": "no-provider", "command": command })
+                }
+                Ok(Err(InvokeError::ProviderGone)) => {
+                    json!({ "err": "provider-gone", "command": command })
+                }
+                // call_t! timed out (or the router is gone): the provider never answered in time.
+                Err(_) => json!({ "err": "timeout", "command": command }),
+            };
+            ctx.reply(&frame).await
+        })
+    }
+}
+
+/// `commands`: the commands currently contributed by connected providers (name + about), read from the
+/// router. The CLI uses it to list daemon-provided commands and to explain, honestly, why
+/// `the <command>` is unavailable when no provider is attached (SPEC-0009 `CAP5`, call-to-action).
+struct CommandsOp;
+impl Op for CommandsOp {
+    fn name(&self) -> &'static str {
+        "commands"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            // thepiad's own built-in commands (served by the daemon itself, not an external provider),
+            // advertised so `the` surfaces them dynamically and they vanish when the daemon is down.
+            let mut list: Vec<Value> = BUILTIN_COMMANDS
+                .iter()
+                .map(|(command, about)| json!({ "command": command, "about": about }))
+                .collect();
+            if let Ok(pairs) = ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                list.extend(
+                    pairs
+                        .into_iter()
+                        .map(|(command, about)| json!({ "command": command, "about": about })),
+                );
+            }
+            ctx.reply(&json!({ "commands": list })).await
+        })
+    }
+}
+
+/// Commands thepiad serves itself (SPEC-0009 CFG2: `the`'s only native commands are proxy/use/doctor;
+/// the rest, incl. `config`, are daemon-provided and surfaced dynamically).
+const BUILTIN_COMMANDS: &[(&str, &str)] = &[(
+    "config",
+    "view and change thepia configuration (served by thepiad)",
+)];
+
+/// Serve a built-in command's `invoke` internally (not routed to an external provider). Returns the
+/// reply frame (a WIRE1 reply envelope, or an `{"err":...}` frame). `None` if `command` is not a
+/// built-in, so the caller routes it to the provider registry as usual.
+async fn serve_builtin(core: &Core, env: &Envelope) -> Option<Value> {
+    match env.cap.as_str() {
+        "config" => Some(config_builtin(core, env).await),
+        _ => None,
+    }
+}
+
+/// The `config` built-in (SPEC-0009 CFG4): thepiad is the config authority. Parses the opaque-passthrough
+/// args (`{"args": [action, key, value?]}`) and serves get/set/list/unset through the owned `ConfigStore`
+/// (one `Mutex`, single-writer → atomic). Replies with a string payload, or an `{"err":...}` frame.
+async fn config_builtin(core: &Core, env: &Envelope) -> Value {
+    let args: Vec<String> = env
+        .payload
+        .get("args")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let action = args.first().map(String::as_str).unwrap_or("");
+    let key = args.get(1).map(String::as_str).unwrap_or("");
+
+    let out: Result<String, String> = {
+        let store = core.config.lock().await;
+        match action {
+            "get" => match store.get(key) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(format!("`{key}` is not set")),
+                Err(e) => Err(e.to_string()),
+            },
+            "set" => {
+                let value = args.get(2).map(String::as_str).unwrap_or("");
+                match store.set(key, value) {
+                    Ok(()) => Ok(format!("set {key} = {value}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "list" => match store.list() {
+                Ok(entries) => Ok(entries
+                    .iter()
+                    .map(|(k, v)| format!("{k} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+                Err(e) => Err(e.to_string()),
+            },
+            "unset" => match store.unset(key) {
+                Ok(true) => Ok(format!("removed {key}")),
+                Ok(false) => Ok(format!("`{key}` was not set")),
+                Err(e) => Err(e.to_string()),
+            },
+            "" => Err("config: missing action (get/set/list/unset)".into()),
+            other => Err(format!("config: unknown action `{other}`")),
+        }
+    };
+    match out {
+        Ok(payload) => serde_json::to_value(Envelope::reply(
+            env.corr.unwrap_or(0),
+            "config",
+            Value::String(payload),
+        ))
+        .unwrap_or_else(|_| json!({ "err": "bad-envelope" })),
+        Err(e) => json!({ "err": e }),
+    }
+}
+
+/// `launch`: run an added provider daemon at `path` as a **thepiad-supervised child** (SPEC-0009
+/// SUP3/SUP4; the `the`-side "run" tier of `thepia use <path>`, vs the `cli` managed-service install,
+/// IMPL4). thepiad spawns it in its own process group with `--socket` pointing back here, tracks it in
+/// the launcher (so `children` sees it and shutdown reaps it), and the provider connects + registers
+/// its command on its own (CAP3/SUP7). The host side (`the use`) sniffs the binary (CAP8) before
+/// asking for this; thepiad does not install anything persistent.
+struct LaunchOp;
+impl Op for LaunchOp {
+    fn name(&self) -> &'static str {
+        "launch"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            let path = ctx.arg("path").to_string();
+            if path.is_empty() {
+                return ctx.reply(&json!({ "err": "launch requires a path" })).await;
+            }
+            // The command the provider contributes (from the caller's sniff), used as the child's
+            // tracking name; falls back to the path's file name.
+            let name = {
+                let n = ctx.arg("name");
+                if n.is_empty() {
+                    Path::new(&path)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone())
+                } else {
+                    n.to_string()
+                }
+            };
+            // Tell the child which socket to dial back (this daemon's own), so it connects + registers.
+            let args = vec![
+                "--socket".to_string(),
+                ctx.core.socket.display().to_string(),
+            ];
+            let started = ctx.core.launches.lock().await.start(
+                &name,
+                &path,
+                &args,
+                crate::launch::Relationship::Child,
+            );
+            match started {
+                Ok(pid) => {
+                    ctx.reply(&json!({ "ok": "launched", "name": name, "pid": pid }))
+                        .await
+                }
+                Err(e) => {
+                    ctx.reply(&json!({ "err": "launch-failed", "detail": e.to_string() }))
+                        .await
+                }
+            }
+        })
+    }
+}
+
 /// Bind the control socket, enforcing single-instance: refuse if another daemon is already listening,
 /// else clear a stale socket file and bind.
 pub async fn bind(path: &Path) -> io::Result<UnixListener> {
@@ -354,11 +743,11 @@ pub async fn bind(path: &Path) -> io::Result<UnixListener> {
     UnixListener::bind(path)
 }
 
-/// Accept connections and route each through the edge registry, until `shutdown` fires.
+/// Accept connections and route each through the op registry, until `shutdown` fires.
 pub async fn serve(
     listener: UnixListener,
     core: Core,
-    registry: Arc<EdgeRegistry>,
+    registry: Arc<OpRegistry>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -384,7 +773,7 @@ pub async fn serve(
 async fn handle_conn(
     mut stream: UnixStream,
     core: Core,
-    registry: Arc<EdgeRegistry>,
+    registry: Arc<OpRegistry>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let Some(body) = read_frame(&mut stream, MAX_FRAME).await? else {
@@ -398,21 +787,21 @@ async fn handle_conn(
         .to_string();
 
     match registry.get(&op) {
-        Some(edge) => {
-            let ctx = EdgeCtx {
+        Some(op) => {
+            let ctx = OpCtx {
                 req: &req,
                 core: &core,
                 stream: &mut stream,
                 shutdown: &mut shutdown,
             };
-            edge.handle(ctx).await?;
+            op.handle(ctx).await?;
         }
         None => write_json(&mut stream, &json!({ "err": "unknown op" })).await?,
     }
     Ok(())
 }
 
-/// A client connection to the control socket (used by the CLI edges, conformance, and tests).
+/// A client connection to the control socket (used by the CLI ops, conformance, and tests).
 pub struct Conn {
     stream: UnixStream,
 }

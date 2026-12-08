@@ -36,9 +36,8 @@ impl Target for Use {
 
     fn augment(&self, root: Command) -> Command {
         root.subcommand(
-            UseArgs::augment_args(Command::new("use")).about(
-                "Install and enable Thepia features (use subjects), e.g. `+language-server`.",
-            ),
+            UseArgs::augment_args(Command::new("use"))
+                .about("Install and enable Thepia features (use subjects), e.g. `+vscode`."),
         )
     }
 
@@ -48,13 +47,33 @@ impl Target for Use {
                 .cause(e.to_string())
                 .exit(Exit::Usage)
         })?;
+        // `--inspect <path>` is a distinct read-only mode: sniff a candidate daemon's embedded manifest
+        // without running it (CAP8 identify layer), before any trust/host decision. It needs no hub, so
+        // it runs before setup.
+        if let Some(path) = args.inspect {
+            return inspect(&path);
+        }
+        // `the use` is an auto-setup trigger (SPEC-0009 CAP10 onboarding): ensure the base dir + the hub
+        // (CFG6 autostart) before the run tier / catalog, so `the use ./chatd` brings thepiad up instead
+        // of dead-ending on "not running", and the bare list can show provider state. Idempotent and
+        // gated (THEPIA_NO_AUTOSTART / autostart=false leaves the hub down); the host build layers its
+        // richer onboarding on the same step.
+        let _ = thepiad_client::ensure_setup();
+        // A path-shaped positional (`the use ./chatd`) is the "run" tier: sniff it, then ask the running
+        // thepiad to spawn it as a supervised child (the-side run, vs the cli managed install; IMPL4).
+        // A bare name stays a use-subject.
+        if let Some(sub) = args.subject.as_deref()
+            && looks_like_path(sub)
+        {
+            return run_daemon(std::path::Path::new(sub));
+        }
         let action = Action::parse(args.subject.as_deref()).map_err(|bad| {
             Diagnostic::error(
                 "use-subject",
                 format!("not a usable subject token: `{bad}`"),
             )
             .cause("a subject is a name, optionally prefixed `+` (enable) or `-` (disable)")
-            .help("e.g. `the use +language-server`; run `the use` to list subjects")
+            .help("e.g. `the use +vscode`; run `the use` to list subjects")
             .exit(Exit::Usage)
         })?;
 
@@ -73,7 +92,15 @@ impl Target for Use {
 
         let reg = SubjectRegistry::with_builtins();
         let env = UseEnv::detect();
-        let built = run_action(&reg, &env, action, h)?;
+        // `the use` renders exactly ONE catalog table across kinds. The bare list view also folds in the
+        // provider daemons thepiad has configured (live detection via the `daemons` op; empty when the
+        // hub is down). thepiad the *hub* itself is not a catalog row — its health lives in `doctor`.
+        let providers = if matches!(action, Action::List) {
+            provider_rows()
+        } else {
+            Vec::new()
+        };
+        let built = run_action(&reg, &env, action, &providers, h)?;
         Ok(Box::new(UseResults {
             report: built.report,
             notes: built.notes,
@@ -81,6 +108,169 @@ impl Target for Use {
             h,
             err_term,
         }))
+    }
+}
+
+/// `the use --inspect <path>`: sniff the binary's embedded manifest (SPEC-0009 CAP8) WITHOUT running
+/// it, and render what it declares. A missing manifest is a RESULT ("not a thepia daemon"), not an
+/// error; an unreadable or unparseable file is a diagnostic.
+fn inspect(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
+    match tractor::sniff::read_manifest(path) {
+        Ok(manifest) => Ok(Box::new(InspectResults {
+            path: path.display().to_string(),
+            manifest,
+        })),
+        Err(e) => Err(Diagnostic::error(
+            "use-inspect",
+            format!("cannot inspect {}", path.display()),
+        )
+        .cause(e.to_string())
+        .help(
+            "give a filesystem path (e.g. `./chatd` or an absolute path), relative to the \
+                     current directory; `--inspect` reads a file, it does not search `$PATH`",
+        )
+        .exit(Exit::NotFound)),
+    }
+}
+
+/// The result of `--inspect`: the path and the manifest it carries (`None` = not a thepia daemon).
+/// stdout only (the result); the "not a thepia daemon" case is a normal result, exit 0.
+struct InspectResults {
+    path: String,
+    manifest: Option<tractor::Manifest>,
+}
+
+impl Results for InspectResults {
+    fn render(&self, out: &mut dyn Write, form: Form) -> io::Result<()> {
+        match (form, &self.manifest) {
+            (Form::Json, Some(m)) => writeln!(
+                out,
+                "{}",
+                serde_json::json!({
+                    "path": self.path, "thepia_daemon": true,
+                    "proto": m.proto, "commands": m.commands,
+                })
+            ),
+            (Form::Json, None) => writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "path": self.path, "thepia_daemon": false })
+            ),
+            (_, Some(m)) => writeln!(
+                out,
+                "{}: thepia daemon (actor protocol v{}); declares: {}",
+                self.path,
+                m.proto,
+                m.commands.join(", ")
+            ),
+            (_, None) => writeln!(
+                out,
+                "{}: not a thepia daemon (no embedded manifest)",
+                self.path
+            ),
+        }
+    }
+}
+
+/// Does this `use` positional look like a filesystem path (so it means "run this daemon") rather than
+/// a subject name? A path contains a separator or a leading `.`/`~`; a bare name (`vscode`)
+/// does not. Keeps `the use ./chatd` (run) distinct from `the use +vscode` (enable).
+fn looks_like_path(s: &str) -> bool {
+    s.contains('/') || s.starts_with('.') || s.starts_with('~')
+}
+
+/// `the use <path>`: the **run** tier (the-side). Sniff the binary's manifest (CAP8), then ask the
+/// running thepiad to spawn it as a supervised child (SUP3/SUP4) so it connects + registers. Ephemeral
+/// (lives with the hub); the persistent managed-service **install** is the `cli` tier (IMPL4). Refuses
+/// a binary that carries no thepia manifest (nothing to run).
+fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
+    let manifest = match tractor::sniff::read_manifest(path) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return Err(Diagnostic::error(
+                "use-run-not-daemon",
+                format!("{} is not a thepia daemon", path.display()),
+            )
+            .cause("the binary carries no embedded thepia manifest (CAP8)")
+            .help("inspect it first: `the use --inspect <path>`; only a thepia daemon can be run")
+            .exit(Exit::Usage));
+        }
+        Err(e) => {
+            return Err(Diagnostic::error(
+                "use-run-read",
+                format!("cannot read {}", path.display()),
+            )
+            .cause(e.to_string())
+            .help("give a filesystem path to a daemon binary")
+            .exit(Exit::NotFound));
+        }
+    };
+    // thepiad runs with its own CWD, so hand it an absolute path.
+    let abs = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string();
+    let name = manifest.commands.first().cloned().unwrap_or_else(|| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    let reply = thepiad_client::request("launch", serde_json::json!({ "path": abs, "name": name }))
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) {
+                Diagnostic::error("use-run-no-daemon", "thepiad is not running")
+                    .cause(format!("cannot reach the control socket: {e}"))
+                    .help("start it: `the doctor daemon start`, then retry")
+                    .exit(Exit::NotFound)
+            } else {
+                Diagnostic::error("use-run-io", "could not ask thepiad to run the daemon")
+                    .cause(e.to_string())
+            }
+        })?;
+
+    if let Some(err) = reply.get("err").and_then(|e| e.as_str()) {
+        let cause = match reply.get("detail").and_then(|d| d.as_str()) {
+            Some(detail) => format!("{err}: {detail}"),
+            None => err.to_string(),
+        };
+        return Err(
+            Diagnostic::error("use-run", format!("thepiad could not run `{name}`")).cause(cause),
+        );
+    }
+    let pid = reply.get("pid").and_then(|p| p.as_u64()).unwrap_or(0);
+    Ok(Box::new(RunResults {
+        name,
+        path: abs,
+        pid,
+    }))
+}
+
+/// The result of `the use <path>` (run): the provider now running as a thepiad child.
+struct RunResults {
+    name: String,
+    path: String,
+    pid: u64,
+}
+
+impl Results for RunResults {
+    fn render(&self, out: &mut dyn Write, form: Form) -> io::Result<()> {
+        match form {
+            Form::Json => writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "ran": self.name, "path": self.path, "pid": self.pid })
+            ),
+            _ => writeln!(
+                out,
+                "running `{}` from {} (pid {}); `the {}` is now available",
+                self.name, self.path, self.pid, self.name
+            ),
+        }
     }
 }
 
@@ -98,11 +288,12 @@ pub(crate) fn run_action(
     reg: &SubjectRegistry,
     env: &UseEnv,
     action: Action,
+    providers: &[(String, String)],
     _h: Human,
 ) -> Result<Built, Diagnostic> {
     match action {
         Action::List => Ok(Built {
-            report: Report::new().table("subjects", status_table(reg, env, None)),
+            report: Report::new().table("subjects", catalog_table(reg, env, None, providers)),
             notes: Vec::new(),
             exit: 0,
         }),
@@ -110,7 +301,8 @@ pub(crate) fn run_action(
             let subject = lookup(reg, &id)?;
             let outcome = subject.activate(env)?;
             Ok(Built {
-                report: Report::new().table("subjects", status_table(reg, env, Some(subject.id()))),
+                report: Report::new()
+                    .table("subjects", catalog_table(reg, env, Some(subject.id()), &[])),
                 notes: outcome.notes,
                 exit: 0,
             })
@@ -119,7 +311,8 @@ pub(crate) fn run_action(
             let subject = lookup(reg, &id)?;
             let outcome = subject.deactivate(env)?;
             Ok(Built {
-                report: Report::new().table("subjects", status_table(reg, env, Some(subject.id()))),
+                report: Report::new()
+                    .table("subjects", catalog_table(reg, env, Some(subject.id()), &[])),
                 notes: outcome.notes,
                 exit: 0,
             })
@@ -137,14 +330,24 @@ fn lookup<'a>(reg: &'a SubjectRegistry, id: &str) -> Result<&'a dyn Subject, Dia
     })
 }
 
-/// A table of subjects and their state. `only` limits it to one subject (the action view); `None`
-/// lists them all (the bare `use` view).
-fn status_table(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -> Table {
+/// The one `the use` catalog table: every enable/disable-able thing and its state, across kinds
+/// (`extension` / `plugin` from the compile-time subject registry, `provider` daemons from thepiad's
+/// runtime register). Columns: SUBJECT · KIND · ENABLED · STATE · SUMMARY, where STATE is the
+/// kind-appropriate liveness (an extension: installed/not-installed; a provider: running/stopped).
+/// `only` limits the static subjects to one (the action view, after `+`/`-`); `providers` are the
+/// daemon rows (empty for the action view and when the hub is down).
+fn catalog_table(
+    reg: &SubjectRegistry,
+    env: &UseEnv,
+    only: Option<&str>,
+    providers: &[(String, String)],
+) -> Table {
     let enabled = env.enabled_subjects();
     let mut t = Table::new(vec![
         Column::new("subject", "SUBJECT"),
-        Column::new("installed", "INSTALLED"),
+        Column::new("kind", "KIND"),
         Column::new("enabled", "ENABLED"),
+        Column::new("state", "STATE"),
         Column::new("summary", "SUMMARY").max_width(56),
     ]);
     for s in reg.iter() {
@@ -153,16 +356,64 @@ fn status_table(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -> Tabl
         {
             continue;
         }
-        let installed = s.probe(env).installed;
+        let state = if s.probe(env).installed {
+            Cell::toned(Tone::Ok, "installed")
+        } else {
+            Cell::toned(Tone::Dim, "not installed")
+        };
         let on = enabled.iter().any(|e| e == s.id());
         t.push(vec![
             Cell::from(s.id()),
-            yes_no(installed),
+            Cell::from(s.kind()),
             yes_no(on),
+            state,
             Cell::from(s.summary()),
         ]);
     }
+    // Provider daemons configured via `the use <path>` (thepiad's runtime register): always enabled
+    // (they are configured), state is the reconciled running/stopped from thepiad.
+    for (name, state) in providers {
+        let running = state == "running";
+        t.push(vec![
+            Cell::from(name.clone()),
+            Cell::from("provider"),
+            yes_no(true),
+            if running {
+                Cell::toned(Tone::Ok, "running")
+            } else {
+                Cell::toned(Tone::Dim, state.clone())
+            },
+            Cell::from(""),
+        ]);
+    }
     t
+}
+
+/// The provider daemons thepiad has configured (via `the use <path>`), as `(name, state)`, from the
+/// `daemons` op. Live detection; an unreachable hub yields an empty list (providers simply absent,
+/// never an error that blocks the catalog). Kept out of [`run_action`] so that stays deterministic.
+fn provider_rows() -> Vec<(String, String)> {
+    match thepiad_client::request("daemons", serde_json::json!({})) {
+        Ok(reply) => parse_daemons(&reply),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Pure: parse the `daemons` op reply `{"daemons":[{"name","state",...}]}` into `(name, state)` pairs.
+fn parse_daemons(reply: &serde_json::Value) -> Vec<(String, String)> {
+    reply
+        .get("daemons")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| {
+                    let name = d.get("name").and_then(|n| n.as_str())?;
+                    let state = d.get("state").and_then(|s| s.as_str()).unwrap_or("stopped");
+                    Some((name.to_string(), state.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn yes_no(b: bool) -> Cell {
@@ -218,6 +469,45 @@ mod tests {
         }
     }
 
+    fn render_plain(r: &dyn Results) -> String {
+        let mut buf = Vec::new();
+        r.render(&mut buf, Form::Plain).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn inspect_reports_not_a_thepia_daemon_for_a_plain_binary() {
+        // The test binary itself carries no thepia manifest section.
+        let exe = std::env::current_exe().unwrap();
+        let out = inspect(&exe).expect("inspect ok");
+        assert!(
+            render_plain(out.as_ref()).contains("not a thepia daemon"),
+            "a binary with no manifest reads as not-a-thepia-daemon"
+        );
+    }
+
+    #[test]
+    fn path_shaped_positionals_are_run_not_subjects() {
+        assert!(looks_like_path("./chatd"));
+        assert!(looks_like_path("target/debug/chatd"));
+        assert!(looks_like_path("/abs/chatd"));
+        assert!(looks_like_path("~/chatd"));
+        assert!(!looks_like_path("vscode"));
+        assert!(!looks_like_path("chatd"));
+    }
+
+    #[test]
+    fn inspect_of_a_missing_path_is_a_diagnostic() {
+        let err = inspect(std::path::Path::new("/no/such/binary"))
+            .err()
+            .expect("missing path is an error");
+        let plain = Term {
+            color: false,
+            tty: false,
+        };
+        assert!(err.render(Format::Human, plain).contains("use-inspect"));
+    }
+
     fn temp_home(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("the-use-cmd-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -268,7 +558,12 @@ mod tests {
         let home = temp_home("list");
         let env = UseEnv::at(&home);
         let reg = SubjectRegistry::with_builtins();
-        let built = run_action(&reg, &env, Action::List, plain_human()).unwrap();
+        // A couple of provider rows stand in for thepiad's register (no live hub in a unit test).
+        let providers = vec![
+            ("chat".to_string(), "running".to_string()),
+            ("weather".to_string(), "stopped".to_string()),
+        ];
+        let built = run_action(&reg, &env, Action::List, &providers, plain_human()).unwrap();
         let mut buf = Vec::new();
         UseResults {
             report: built.report,
@@ -283,11 +578,44 @@ mod tests {
         .render(&mut buf, Form::Plain)
         .unwrap();
         let text = String::from_utf8(buf).unwrap();
+        // One table carrying every kind: the extension subject and the provider daemons.
+        assert!(text.contains("SUBJECT"), "has the catalog header: {text}");
+        assert!(text.contains("KIND"), "has the KIND column: {text}");
+        assert!(text.contains("STATE"), "has the STATE column: {text}");
         assert!(
-            text.contains("language-server"),
-            "lists the subject: {text}"
+            text.contains("vscode"),
+            "lists the extension subject: {text}"
+        );
+        assert!(
+            text.contains("extension"),
+            "vscode is kind extension: {text}"
+        );
+        assert!(text.contains("chat"), "lists the provider: {text}");
+        assert!(text.contains("running"), "chat state running: {text}");
+        assert!(
+            text.contains("weather"),
+            "lists the stopped provider: {text}"
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parse_daemons_reads_name_and_state_pairs() {
+        let reply = serde_json::json!({
+            "daemons": [
+                { "name": "chat", "kind": "provider", "state": "running", "pid": 5 },
+                { "name": "weather", "state": "stopped" },
+                { "kind": "provider" },          // no name -> skipped
+            ]
+        });
+        assert_eq!(
+            parse_daemons(&reply),
+            vec![
+                ("chat".to_string(), "running".to_string()),
+                ("weather".to_string(), "stopped".to_string()),
+            ]
+        );
+        assert!(parse_daemons(&serde_json::json!({})).is_empty());
     }
 
     #[test]
@@ -303,13 +631,14 @@ mod tests {
         let built = run_action(
             &reg,
             &env,
-            Action::Enable("language-server".to_string()),
+            Action::Enable("vscode".to_string()),
+            &[],
             plain_human(),
         )
         .unwrap();
         assert_eq!(built.exit, 0);
         assert!(!built.notes.is_empty(), "activate produced notes");
-        assert_eq!(env.enabled_subjects(), vec!["language-server".to_string()]);
+        assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -323,13 +652,14 @@ mod tests {
             &reg,
             &env,
             Action::Enable("nope".to_string()),
+            &[],
             plain_human(),
         )
         .err()
         .expect("unknown subject is an error");
         assert_eq!(err.code, "unknown-subject");
         assert_eq!(err.exit, Exit::NotFound);
-        assert!(err.help.unwrap().contains("language-server"));
+        assert!(err.help.unwrap().contains("vscode"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

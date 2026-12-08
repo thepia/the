@@ -61,14 +61,34 @@ pub fn ensure(src: &Path, dest: &Path) -> std::io::Result<Outcome> {
     }
 }
 
-/// Copy `src` to `dest`, preserving the source's permission bits (so the executable stays
-/// executable). Writes atomically enough for our use: a plain copy over any prior file.
+/// Place `src` at `dest` **unconditionally** (no version check), used to refresh an alias that must
+/// mirror a canonical binary exactly (SPEC-0007 `INS7`: `the`/`th` mirror `thepia`). Same safe
+/// symlink-replacing copy as [`ensure`].
+pub fn mirror(src: &Path, dest: &Path) -> std::io::Result<()> {
+    copy(src, dest)
+}
+
+/// Copy `src` over `dest` via a sibling temp + atomic `rename`. `rename(2)` **replaces the directory
+/// entry without following it**, so a pre-existing **symlink** at `dest` (e.g. a stale `thepia` ->
+/// an old `.app`) is replaced, never written *through* (which would corrupt the symlink's target, a
+/// notarized bundle). Atomic, so a reader never sees a torn binary; the installed file is exec (0755).
 fn copy(src: &Path, dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::copy(src, dest)?;
-    Ok(())
+    let tmp = dest.with_extension("thepia-install-tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(src, &tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&tmp)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmp, perms)?;
+    }
+    std::fs::rename(&tmp, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Read a binary's version by running `<path> --version` and taking the trailing dotted-number token.
@@ -132,6 +152,41 @@ mod tests {
         assert_eq!(parse(Some("thepiad")), None); // not version-like
         assert!(parse(Some("0.4.0")) < parse(Some("0.10.0")));
         assert!(parse(Some("1.0.0")) > parse(Some("0.9.9")));
+    }
+
+    /// Regression (2026-12-07 stale-binary LSP crash): a `dest` that is a **symlink** (the stale
+    /// `thepia` -> an old `.app` that caused the incident) MUST be replaced in place, never written
+    /// *through* to its target. `copy`/`mirror` use temp + rename, so the symlink's target is untouched
+    /// and `dest` becomes a fresh regular file.
+    #[test]
+    fn copy_replaces_a_symlink_without_following_it() {
+        let dir = temp_dir("symlink");
+        let stale_target = dir.join("old-app-binary");
+        std::fs::write(&stale_target, b"STALE").unwrap();
+        let dest = dir.join("thepia");
+        std::os::unix::fs::symlink(&stale_target, &dest).unwrap();
+        let fresh = dir.join("fresh");
+        std::fs::write(&fresh, b"FRESH").unwrap();
+
+        mirror(&fresh, &dest).unwrap();
+
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"FRESH",
+            "dest holds the fresh bytes"
+        );
+        assert!(
+            !std::fs::symlink_metadata(&dest)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dest is a real file now, not the symlink"
+        );
+        assert_eq!(
+            std::fs::read(&stale_target).unwrap(),
+            b"STALE",
+            "the symlink target (the old bundle) was NOT written through"
+        );
     }
 
     #[test]

@@ -12,6 +12,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-the-output = { path = "../the-output", version = "0.5.0" }
+the-output = { path = "../the-output", version = "0.6.0" }
+# thepiad-client (lean, no runtime): the channel-aware control-socket resolver, so `doctor daemon`
+# targets the same per-channel socket (SPEC-0009 CFG2) as the rest of the CLI.
+thepiad-client = { path = "../thepiad-client", version = "0.6.0" }
 clap.workspace = true
 serde_json.workspace = true
