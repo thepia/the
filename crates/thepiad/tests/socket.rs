@@ -565,15 +565,30 @@ fn locate_chatd() -> Option<PathBuf> {
     if chatd.is_file() {
         return Some(chatd);
     }
+    // chatd's binary is gated behind its dev-only `daemon` feature (required-features), so the build
+    // MUST pass it; without the feature cargo errors "requires the features: daemon".
     let ok = std::process::Command::new(env!("CARGO"))
-        .args(["build", "-p", "chatd", "--bin", "chatd"])
+        .args([
+            "build",
+            "-p",
+            "chatd",
+            "--bin",
+            "chatd",
+            "--features",
+            "daemon",
+        ])
         .status()
         .ok()?
         .success();
     (ok && chatd.is_file()).then_some(chatd)
 }
 
+// Opt-in (not in the default gate / `nix flake check`): launches the dev-only `chatd` provider as a
+// real supervised child and waits on async registration. chatd is built only with its `daemon` feature
+// and is NOT a release binary, so a clean release/sandbox build has no valid chatd to launch. Heavy and
+// timing-sensitive; run it deliberately via `just test-provider`.
 #[tokio::test]
+#[ignore = "heavy e2e; launches the dev-only chatd provider — run via `just test-provider`"]
 async fn a_launched_provider_registers_and_the_catalog_reconciles_routability() {
     // Regression (the reported inconsistency): `the use ./chatd` launches chatd, which MUST connect and
     // register its command so `the chat` resolves (the `commands` op lists it); and the `daemons` catalog

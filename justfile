@@ -83,12 +83,12 @@ test:
 # `daemon` feature so its embedded manifest is present, then runs the one `cli_provider` e2e that spawns
 # a real hub + provider and asserts the `the use` catalog and `the <cmd>` surfacing agree. Heavy and
 # environment-sensitive (a stripped/feature-less chatd has no manifest), so it is not in `just test`.
-test-provider:
+test-provider: build-chatd
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo build -p chatd --bin chatd --features daemon
     cargo test -p thepia --test cli_provider -- --ignored --nocapture
+    cargo test -p thepiad --test socket -- --ignored --nocapture
 
 # tractor's daemon-side runtime tests (the router actor + capability-actor contract, SPEC-0009 IMPL3).
 # They live behind the `runtime` feature, which a default `--workspace` run does NOT enable, so they
@@ -225,7 +225,7 @@ chatd:
 # Dev loop (SPEC-0009 CFG2): build a DEV-channel `the` + `thepiad` and (re)start the dev daemon on the
 # dev track (`thepiad-dev.sock`). It matches a `just run` CLI (also dev channel) and leaves any
 # production daemon on `thepiad.sock` untouched. Use this, then `just run <cmd>`, for the dev loop.
-daemon-dev:
+daemon-dev: build-chatd
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
@@ -233,6 +233,16 @@ daemon-dev:
     cargo build --quiet -p thepiad --features dev
     # A dev `the` dials the dev socket; restart spawns the sibling dev thepiad there (SUP: graceful).
     target/debug/the doctor daemon restart
+
+# Build the dev-only `chatd` demo provider (needs its `daemon` feature; never in a release build, see
+# crates/chatd/Cargo.toml). Dev special-case: the dev loop (`daemon-dev`) builds it in addition so
+# `the use ./target/debug/chatd` has a provider to launch; `just test-provider` and the e2e tests build
+# it the same way. A plain `just build` / release build deliberately omits it.
+build-chatd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo build -p chatd --bin chatd --features daemon
 
 # OpenSSF Scorecard (ossf/scorecard) on demand — the same supply-chain / security posture the hosted
 # securityscorecards.dev badge reports (and .github/workflows/scorecard.yml runs in CI), run locally.
