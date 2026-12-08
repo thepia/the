@@ -55,9 +55,10 @@ impl Server {
         }
     }
 
-    /// Like [`start_with`], but point the daemon's config store at an explicit file (so a config test
-    /// writes to a temp path, not the real `~/.thepia/config.toml`).
-    async fn start_with_config(tag: &str, cfg: PathBuf) -> Self {
+    /// Like [`start_with`], but point the daemon's config store at an explicit [`ConfigStore`] (so a
+    /// config test writes to a temp path, not the real `~/.thepia/config.toml`, and can supply a
+    /// schema-validated store to exercise the daemon's CAP7 validation path).
+    async fn start_with_store(tag: &str, store: thepiad::ConfigStore) -> Self {
         let path = temp_sock(tag);
         let (echo, _) = Actor::spawn(None, Echo, ()).await.expect("echo");
         let (ticker, _) = Actor::spawn(None, Ticker, ()).await.expect("ticker");
@@ -65,7 +66,7 @@ impl Server {
         let mut core = Core::new(echo.clone(), ticker.clone()).await;
         core.shutdown = sd_tx.clone();
         core.socket = path.clone();
-        core.config = Arc::new(tokio::sync::Mutex::new(thepiad::ConfigStore::at(cfg)));
+        core.config = Arc::new(tokio::sync::Mutex::new(store));
         let listener = socket::bind(&path).await.expect("bind");
         let handle = tokio::spawn(socket::serve(
             listener,
@@ -221,7 +222,7 @@ async fn config_builtin_round_trips_via_invoke_and_is_advertised() {
     let dir = std::env::temp_dir().join(format!("thepiad-cfg-builtin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = dir.join("config.toml");
-    let srv = Server::start_with_config("config", cfg.clone()).await;
+    let srv = Server::start_with_store("config", thepiad::ConfigStore::at(cfg.clone())).await;
 
     // thepiad advertises `config` as a command, so `the` surfaces it dynamically (and it vanishes when
     // the daemon is down).
@@ -277,6 +278,70 @@ async fn config_builtin_round_trips_via_invoke_and_is_advertised() {
     assert!(
         r.get("err").and_then(|v| v.as_str()).is_some(),
         "a removed key reads back as an error frame: {r}"
+    );
+
+    srv.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn config_set_is_validated_by_the_lenient_schema() {
+    // Proves P1's first-consumer wiring end to end: a thepiad built from its lenient schema
+    // (`thepiad::CONFIG_KEYS`: autostart=Bool, track=Str) validates a `config set` of a known key's
+    // value through the real `invoke` path, while still allowing undeclared keys/tables (lenient).
+    async fn invoke(path: &std::path::Path, args: &[&str]) -> serde_json::Value {
+        let env = tractor::Envelope::request(
+            "config",
+            json!({ "args": args.iter().map(|s| s.to_string()).collect::<Vec<_>>() }),
+        );
+        let mut frame = serde_json::to_value(&env).expect("envelope");
+        frame["op"] = serde_json::Value::String("invoke".into());
+        let mut c = Conn::connect(path).await.expect("connect");
+        c.send(&frame).await.expect("send");
+        c.recv().await.expect("recv").expect("some response")
+    }
+
+    let dir = std::env::temp_dir().join(format!("thepiad-cfg-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = dir.join("config.toml");
+    let store = thepiad::ConfigStore::with_schema(
+        cfg.clone(),
+        thepiad::Schema::lenient(thepiad::CONFIG_KEYS),
+    );
+    let srv = Server::start_with_store("cfg-schema", store).await;
+
+    // A declared key with a bad value is REJECTED (autostart must be a bool) -> err frame, no payload,
+    // and nothing is written to the file.
+    let r = invoke(&srv.path, &["set", "autostart", "notabool"]).await;
+    assert!(
+        r.get("payload").is_none(),
+        "bad value has no success payload: {r}"
+    );
+    assert!(
+        r.get("err")
+            .and_then(|v| v.as_str())
+            .is_some_and(|e| e.contains("bool")),
+        "rejection names the bool kind: {r}"
+    );
+    assert!(
+        !std::fs::read_to_string(&cfg)
+            .map(|s| s.contains("autostart"))
+            .unwrap_or(false),
+        "a rejected set never wrote the key"
+    );
+
+    // The same key with a valid value is accepted and persisted.
+    let r = invoke(&srv.path, &["set", "autostart", "true"]).await;
+    assert_eq!(
+        r.get("payload").and_then(|v| v.as_str()),
+        Some("set autostart = true")
+    );
+
+    // An UNDECLARED key is still allowed (lenient): the shared config.toml must keep foreign keys/tables.
+    let r = invoke(&srv.path, &["set", "mesh.host", "example.com"]).await;
+    assert_eq!(
+        r.get("payload").and_then(|v| v.as_str()),
+        Some("set mesh.host = example.com")
     );
 
     srv.stop().await;
