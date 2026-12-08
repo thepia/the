@@ -105,7 +105,7 @@ impl Core {
             launches: Arc::new(Mutex::new(LaunchManager::new())),
             router,
             socket: std::env::temp_dir().join("thepiad.sock"),
-            config: Arc::new(Mutex::new(ConfigStore::at(ConfigStore::default_path()))),
+            config: Arc::new(Mutex::new(crate::config_store())),
         }
     }
 }

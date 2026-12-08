@@ -5,8 +5,17 @@
 //! file `the-use` records `[use] enabled` in. It is edited with `toml_edit`, so a user's comments and
 //! layout and the-use's tables **survive** a `set`/`unset` round-trip (a whole-file rewrite would not).
 //! Writes are atomic: render to a sibling temp file, then `rename` over the target. Keys are **dotted**
-//! (`mesh.host`) and map to nested TOML tables; values are stored as strings (typed values are a later
-//! refinement, SPEC-0009 CAP7).
+//! (`mesh.host`) and map to nested TOML tables; values are stored as strings.
+//!
+//! ## Typed, schema-validated keys (SPEC-0009 CAP7)
+//!
+//! A [`ConfigStore`] is permissive by default (any dotted key, any string value). A consumer MAY attach
+//! a [`Schema`] via [`ConfigStore::with_schema`] for **typed validation**: a declared key's value is
+//! checked against its [`Kind`] on every `set`, and [`ConfigStore::get_as`] reads it as a typed `T`. The
+//! schema is **mechanism, not policy** (the consumer owns the key list): a **lenient** schema validates
+//! declared keys' values but allows other keys/tables (so `the`'s shared config.toml keeps the-use's
+//! `[use]` and user keys), while a **strict** schema (`reject_unknown`) rejects any undeclared key (a
+//! consumer owning its whole file, e.g. a future `cli` `Settings`). No schema = unchanged behavior.
 //!
 //! This crate is **daemon-side**: CLI / client code reaches config through `thepiad-client`, never here.
 
@@ -15,15 +24,111 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Table, Value, value};
 
+/// The value type a schema-declared config key holds (CAP7). A `set` validates the string value parses
+/// as this; keys not in the schema are governed by [`Schema::reject_unknown`].
+#[derive(Debug, Clone)]
+pub enum Kind {
+    /// Any string (no constraint).
+    Str,
+    /// `true` / `false`.
+    Bool,
+    /// A signed integer (`i64`).
+    Int,
+    /// One of a fixed set of string values.
+    Enum(&'static [&'static str]),
+}
+
+impl Kind {
+    /// Validate `val` against this kind; `Err(reason)` if it does not match.
+    fn check(&self, key: &str, val: &str) -> Result<(), String> {
+        match self {
+            Kind::Str => Ok(()),
+            Kind::Bool => val
+                .parse::<bool>()
+                .map(|_| ())
+                .map_err(|_| format!("`{key}` must be a bool (true/false), got `{val}`")),
+            Kind::Int => val
+                .parse::<i64>()
+                .map(|_| ())
+                .map_err(|_| format!("`{key}` must be an integer, got `{val}`")),
+            Kind::Enum(vals) => {
+                if vals.contains(&val) {
+                    Ok(())
+                } else {
+                    Err(format!("`{key}` must be one of {vals:?}, got `{val}`"))
+                }
+            }
+        }
+    }
+}
+
+/// One known key: its dotted name and the [`Kind`] its value must be.
+#[derive(Debug, Clone)]
+pub struct KeySpec {
+    pub key: &'static str,
+    pub kind: Kind,
+}
+
+/// A consumer-declared schema over a [`ConfigStore`]. Mechanism, not policy: the consumer lists its
+/// known keys + kinds; the store validates values on `set`. `reject_unknown` picks the mode: **lenient**
+/// (`false`) validates declared keys but allows others (the shared config.toml case), **strict**
+/// (`true`) rejects any key not in `keys` (a consumer owning its whole file).
+#[derive(Debug, Clone)]
+pub struct Schema {
+    keys: &'static [KeySpec],
+    reject_unknown: bool,
+}
+
+impl Schema {
+    /// A lenient schema: validate declared keys' values, allow any other key/table.
+    pub const fn lenient(keys: &'static [KeySpec]) -> Self {
+        Self {
+            keys,
+            reject_unknown: false,
+        }
+    }
+
+    /// A strict schema: additionally reject a `set` of any key not declared in `keys`.
+    pub const fn strict(keys: &'static [KeySpec]) -> Self {
+        Self {
+            keys,
+            reject_unknown: true,
+        }
+    }
+
+    /// Validate `key = val`: a declared key's value must match its [`Kind`]; an undeclared key is
+    /// rejected only in strict mode.
+    fn validate(&self, key: &str, val: &str) -> Result<(), String> {
+        match self.keys.iter().find(|k| k.key == key) {
+            Some(spec) => spec.kind.check(key, val),
+            None if self.reject_unknown => Err(format!("`{key}` is not a known config key")),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The plain-TOML config store a daemon owns and serializes writes to.
 pub struct ConfigStore {
     path: PathBuf,
+    schema: Option<Schema>,
 }
 
 impl ConfigStore {
-    /// A store bound to an explicit file (tests, or a daemon that resolves its own path).
+    /// A store bound to an explicit file (tests, or a daemon that resolves its own path). Permissive:
+    /// no schema, any key/value (today's behavior).
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            schema: None,
+        }
+    }
+
+    /// A store bound to `path` that validates every `set` against `schema` (CAP7).
+    pub fn with_schema(path: impl Into<PathBuf>, schema: Schema) -> Self {
+        Self {
+            path: path.into(),
+            schema: Some(schema),
+        }
     }
 
     /// The default plain config file: `$THEPIA_CONFIG_FILE`, else `~/.thepia/config.toml` (`CFG1`).
@@ -48,12 +153,37 @@ impl ConfigStore {
     }
 
     /// Set a dotted `key` to `val` (as a string) and persist atomically. Intermediate tables are
-    /// created; other keys, tables, and comments in the file are preserved.
+    /// created; other keys, tables, and comments in the file are preserved. If a [`Schema`] is attached,
+    /// the value is validated against the key's [`Kind`] first (and, in strict mode, the key must be
+    /// declared), so an invalid write is rejected before touching the file.
     pub fn set(&self, key: &str, val: &str) -> io::Result<()> {
+        if let Some(schema) = &self.schema {
+            schema
+                .validate(key, val)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         let mut doc = self.load()?;
         set_dotted(&mut doc, key, val)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.save(&doc)
+    }
+
+    /// Read a dotted `key` parsed as a typed `T` (CAP7): `Ok(None)` if unset, `Err` if the stored string
+    /// does not parse as `T`. Works for any `T: FromStr` (`bool`, `i64`, `String`, a consumer enum).
+    pub fn get_as<T>(&self, key: &str) -> io::Result<Option<T>>
+    where
+        T: std::str::FromStr,
+        T::Err: std::fmt::Display,
+    {
+        match self.get(key)? {
+            None => Ok(None),
+            Some(s) => s.parse::<T>().map(Some).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("config key `{key}`: {e}"),
+                )
+            }),
+        }
     }
 
     /// Remove a dotted `key`; returns whether it existed. Persists atomically only if something changed.
@@ -237,5 +367,77 @@ mod tests {
             "the-use's [use] table survives: {text}"
         );
         assert!(text.contains("track = \"work\""), "new key present: {text}");
+    }
+
+    fn temp_store_with(schema: Schema) -> ConfigStore {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "the-config-schema-{}-{n}/config.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        ConfigStore::with_schema(path, schema)
+    }
+
+    const SCHEMA_KEYS: &[KeySpec] = &[
+        KeySpec {
+            key: "autostart",
+            kind: Kind::Bool,
+        },
+        KeySpec {
+            key: "track",
+            kind: Kind::Str,
+        },
+        KeySpec {
+            key: "level",
+            kind: Kind::Int,
+        },
+        KeySpec {
+            key: "channel",
+            kind: Kind::Enum(&["release", "dev"]),
+        },
+    ];
+
+    #[test]
+    fn lenient_schema_validates_declared_values_but_allows_other_keys() {
+        let s = temp_store_with(Schema::lenient(SCHEMA_KEYS));
+        // Declared keys are type-checked.
+        s.set("autostart", "true").unwrap();
+        assert!(s.set("autostart", "yes").is_err(), "bad bool rejected");
+        s.set("channel", "dev").unwrap();
+        assert!(s.set("channel", "uat").is_err(), "out-of-enum rejected");
+        // An UNDECLARED key is allowed (lenient): `the`'s shared config.toml holds foreign tables.
+        s.set("use.enabled", "x").unwrap();
+        assert_eq!(s.get("use.enabled").unwrap(), Some("x".to_string()));
+    }
+
+    #[test]
+    fn strict_schema_rejects_unknown_keys() {
+        let s = temp_store_with(Schema::strict(SCHEMA_KEYS));
+        s.set("track", "work").unwrap();
+        let err = s.set("nope", "x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a known config key"));
+        assert!(s.set("level", "high").is_err(), "bad int still rejected");
+    }
+
+    #[test]
+    fn invalid_value_is_rejected_before_touching_the_file() {
+        let s = temp_store_with(Schema::lenient(SCHEMA_KEYS));
+        assert!(s.set("autostart", "nope").is_err());
+        assert!(!s.path().exists(), "a rejected set never wrote the file");
+    }
+
+    #[test]
+    fn get_as_reads_typed_values() {
+        let s = temp_store_with(Schema::lenient(SCHEMA_KEYS));
+        s.set("autostart", "true").unwrap();
+        s.set("level", "7").unwrap();
+        assert_eq!(s.get_as::<bool>("autostart").unwrap(), Some(true));
+        assert_eq!(s.get_as::<i64>("level").unwrap(), Some(7));
+        assert_eq!(s.get_as::<String>("track").unwrap(), None);
+        // A value that does not parse as the requested T is an error, not a silent None.
+        s.set("track", "notabool").unwrap();
+        assert!(s.get_as::<bool>("track").is_err());
     }
 }

@@ -70,9 +70,7 @@ async fn run_daemon() {
         launches: launches.clone(),
         router: router.clone(),
         socket: path.clone(),
-        config: Arc::new(tokio::sync::Mutex::new(thepiad::ConfigStore::at(
-            thepiad::ConfigStore::default_path(),
-        ))),
+        config: Arc::new(tokio::sync::Mutex::new(thepiad::config_store())),
     };
 
     let listener = match socket::bind(&path).await {
