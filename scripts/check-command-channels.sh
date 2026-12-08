@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Channel-discipline gate for command crates.
 #
-# Every command group is a `the-*` crate that implements `the_output::command::Target` and renders
+# Every command group is a `the-*` crate that implements `command::Target` and renders
 # ONLY through `Results` (stdout) + diagnostics (stderr), which the pipeline writes. A command crate
 # must therefore never write output directly. This check fails if one does.
 #
-# Scope: `crates/the-*/src` except `the-output` (which owns the output primitives themselves) and
-# `thepiad` (a resident daemon, NOT a command crate: per the cli-diagnostics rule it writes
+# Scope: `crates/the-*/src` (the `command` crate, which owns the output primitives themselves, is
+# outside this glob by name) except `thepiad` (a resident daemon, NOT a command crate: per the cli-diagnostics rule it writes
 # lifecycle notices to stderr and returns structured diagnostics over its control socket, rather than
 # rendering through the CLI `Results` type). The binary (`crates/the`) legitimately holds no command
 # logic. Keep this wired into `just gate`.
@@ -30,12 +30,11 @@ pattern='e?print(ln)?!|\.emit\(|output::print|io::std(out|err)'
 violations=0
 for dir in crates/the-*/; do
   name="$(basename "$dir")"
-  [ "$name" = "the-output" ] && continue
   [ "$name" = "thepiad" ] && continue
   [ -d "$dir/src" ] || continue
   # Skip `src/bin/` entry points (daemon / CLI drivers follow the stderr channel rule, not Results).
   if hits="$(grep -rnE "$pattern" "$dir/src" --exclude-dir=bin 2>/dev/null)"; then
-    echo "command-channels: $name writes output directly; route it through the_output::command::Results"
+    echo "command-channels: $name writes output directly; route it through command::Results"
     echo "$hits"
     violations=1
   fi

@@ -9,7 +9,7 @@
 //!
 //! This crate is the **self-contained `agents` command group**: besides the logic modules it owns its
 //! clap grammar ([`cli`]) and its command adapter ([`cmd`], which implements
-//! [`the_output::command::Target`] and renders through `the-output`). The binary just registers
+//! [`command::Target`] and renders through `command`). The binary just registers
 //! [`Agents`]. A command group is a crate.
 //!
 //! It reuses the generic lint core from `the-skills` (the frontmatter parser, the security-smoke

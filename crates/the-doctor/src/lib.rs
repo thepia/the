@@ -4,18 +4,18 @@
 //! version, build-id (+ a **stale** flag when the on-disk binary differs, the ensure-fresh signal), pid,
 //! and uptime. The **silent** (hidden, dev/maintenance-only) `the doctor daemon {status|start|stop|restart}`
 //! verbs manage the daemon over its control socket (graceful shutdown, never a hard kill). A routable
-//! `the_output::command::Target`.
+//! `command::Target`.
 
 pub mod daemon;
 
 use std::io::{self, Write};
 
 use clap::Command as ClapCommand;
-use the_output::command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
-use the_output::diag::Diagnostic;
-use the_output::output::Format;
-use the_output::style::Term;
-use the_output::table::{Cell, Column, Human, Report, Table};
+use command::diag::Diagnostic;
+use command::output::Format;
+use command::style::Term;
+use command::table::{Cell, Column, Human, Report, Table};
+use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
 
 pub struct Doctor;
 

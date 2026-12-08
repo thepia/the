@@ -132,7 +132,7 @@ jobs:
       # internal path deps must carry a version and every crates/* dir must be a workspace member.
       - run: cargo test --workspace
       # No `cargo publish` dry-run: `the` is distributed as binaries (npm / Homebrew / Nix / cdn),
-      # not to crates.io. the-output / the-skills are internal path deps that are never published,
+      # not to crates.io. command / the-skills are internal path deps that are never published,
       # so a crates.io dry-run of the top crate cannot resolve them. If crates.io ever becomes a
       # channel, publish the libs bottom-up and restore a dry-run gated on them being released.
 

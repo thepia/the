@@ -26,3 +26,8 @@ pub mod table;
 // command group is a crate implementing `command::Target`; the binary registers each one.
 #[cfg(feature = "cli")]
 pub mod command;
+
+// The command-pipeline types are re-exported at the crate root so consumers write `command::Target`,
+// `command::Registry`, etc. (the crate is named `command`; the `command::command::…` path would stutter).
+#[cfg(feature = "cli")]
+pub use crate::command::*;

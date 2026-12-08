@@ -2,7 +2,7 @@
 # Bump the workspace version and the internal `the-*` path-dependency pins in lockstep.
 #
 # Every crate inherits the workspace version (`version.workspace = true`), and the internal path deps
-# pin that same version (`the-output = { path = "../the-output", version = "X" }`), so a bump must move
+# pin that same version (`command = { path = "../command", version = "X" }`), so a bump must move
 # both or cargo's path-dep requirement no longer matches the published version.
 #
 # Usage: scripts/bump-version.sh patch|minor|major

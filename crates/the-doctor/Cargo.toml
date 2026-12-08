@@ -1,5 +1,5 @@
 # `the doctor` — diagnose thepia: versions, daemon health, and the silent daemon-lifecycle verbs
-# (SPEC-0007 DOC1-4). A routable `the_output::command::Target`, registered into the `the` pipeline.
+# (SPEC-0007 DOC1-4). A routable `command::Target`, registered into the `the` pipeline.
 # Lean: it speaks the thepiad control socket directly (framed JSON over a Unix socket) and resolves the
 # `thepiad` binary by path, so it does NOT depend on the heavy `thepiad` crate (keeps the CLI small).
 [package]
@@ -12,7 +12,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-the-output = { path = "../the-output", version = "0.6.0" }
+command = { path = "../command", version = "0.6.0" }
 # thepiad-client (lean, no runtime): the channel-aware control-socket resolver, so `doctor daemon`
 # targets the same per-channel socket (SPEC-0009 CFG2) as the rest of the CLI.
 thepiad-client = { path = "../thepiad-client", version = "0.6.0" }

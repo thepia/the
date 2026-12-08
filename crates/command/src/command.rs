@@ -8,7 +8,7 @@
 //!
 //! Output is a deliberate second step: [`Target::execute`] returns a [`Results`], and the pipeline
 //! renders it with [`Results::render`] (stdout) and [`Results::render_diagnostics`] (stderr). A
-//! module owns its own view, using the `the-output` crate as a toolkit rather than relying on a
+//! module owns its own view, using the `command` crate as a toolkit rather than relying on a
 //! universal renderer. Streams are injected by the caller ([`dispatch`]), so the whole pipeline is
 //! unit-testable against buffers.
 
@@ -142,7 +142,7 @@ pub struct Invocation {
 
 /// What a command produced, rendered on demand. Execution and output are two steps: a target returns
 /// this, and the pipeline renders it, so a routed or long-running command produces its result once
-/// and the CLI renders it. The render methods own the view, using `the-output` as a toolkit.
+/// and the CLI renders it. The render methods own the view, using `command` as a toolkit.
 pub trait Results {
     /// Write the result (stdout) in `form`. Only the result goes here; diagnostics are rendered by
     /// [`render_diagnostics`](Results::render_diagnostics).

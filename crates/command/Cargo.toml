@@ -1,5 +1,5 @@
 [package]
-name = "the-output"
+name = "command"
 description = "Rustc-quality CLI output primitives (diagnostics, tables, styling, format switch) shared by the Thepia command lines"
 version.workspace = true
 edition.workspace = true

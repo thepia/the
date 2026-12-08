@@ -21,7 +21,7 @@ name = "th"
 path = "src/bin/th.rs"
 
 [dependencies]
-the-output = { path = "../the-output", version = "0.6.0" }
+command = { path = "../command", version = "0.6.0" }
 the-skills = { path = "../the-skills", version = "0.6.0" }
 the-agents = { path = "../the-agents", version = "0.6.0" }
 the-use = { path = "../the-use", version = "0.6.0" }

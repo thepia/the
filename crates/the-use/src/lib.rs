@@ -22,7 +22,7 @@
 
 use std::path::PathBuf;
 
-use the_output::diag::Diagnostic;
+use command::diag::Diagnostic;
 
 pub mod cli;
 pub mod cmd;

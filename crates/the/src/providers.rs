@@ -13,9 +13,9 @@
 use std::io::{self, IsTerminal, Read, Write};
 
 use clap::{Arg, ArgAction, Command as ClapCommand};
+use command::diag::{Diagnostic, Exit};
+use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target};
 use serde_json::{Value, json};
-use the_output::command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target};
-use the_output::diag::{Diagnostic, Exit};
 
 /// The commands currently contributed by providers attached to the live hub, as `(name, about)`.
 /// Any failure (no hub, a malformed reply) yields an empty list: daemon-provided commands are simply
@@ -193,8 +193,8 @@ impl Results for DynResults {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use the_output::command::Registry;
-    use the_output::command::conformance::assert_forms;
+    use command::Registry;
+    use command::conformance::assert_forms;
 
     #[test]
     fn parse_commands_reads_pairs_and_skips_malformed() {

@@ -2,7 +2,7 @@
 #
 # The editor (VS Code and others) spawns ONLY `the proxy lsp`, never `thepiad` directly (POL-07: the
 # extension routes, it does not know the backend). This command resolves the thepiad backend and runs
-# the language server. A routable `the_output::command::Target`, registered into the `the` pipeline.
+# the language server. A routable `command::Target`, registered into the `the` pipeline.
 [package]
 name = "the-proxy"
 version.workspace = true
@@ -13,5 +13,5 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-the-output = { path = "../the-output", version = "0.6.0" }
+command = { path = "../command", version = "0.6.0" }
 clap.workspace = true

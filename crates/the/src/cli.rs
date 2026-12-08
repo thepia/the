@@ -1,13 +1,13 @@
 //! The root command-line surface (clap).
 //!
 //! The root parser carries only the program metadata and the global flags ([`RootCli`]). Each command
-//! group is its own crate implementing [`the_output::command::Target`]; the registry folds their
+//! group is its own crate implementing [`command::Target`]; the registry folds their
 //! grammar onto [`root_command`], and `dispatch` reads the globals from the parsed matches by id
 //! (`format`, `no-header`).
 
 use clap::{CommandFactory, Parser};
 
-use the_output::output::Format;
+use command::output::Format;
 
 /// The root parser: program name/version/about plus the global flags. Command crates contribute the
 /// subcommands onto [`root_command`]; this type exists so the globals are declared with clap's derive
@@ -56,7 +56,7 @@ pub fn root_command() -> clap::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use the_output::command::Target;
+    use command::Target;
 
     #[test]
     fn root_globals_are_valid() {

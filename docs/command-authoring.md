@@ -8,12 +8,12 @@ gate enforces the parts a machine can check.
 
 ```
 argv ──> dispatch ──> Registry.get(id) ──> Target::execute ──> Results ──> render ──> exit
-         (the_output::command, the one shared API)
+         (command, the one shared API)
 ```
 
-- The contract lives in **`the_output::command`** (`crates/the-output/src/command.rs`): `Target`,
+- The contract lives in **`command`** (`crates/command/src/command.rs`): `Target`,
   `Results`, `Ctx`, `Invocation`, `Registry`, `dispatch`, `Form`, `StreamState`, `CommandDescriptor`.
-  Every command crate already depends on `the-output` to render, so there is no separate infra crate.
+  Every command crate already depends on `command` to render, so there is no separate infra crate.
 - Each command group is a `the-*` crate implementing `Target` (the pilot is `the-skills`).
 - The binary (`crates/the`) declares only the root globals (`--format`, `--no-header`), registers each
   command crate, and calls `dispatch`. It holds no command logic.
@@ -35,8 +35,8 @@ argv ──> dispatch ──> Registry.get(id) ──> Target::execute ──> R
      command with a capped summary overrides it).
    - `exit_code()` — `0` = success.
 
-   Build the `the_output::table::Report` once with the `Human`/`Term` matching `ctx.form()`, then let
-   `Report::render` emit plain, ansi, or json. Reuse `the-output` as a toolkit; do not reinvent rendering.
+   Build the `command::table::Report` once with the `Human`/`Term` matching `ctx.form()`, then let
+   `Report::render` emit plain, ansi, or json. Reuse `command` as a toolkit; do not reinvent rendering.
 
 ## Accepting a relative path in the subcommand slot
 
@@ -46,7 +46,7 @@ A command that scans a directory should accept a path given *instead of* a subco
 - add `#[command(external_subcommand)] Path(Vec<String>)` to the subcommand enum — clap captures any
   token that is not a known subcommand instead of rejecting it;
 - in `execute`/routing, pattern-match the captured token with the shared
-  `the_output::command::is_path_like`: a path routes to the default action (additively onto the search),
+  `command::is_path_like`: a path routes to the default action (additively onto the search),
   a non-path is reported as an `unknown-subcommand` usage error (so typos still fail clearly).
 
 Paths given *after* a subcommand (`the <group> lint ..`) are ordinary positionals on that subcommand and
@@ -86,7 +86,7 @@ command crate carries three layers of tests; together they hold the per-crate **
 1. **Drift test** — `descriptors()` must equal the clap subcommand tree (a command added to one but not
    the other is a registration bug). See `descriptors_match_the_clap_tree` in `the-skills`.
 2. **Conformance matrix** — the standard way to prove flexibility. List your subcommands × flags once as
-   an argv matrix and hand it to `the_output::command::conformance::assert_matrix`. For every line it
+   an argv matrix and hand it to `command::conformance::assert_matrix`. For every line it
    runs **plain, ansi, and json** and asserts the cross-form invariants:
    - plain stdout carries no ANSI escapes (color is opt-in, never leaked),
    - ansi stripped of color equals plain (color is the only difference),
@@ -104,7 +104,7 @@ per crate; no crate regresses below 90%. (The binary's residual is the unix argv
 
 ## Checklist for a new command
 
-- [ ] New `the-<name>` crate depending on `the-output` (and its logic crates).
+- [ ] New `the-<name>` crate depending on `command` (and its logic crates).
 - [ ] `cli` grammar (derive), `impl Target` (id / descriptors / augment / execute), `impl Results`.
 - [ ] No direct output — results through `Results` only (`just command-channels`).
 - [ ] `register` it in the binary.

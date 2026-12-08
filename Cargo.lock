@@ -169,6 +169,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
+name = "command"
+version = "0.6.0"
+dependencies = [
+ "anstyle",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -944,9 +953,9 @@ name = "the-agents"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "command",
  "serde",
  "serde_json",
- "the-output",
  "the-skills",
 ]
 
@@ -962,18 +971,9 @@ name = "the-doctor"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "command",
  "serde_json",
- "the-output",
  "thepiad-client",
-]
-
-[[package]]
-name = "the-output"
-version = "0.6.0"
-dependencies = [
- "anstyle",
- "clap",
- "serde_json",
 ]
 
 [[package]]
@@ -981,7 +981,7 @@ name = "the-proxy"
 version = "0.6.0"
 dependencies = [
  "clap",
- "the-output",
+ "command",
 ]
 
 [[package]]
@@ -989,9 +989,9 @@ name = "the-skills"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "command",
  "serde",
  "serde_json",
- "the-output",
  "unicode-normalization",
  "yaml-rust2",
 ]
@@ -1001,8 +1001,8 @@ name = "the-use"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "command",
  "serde_json",
- "the-output",
  "thepiad-client",
  "toml_edit",
  "tractor",
@@ -1013,10 +1013,10 @@ name = "thepia"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "command",
  "serde_json",
  "the-agents",
  "the-doctor",
- "the-output",
  "the-proxy",
  "the-skills",
  "the-use",

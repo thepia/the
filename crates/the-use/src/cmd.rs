@@ -6,11 +6,11 @@
 use std::io::{self, Write};
 
 use clap::{Args, Command, FromArgMatches};
-use the_output::command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
-use the_output::diag::{Diagnostic, Exit};
-use the_output::output::Format;
-use the_output::style::Term;
-use the_output::table::{Cell, Column, Human, Report, Table, Tone};
+use command::diag::{Diagnostic, Exit};
+use command::output::Format;
+use command::style::Term;
+use command::table::{Cell, Column, Human, Report, Table, Tone};
+use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
 
 use crate::cli::{Action, UseArgs};
 use crate::{Subject, SubjectRegistry, UseEnv};
