@@ -14,13 +14,20 @@
 //! **Terminate-never-hang (`VERB7`):** every `Invoke` resolves. A missing provider fails immediately
 //! (`NoProvider`); a provider whose connection drops fails its pending invokes (`ProviderGone`, `SUP9`);
 //! a caller that gave up (its reply port closed) is reaped. A late reply with no waiter is discarded.
+//!
+//! **Stream + cancel (`WIRE7`):** an [`RouterMsg::InvokeStream`] routes a `Stream` request exactly like a
+//! unary invoke (one minted `corr`, parked by `VERB6`), but the correlation stays **open across replies**:
+//! each `verb: Stream` frame the provider sends on that `corr` is delivered as a [`StreamFrame::Item`], and
+//! the single `verb: Reply` terminal (or an error) as the one [`StreamFrame::End`] that releases it. An
+//! [`RouterMsg::Cancel`] names an in-flight `corr`, is forwarded to the owning provider, resolves the caller
+//! terminally, and is idempotent for an unknown corr.
 
 use std::collections::HashMap;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tokio::sync::mpsc;
 
-use crate::Envelope;
+use crate::{Envelope, Verb};
 
 /// Why an [`RouterMsg::Invoke`] could not be answered. The success case is the provider's reply
 /// [`Envelope`]; these are the terminal errors a caller renders as a call-to-action (`VERB7`).
@@ -30,10 +37,43 @@ pub enum InvokeError {
     NoProvider,
     /// The provider's connection dropped before it replied (`SUP9`).
     ProviderGone,
+    /// The caller cancelled the in-flight request/stream (VERB3/`WIRE7`).
+    Cancelled,
 }
 
 /// The outcome of routing one command to its provider: the reply envelope, or a terminal error.
 pub type InvokeResult = Result<Envelope, InvokeError>;
+
+/// One delivery to a streaming caller (`WIRE7`): an intermediate stream item, or the single terminal that
+/// ends the stream. Exactly one [`StreamFrame::End`] is delivered per stream (a clean terminal reply, or a
+/// terminal error — provider gone, cancelled, no provider).
+#[derive(Debug, Clone)]
+pub enum StreamFrame {
+    /// An intermediate stream item: the provider's `verb: Stream` envelope on the request's `corr`.
+    Item(Envelope),
+    /// The stream ended: `Ok(terminal reply envelope)` on a clean finish, or a terminal `Err`.
+    End(InvokeResult),
+}
+
+/// A parked caller awaiting its provider (held in the correlation table by `corr`). A unary reply port
+/// (request/reply, completed once), or a stream frame sink held open across items (`WIRE7`).
+enum Waiter {
+    Unary(RpcReplyPort<InvokeResult>),
+    Stream(mpsc::Sender<StreamFrame>),
+}
+
+/// Resolve a parked caller **terminally** (release the correlation): send a unary reply port its result,
+/// or a stream sink its one [`StreamFrame::End`].
+async fn resolve(waiter: Waiter, result: InvokeResult) {
+    match waiter {
+        Waiter::Unary(port) => {
+            let _ = port.send(result);
+        }
+        Waiter::Stream(tx) => {
+            let _ = tx.send(StreamFrame::End(result)).await;
+        }
+    }
+}
 
 /// A live route to one connected provider: push request envelopes onto its held connection. The
 /// connection *is* the provider's inbox (capability = reference, PAT-08).
@@ -64,8 +104,22 @@ pub enum RouterMsg {
         env: Envelope,
         reply: RpcReplyPort<InvokeResult>,
     },
-    /// A provider's I/O task delivered a reply envelope; match it to its parked invoke by `corr`
-    /// (`VERB6`). An unmatched reply (the caller already timed out) is discarded (`VERB7`).
+    /// The CLI leg for a **stream** (VERB2/`WIRE7`): route a `Stream` request to its provider, delivering
+    /// the provider's `verb: Stream` frames onto `frames` as [`StreamFrame::Item`]s and the terminal as the
+    /// one [`StreamFrame::End`]. The correlation is parked like [`RouterMsg::Invoke`] but **held open across
+    /// items**. A terminal error (no provider, provider gone, cancel) arrives as a single `End(Err(..))`.
+    InvokeStream {
+        env: Envelope,
+        frames: mpsc::Sender<StreamFrame>,
+    },
+    /// Cancel an in-flight request or stream by its `corr` (VERB3/`WIRE7`): forward a `Cancel` envelope to
+    /// the owning provider and resolve the parked caller terminally at once. **Idempotent** — an unknown or
+    /// already-terminated `corr` is a no-op.
+    Cancel { corr: u64 },
+    /// A provider's I/O task delivered a reply envelope; match it to its parked invoke by `corr` (`VERB6`).
+    /// A `verb: Stream` frame is an intermediate item (the correlation stays open); any other verb is the
+    /// terminal that releases it (`WIRE7`). An unmatched frame (the caller already gave up) is discarded
+    /// (`VERB7`).
     Reply { env: Envelope },
     /// The attached commands as `(command, about)`, sorted by command (`CAP5`).
     List {
@@ -78,16 +132,20 @@ pub enum RouterMsg {
 #[derive(Default)]
 pub struct RouterState {
     by_command: HashMap<String, Route>,
-    /// `corr` -> (command, the caller's parked reply port). Bounded by in-flight invokes.
-    pending: HashMap<u64, (String, RpcReplyPort<InvokeResult>)>,
+    /// `corr` -> (command, the caller's parked waiter). Bounded by in-flight invokes/streams.
+    pending: HashMap<u64, (String, Waiter)>,
     next_token: u64,
 }
 
 impl RouterState {
-    /// Reap parked callers that have gone away (their reply port closed, e.g. a `call_t!` timeout), so
-    /// a timed-out invoke cannot leak a correlation entry (`VERB7`). Cheap; run on each routing message.
+    /// Reap parked callers that have gone away (their reply port / frame sink closed, e.g. a `call_t!`
+    /// timeout or a dropped stream receiver), so an abandoned invoke cannot leak a correlation entry
+    /// (`VERB7`). Cheap; run on each routing message.
     fn reap_abandoned(&mut self) {
-        self.pending.retain(|_, (_, port)| !port.is_closed());
+        self.pending.retain(|_, (_, waiter)| match waiter {
+            Waiter::Unary(port) => !port.is_closed(),
+            Waiter::Stream(tx) => !tx.is_closed(),
+        });
     }
 }
 
@@ -127,7 +185,7 @@ impl Actor for Router {
 
             RouterMsg::Unregister { command } => {
                 state.by_command.remove(&command);
-                // SUP9: fail every pending invoke that was awaiting this now-gone provider.
+                // SUP9: fail every pending invoke/stream that was awaiting this now-gone provider.
                 let orphaned: Vec<u64> = state
                     .pending
                     .iter()
@@ -135,8 +193,8 @@ impl Actor for Router {
                     .map(|(corr, _)| *corr)
                     .collect();
                 for corr in orphaned {
-                    if let Some((_, port)) = state.pending.remove(&corr) {
-                        let _ = port.send(Err(InvokeError::ProviderGone));
+                    if let Some((_, waiter)) = state.pending.remove(&corr) {
+                        resolve(waiter, Err(InvokeError::ProviderGone)).await;
                     }
                 }
             }
@@ -154,24 +212,88 @@ impl Actor for Router {
                 state.next_token += 1;
                 let corr = state.next_token;
                 let outbound = route.outbound.clone();
-                state.pending.insert(corr, (command.clone(), reply));
+                state
+                    .pending
+                    .insert(corr, (command.clone(), Waiter::Unary(reply)));
                 // Forward the same envelope stamped with the token. A full/closed outbound means the
                 // provider's I/O task is gone: fail the parked caller now (SUP9/VERB7).
                 if outbound.send(env.with_corr(corr)).await.is_err() {
-                    if let Some((_, port)) = state.pending.remove(&corr) {
-                        let _ = port.send(Err(InvokeError::ProviderGone));
+                    if let Some((_, waiter)) = state.pending.remove(&corr) {
+                        resolve(waiter, Err(InvokeError::ProviderGone)).await;
                     }
                     state.by_command.remove(&command);
                 }
             }
 
+            RouterMsg::InvokeStream { env, frames } => {
+                state.reap_abandoned();
+                let command = env.cap.clone();
+                let Some(route) = state.by_command.get(&command) else {
+                    // No provider: the one terminal End now, never a hang (VERB7/WIRE7).
+                    let _ = frames
+                        .send(StreamFrame::End(Err(InvokeError::NoProvider)))
+                        .await;
+                    return Ok(());
+                };
+                // Mint + park the correlation like a unary invoke, but as a Stream waiter: it stays open
+                // across the provider's Stream frames and is released only on the terminal (WIRE7).
+                state.next_token += 1;
+                let corr = state.next_token;
+                let outbound = route.outbound.clone();
+                state
+                    .pending
+                    .insert(corr, (command.clone(), Waiter::Stream(frames)));
+                // Forward the Stream request (verb preserved) stamped with the token.
+                if outbound.send(env.with_corr(corr)).await.is_err() {
+                    if let Some((_, waiter)) = state.pending.remove(&corr) {
+                        resolve(waiter, Err(InvokeError::ProviderGone)).await;
+                    }
+                    state.by_command.remove(&command);
+                }
+            }
+
+            RouterMsg::Cancel { corr } => {
+                state.reap_abandoned();
+                // Idempotent (WIRE7): an unknown or already-terminated corr is a no-op.
+                let Some((command, waiter)) = state.pending.remove(&corr) else {
+                    return Ok(());
+                };
+                // Tell the owning provider to stop emitting (best-effort); the caller is resolved
+                // regardless, so a provider that already went away never leaves the caller hanging.
+                if let Some(route) = state.by_command.get(&command) {
+                    let outbound = route.outbound.clone();
+                    let _ = outbound
+                        .send(Envelope::cancel(corr, command.as_str()))
+                        .await;
+                }
+                resolve(waiter, Err(InvokeError::Cancelled)).await;
+            }
+
             RouterMsg::Reply { env } => {
                 state.reap_abandoned();
-                // Match to the parked caller by corr (VERB6); an unmatched reply is discarded (VERB7).
-                if let Some(corr) = env.corr
-                    && let Some((_, port)) = state.pending.remove(&corr)
-                {
-                    let _ = port.send(Ok(env));
+                let Some(corr) = env.corr else {
+                    return Ok(());
+                };
+                match env.verb {
+                    // An intermediate stream item (WIRE7): deliver and KEEP the correlation open. Clone the
+                    // sender out so no borrow of `state` is held across the await. A Stream frame for a
+                    // unary or unknown corr is discarded (VERB7).
+                    Verb::Stream => {
+                        let tx = match state.pending.get(&corr) {
+                            Some((_, Waiter::Stream(tx))) => Some(tx.clone()),
+                            _ => None,
+                        };
+                        if let Some(tx) = tx {
+                            let _ = tx.send(StreamFrame::Item(env)).await;
+                        }
+                    }
+                    // The terminal (VERB6): complete and release the correlation. An unmatched terminal
+                    // (the caller already timed out) is discarded (VERB7).
+                    _ => {
+                        if let Some((_, waiter)) = state.pending.remove(&corr) {
+                            resolve(waiter, Ok(env)).await;
+                        }
+                    }
                 }
             }
 
@@ -305,6 +427,144 @@ mod tests {
             .expect("unregister");
         let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
         assert_eq!(list, vec![("adder".to_string(), "adds".to_string())]);
+    }
+
+    // ---- WIRE7: stream + cancel on the envelope transport (WORK-0084 P3) ----
+
+    /// A Stream request routes through the hub: the provider emits N `Stream` frames sharing one corr, a
+    /// terminal `Reply` ends it, and the correlation stays open across the frames (WIRE7).
+    #[tokio::test]
+    async fn stream_request_delivers_items_then_terminal() {
+        let router = spawn_router().await;
+        let mut conn = register(&router, "tail", "log tail").await;
+        let (ftx, mut frx) = mpsc::channel(16);
+        router
+            .send_message(RouterMsg::InvokeStream {
+                env: Envelope::subscribe("tail", json!({ "path": "x.log" })),
+                frames: ftx,
+            })
+            .expect("invoke stream");
+
+        // The hub forwards the Stream request (verb preserved) with a minted corr.
+        let fwd = conn.recv().await.expect("forwarded stream request");
+        assert_eq!(fwd.verb, Verb::Stream);
+        let corr = fwd.corr.expect("hub-assigned corr");
+
+        // The provider emits two items then a terminal reply, all on the same corr.
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::stream_frame(corr, "tail", json!("line-1")),
+            })
+            .expect("item 1");
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::stream_frame(corr, "tail", json!("line-2")),
+            })
+            .expect("item 2");
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::reply(corr, "tail", json!({ "done": true })),
+            })
+            .expect("terminal");
+
+        match frx.recv().await.expect("item 1 arrives") {
+            StreamFrame::Item(e) => assert_eq!(e.payload, json!("line-1")),
+            f => panic!("expected Item, got {f:?}"),
+        }
+        match frx.recv().await.expect("item 2 arrives") {
+            StreamFrame::Item(e) => assert_eq!(e.payload, json!("line-2")),
+            f => panic!("expected Item, got {f:?}"),
+        }
+        match frx.recv().await.expect("terminal arrives") {
+            StreamFrame::End(Ok(e)) => assert_eq!(e.payload, json!({ "done": true })),
+            f => panic!("expected End(Ok), got {f:?}"),
+        }
+    }
+
+    /// A Cancel aborts an in-flight stream at the hub: it is forwarded to the owning provider (so it can
+    /// stop emitting) AND the caller is resolved terminally with `Cancelled`, with no further frames (WIRE7).
+    #[tokio::test]
+    async fn cancel_aborts_stream_and_forwards_to_provider() {
+        let router = spawn_router().await;
+        let mut conn = register(&router, "tail", "log tail").await;
+        let (ftx, mut frx) = mpsc::channel(16);
+        router
+            .send_message(RouterMsg::InvokeStream {
+                env: Envelope::subscribe("tail", json!(null)),
+                frames: ftx,
+            })
+            .expect("invoke stream");
+        let fwd = conn.recv().await.expect("forwarded request");
+        let corr = fwd.corr.expect("corr");
+
+        router
+            .send_message(RouterMsg::Cancel { corr })
+            .expect("cancel");
+
+        // The provider receives a Cancel on the same corr.
+        let c = conn.recv().await.expect("cancel forwarded to provider");
+        assert_eq!(c.verb, Verb::Cancel);
+        assert_eq!(c.corr, Some(corr));
+
+        // The caller's stream ends terminally with Cancelled.
+        match frx.recv().await.expect("terminal arrives") {
+            StreamFrame::End(Err(InvokeError::Cancelled)) => {}
+            f => panic!("expected End(Cancelled), got {f:?}"),
+        }
+    }
+
+    /// A Cancel for an unknown / already-terminated corr is a no-op; the router stays healthy (WIRE7).
+    #[tokio::test]
+    async fn cancel_of_unknown_corr_is_a_noop() {
+        let router = spawn_router().await;
+        let _conn = register(&router, "tail", "demo").await;
+        router
+            .send_message(RouterMsg::Cancel { corr: 999 })
+            .expect("cancel unknown");
+        let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
+        assert_eq!(list.len(), 1, "router still routing after a no-op cancel");
+    }
+
+    /// A provider disconnecting mid-stream fails the open stream terminally (ProviderGone), never a hang
+    /// (SUP9/VERB7 for the stream path).
+    #[tokio::test]
+    async fn stream_fails_when_provider_unregisters() {
+        let router = spawn_router().await;
+        let mut conn = register(&router, "tail", "demo").await;
+        let (ftx, mut frx) = mpsc::channel(16);
+        router
+            .send_message(RouterMsg::InvokeStream {
+                env: Envelope::subscribe("tail", json!(null)),
+                frames: ftx,
+            })
+            .expect("invoke stream");
+        let _fwd = conn.recv().await.expect("forwarded request");
+        router
+            .send_message(RouterMsg::Unregister {
+                command: "tail".to_string(),
+            })
+            .expect("unregister");
+        match frx.recv().await.expect("terminal arrives") {
+            StreamFrame::End(Err(InvokeError::ProviderGone)) => {}
+            f => panic!("expected End(ProviderGone), got {f:?}"),
+        }
+    }
+
+    /// A stream request for an unregistered command is a single terminal error, never a hang (VERB7/WIRE7).
+    #[tokio::test]
+    async fn stream_with_no_provider_is_a_terminal_error() {
+        let router = spawn_router().await;
+        let (ftx, mut frx) = mpsc::channel(16);
+        router
+            .send_message(RouterMsg::InvokeStream {
+                env: Envelope::subscribe("nope", json!(null)),
+                frames: ftx,
+            })
+            .expect("invoke stream");
+        match frx.recv().await.expect("terminal arrives") {
+            StreamFrame::End(Err(InvokeError::NoProvider)) => {}
+            f => panic!("expected End(NoProvider), got {f:?}"),
+        }
     }
 
     #[tokio::test]

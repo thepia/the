@@ -240,6 +240,12 @@ async fn serve_once(
                     let Ok(env) = serde_json::from_value::<Envelope>(req) else {
                         continue; // not an envelope we can route; ignore (VERB7: never wedge)
                     };
+                    // Only a request is served by a one-shot Capability. A forwarded Cancel (WIRE7) must
+                    // never be handed to the capability as a request, and provider-side stream emit
+                    // (a Stream request producing N frames) is P6 — ignore both for now, never reply.
+                    if env.verb != crate::Verb::Request {
+                        continue;
+                    }
                     let answer = match ractor::call!(actor, CapMsg::Invoke, env.payload.clone()) {
                         Ok(v) => v,
                         Err(e) => serde_json::json!({ "err": format!("capability error: {e}") }),

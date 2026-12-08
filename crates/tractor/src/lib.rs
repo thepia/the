@@ -165,7 +165,7 @@ pub mod router;
 #[cfg(feature = "runtime")]
 pub use provider::{Capability, CapabilityActor, run_provider, serve_provider};
 #[cfg(feature = "runtime")]
-pub use router::{InvokeError, InvokeResult, Router, RouterMsg};
+pub use router::{InvokeError, InvokeResult, Router, RouterMsg, StreamFrame};
 
 /// The envelope version byte (`WIRE6`): migrations are mechanical, old frames distinguishable.
 pub const WIRE_V: u8 = 1;
@@ -246,6 +246,50 @@ impl Envelope {
     pub fn with_corr(mut self, corr: u64) -> Self {
         self.corr = Some(corr);
         self
+    }
+
+    /// A **stream** subscription request to `cap` (VERB2/`WIRE7`): like [`Envelope::request`] but
+    /// `verb: Stream`, so the hub keeps the correlation open for N stream frames plus a terminal reply.
+    pub fn subscribe(cap: impl Into<String>, payload: Value) -> Self {
+        let cap = cap.into();
+        Self {
+            v: WIRE_V,
+            to: Address::new(cap.clone()),
+            reply_to: Some(Address::new("cli")),
+            corr: None,
+            verb: Verb::Stream,
+            cap,
+            payload,
+        }
+    }
+
+    /// One intermediate **stream item** from a provider (VERB2/`WIRE7`): `verb: Stream` carrying the
+    /// request's `corr`. The stream ends with an [`Envelope::reply`] on the same `corr` (the terminal).
+    pub fn stream_frame(corr: u64, cap: impl Into<String>, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("cli"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Stream,
+            cap: cap.into(),
+            payload,
+        }
+    }
+
+    /// **Cancel** an in-flight request/stream by its `corr` (VERB3/`WIRE7`). The hub forwards it to the
+    /// owning provider and resolves the caller terminally; routing no further frames for that `corr`.
+    pub fn cancel(corr: u64, cap: impl Into<String>) -> Self {
+        let cap = cap.into();
+        Self {
+            v: WIRE_V,
+            to: Address::new(cap.clone()),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Cancel,
+            cap,
+            payload: Value::Null,
+        }
     }
 }
 

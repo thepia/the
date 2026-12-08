@@ -562,6 +562,11 @@ impl Op for InvokeOp {
                 Ok(Err(InvokeError::ProviderGone)) => {
                     json!({ "err": "provider-gone", "command": command })
                 }
+                // The unary invoke op never issues a cancel, so a Cancelled result is not reachable here
+                // today; surface it honestly rather than panicking if the stream path ever routes through.
+                Ok(Err(InvokeError::Cancelled)) => {
+                    json!({ "err": "cancelled", "command": command })
+                }
                 // call_t! timed out (or the router is gone): the provider never answered in time.
                 Err(_) => json!({ "err": "timeout", "command": command }),
             };
