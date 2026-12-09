@@ -21,15 +21,15 @@ name = "th"
 path = "src/bin/th.rs"
 
 [dependencies]
-command = { path = "../command", version = "0.6.0" }
-the-skills = { path = "../the-skills", version = "0.6.0" }
-the-agents = { path = "../the-agents", version = "0.6.0" }
-the-use = { path = "../the-use", version = "0.6.0" }
-the-proxy = { path = "../the-proxy", version = "0.6.0" }
-the-doctor = { path = "../the-doctor", version = "0.6.0" }
+command = { path = "../command", version = "0.7.0" }
+the-skills = { path = "../the-skills", version = "0.7.0" }
+the-agents = { path = "../the-agents", version = "0.7.0" }
+the-use = { path = "../the-use", version = "0.7.0" }
+the-proxy = { path = "../the-proxy", version = "0.7.0" }
+the-doctor = { path = "../the-doctor", version = "0.7.0" }
 # thepiad-client: the client library used to surface daemon-provided commands from the live hub
 # (SPEC-0009 CAP4) and route them (`invoke`/`request`). Runtime-free; no async runtime pulled in.
-thepiad-client = { path = "../thepiad-client", version = "0.6.0" }
+thepiad-client = { path = "../thepiad-client", version = "0.7.0" }
 clap.workspace = true
 serde_json.workspace = true
 

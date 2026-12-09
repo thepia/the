@@ -9,11 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-command = { path = "../command", version = "0.6.0" }
+command = { path = "../command", version = "0.7.0" }
 # Reuses the generic lint core: the frontmatter parser (`parse::parse`), the security-smoke detection
 # (`smoke::check_smoke`), the environment probe (`locate::Env`), and the `Scope` vocabulary. The
 # agent-specific field rules live here (see `rules`), specializing the shared machinery per WORK-0036.
-the-skills = { path = "../the-skills", version = "0.6.0" }
+the-skills = { path = "../the-skills", version = "0.7.0" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

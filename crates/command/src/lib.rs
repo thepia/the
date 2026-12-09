@@ -27,6 +27,12 @@ pub mod table;
 #[cfg(feature = "cli")]
 pub mod command;
 
+// The serializable nested command grammar (SPEC-0009 CAP11): a provider declares its command tree as
+// data, and `the`/thepiad reconstructs it into a clap parser. Needs clap (reconstruction), so `cli`.
+// The runtime (provider) path, parallel to the compile-time `Target` registry.
+#[cfg(feature = "cli")]
+pub mod grammar;
+
 // The command-pipeline types are re-exported at the crate root so consumers write `command::Target`,
 // `command::Registry`, etc. (the crate is named `command`; the `command::command::…` path would stutter).
 #[cfg(feature = "cli")]

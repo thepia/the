@@ -27,7 +27,7 @@ required-features = ["daemon"]
 [dependencies]
 # tractor (Thepia Routing Actor): the daemon bin uses its `runtime` layer (run_provider / the
 # capability-actor contract + manifest embed), enabled by `daemon`.
-tractor = { path = "../tractor", version = "0.6.0" }
+tractor = { path = "../tractor", version = "0.7.0" }
 serde_json = { workspace = true }
 
 [features]

@@ -17,7 +17,7 @@ name = "thepiad_client"
 path = "src/lib.rs"
 
 [dependencies]
-tractor = { path = "../tractor", version = "0.6.0" }
+tractor = { path = "../tractor", version = "0.7.0" }
 serde_json = { workspace = true }
 # Read-only parse of the user-home bootstrap config (~/.thepia/config.toml) for the SPEC-0009 CFG6
 # autostart gate + launch template. Lean reader; no editing model (that is the daemon-only the-config).

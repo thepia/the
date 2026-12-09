@@ -18,4 +18,5 @@ cli = ["dep:clap"]
 [dependencies]
 anstyle.workspace = true
 clap = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json.workspace = true

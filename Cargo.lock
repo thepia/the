@@ -116,7 +116,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chatd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "tractor",
@@ -170,10 +170,11 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "command"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anstyle",
  "clap",
+ "serde",
  "serde_json",
 ]
 
@@ -950,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "the-agents"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "command",
@@ -961,14 +962,14 @@ dependencies = [
 
 [[package]]
 name = "the-config"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "toml_edit",
 ]
 
 [[package]]
 name = "the-doctor"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "command",
@@ -978,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "the-proxy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "command",
@@ -986,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "the-skills"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "command",
@@ -998,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "the-use"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "command",
@@ -1010,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "thepia"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "command",
@@ -1025,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "thepiad"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "notify",
@@ -1041,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "thepiad-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "toml",
@@ -1212,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "tractor"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "object",
  "ractor",
