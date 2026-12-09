@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tokio::sync::mpsc;
 
+use serde_json::Value;
+
 use crate::{Envelope, Verb};
 
 /// Why an [`RouterMsg::Invoke`] could not be answered. The success case is the provider's reply
@@ -80,6 +82,9 @@ async fn resolve(waiter: Waiter, result: InvokeResult) {
 struct Route {
     /// The provider's one-line description (its registration manifest), for [`RouterMsg::List`].
     about: String,
+    /// The provider's optional **nested command grammar** (SPEC-0009 `CAP11`), as registered: the
+    /// serialized `CommandSpec` the CLI reconstructs into a typed subcommand tree. `None` = opaque tier.
+    grammar: Option<Value>,
     /// Push an outbound request envelope onto the provider's held connection (its I/O task owns the rx).
     outbound: mpsc::Sender<Envelope>,
 }
@@ -92,6 +97,8 @@ pub enum RouterMsg {
     Register {
         command: String,
         about: String,
+        /// The provider's optional nested grammar (`CAP11`); `None` = opaque-tier registration.
+        grammar: Option<Value>,
         outbound: mpsc::Sender<Envelope>,
         ack: RpcReplyPort<()>,
     },
@@ -121,9 +128,9 @@ pub enum RouterMsg {
     /// terminal that releases it (`WIRE7`). An unmatched frame (the caller already gave up) is discarded
     /// (`VERB7`).
     Reply { env: Envelope },
-    /// The attached commands as `(command, about)`, sorted by command (`CAP5`).
+    /// The attached commands as `(command, about, grammar)`, sorted by command (`CAP5`/`CAP11`).
     List {
-        reply: RpcReplyPort<Vec<(String, String)>>,
+        reply: RpcReplyPort<Vec<(String, String, Option<Value>)>>,
     },
 }
 
@@ -175,11 +182,19 @@ impl Actor for Router {
             RouterMsg::Register {
                 command,
                 about,
+                grammar,
                 outbound,
                 ack,
             } => {
                 // Last registration wins (SUP8: re-register is idempotent drop-in).
-                state.by_command.insert(command, Route { about, outbound });
+                state.by_command.insert(
+                    command,
+                    Route {
+                        about,
+                        grammar,
+                        outbound,
+                    },
+                );
                 let _ = ack.send(());
             }
 
@@ -298,10 +313,10 @@ impl Actor for Router {
             }
 
             RouterMsg::List { reply } => {
-                let mut v: Vec<(String, String)> = state
+                let mut v: Vec<(String, String, Option<Value>)> = state
                     .by_command
                     .iter()
-                    .map(|(cmd, route)| (cmd.clone(), route.about.clone()))
+                    .map(|(cmd, route)| (cmd.clone(), route.about.clone(), route.grammar.clone()))
                     .collect();
                 v.sort_by(|a, b| a.0.cmp(&b.0));
                 let _ = reply.send(v);
@@ -328,10 +343,20 @@ mod tests {
         command: &str,
         about: &str,
     ) -> mpsc::Receiver<Envelope> {
+        register_with(router, command, about, None).await
+    }
+
+    async fn register_with(
+        router: &ActorRef<RouterMsg>,
+        command: &str,
+        about: &str,
+        grammar: Option<Value>,
+    ) -> mpsc::Receiver<Envelope> {
         let (tx, rx) = mpsc::channel(16);
         ractor::call!(router, |ack| RouterMsg::Register {
             command: command.to_string(),
             about: about.to_string(),
+            grammar,
             outbound: tx,
             ack,
         })
@@ -416,8 +441,8 @@ mod tests {
         assert_eq!(
             list,
             vec![
-                ("adder".to_string(), "adds".to_string()),
-                ("chat".to_string(), "ping-pong".to_string()),
+                ("adder".to_string(), "adds".to_string(), None),
+                ("chat".to_string(), "ping-pong".to_string(), None),
             ]
         );
         router
@@ -426,7 +451,25 @@ mod tests {
             })
             .expect("unregister");
         let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
-        assert_eq!(list, vec![("adder".to_string(), "adds".to_string())]);
+        assert_eq!(list, vec![("adder".to_string(), "adds".to_string(), None)]);
+    }
+
+    /// A provider that registers a nested grammar (CAP11) has it carried verbatim in the router's List,
+    /// so the `commands` edge can hand it to the CLI for reconstruction.
+    #[tokio::test]
+    async fn list_carries_a_registered_grammar() {
+        let router = spawn_router().await;
+        let grammar = json!({ "name": "hwd", "subcommands": [{ "name": "console" }] });
+        let _conn = register_with(&router, "hwd", "board control", Some(grammar.clone())).await;
+        let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
+        assert_eq!(
+            list,
+            vec![(
+                "hwd".to_string(),
+                "board control".to_string(),
+                Some(grammar)
+            )]
+        );
     }
 
     // ---- WIRE7: stream + cancel on the envelope transport (WORK-0084 P3) ----

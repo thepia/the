@@ -458,6 +458,58 @@ async fn provider_register_invoke_reply_round_trips_through_the_router() {
     srv.stop().await;
 }
 
+/// CAP11 hub carriage: a provider that registers a nested grammar has it returned **verbatim** by the
+/// `commands` edge, so the CLI can reconstruct the typed subcommand tree (the producer side of P5b).
+#[tokio::test]
+async fn commands_carries_a_registered_provider_grammar() {
+    let srv = Server::start("grammar").await;
+
+    // A provider registers `hwd` WITH a nested grammar.
+    let mut provider = Conn::connect(&srv.path).await.expect("connect provider");
+    let grammar = json!({
+        "name": "hwd",
+        "about": "board control",
+        "subcommands": [{ "name": "console", "about": "attach the console" }]
+    });
+    provider
+        .send(&json!({
+            "op": "register", "command": "hwd", "about": "board control",
+            "grammar": grammar.clone()
+        }))
+        .await
+        .expect("register");
+    let ack = provider.recv().await.expect("recv").expect("ack");
+    assert_eq!(ack.get("ok").and_then(|v| v.as_str()), Some("registered"));
+
+    // The `commands` edge returns the grammar verbatim (an opaque-tier command would have none).
+    let mut caller = Conn::connect(&srv.path).await.expect("connect caller");
+    caller
+        .send(&json!({ "op": "commands" }))
+        .await
+        .expect("commands");
+    let resp = tokio::time::timeout(Duration::from_secs(5), caller.recv())
+        .await
+        .expect("reply within 5s")
+        .expect("recv ok")
+        .expect("commands reply");
+    let list = resp
+        .get("commands")
+        .and_then(|c| c.as_array())
+        .expect("commands array");
+    let hwd = list
+        .iter()
+        .find(|e| e.get("command").and_then(|v| v.as_str()) == Some("hwd"))
+        .expect("the registered provider command is listed");
+    assert_eq!(
+        hwd.get("grammar"),
+        Some(&grammar),
+        "the nested grammar is carried verbatim for CLI reconstruction (CAP11)"
+    );
+
+    drop(provider);
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn invoke_with_no_provider_reports_it_without_hang() {
     use tractor::Envelope;

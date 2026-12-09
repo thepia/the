@@ -346,7 +346,11 @@ impl Op for DaemonsOp {
             // (the runtime register does not retain it — durable config will).
             let abouts: std::collections::HashMap<String, String> =
                 ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply })
-                    .map(|pairs| pairs.into_iter().collect())
+                    .map(|rows| {
+                        rows.into_iter()
+                            .map(|(cmd, about, _grammar)| (cmd, about))
+                            .collect()
+                    })
                     .unwrap_or_default();
             let mgr = ctx.core.launches.lock().await;
             let daemons: Vec<Value> = mgr
@@ -464,6 +468,9 @@ impl Op for RegisterOp {
         Box::pin(async move {
             let command = ctx.arg("command").to_string();
             let about = ctx.arg("about").to_string();
+            // The optional nested grammar (CAP11): carried verbatim to the router so the `commands`
+            // edge can hand it to the CLI for reconstruction. Absent = opaque-tier provider.
+            let grammar = ctx.req.get("grammar").cloned();
             // Destructure into disjoint locals so the split stream and the shutdown await don't
             // conflict on a borrow of `ctx` (same shape as SubscribeOp).
             let core = ctx.core;
@@ -479,6 +486,7 @@ impl Op for RegisterOp {
             if ractor::call!(core.router, |ack| RouterMsg::Register {
                 command: command.clone(),
                 about,
+                grammar,
                 outbound: out_tx,
                 ack,
             })
@@ -591,12 +599,16 @@ impl Op for CommandsOp {
                 .iter()
                 .map(|(command, about)| json!({ "command": command, "about": about }))
                 .collect();
-            if let Ok(pairs) = ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
-                list.extend(
-                    pairs
-                        .into_iter()
-                        .map(|(command, about)| json!({ "command": command, "about": about })),
-                );
+            if let Ok(rows) = ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                list.extend(rows.into_iter().map(|(command, about, grammar)| {
+                    let mut entry = json!({ "command": command, "about": about });
+                    // Carry the provider's nested grammar when it registered one (CAP11); omit it
+                    // otherwise so an opaque-tier command stays `{command, about}` (CAP4).
+                    if let Some(g) = grammar {
+                        entry["grammar"] = g;
+                    }
+                    entry
+                }));
             }
             ctx.reply(&json!({ "commands": list })).await
         })

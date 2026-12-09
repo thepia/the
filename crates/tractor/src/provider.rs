@@ -139,6 +139,7 @@ pub fn run_provider<C: Capability>(command: &str, about: &str, capability: C) {
         &socket,
         command,
         about,
+        None,
         capability,
         ReconnectPolicy::default(),
     ));
@@ -176,6 +177,7 @@ pub async fn serve_provider<C: Capability>(
     socket: &Path,
     command: &str,
     about: &str,
+    grammar: Option<Value>,
     capability: C,
     policy: ReconnectPolicy,
 ) -> io::Result<()> {
@@ -191,7 +193,8 @@ pub async fn serve_provider<C: Capability>(
         // backoff below and retries (SUP7); a successful one serves until it drops or we are signalled.
         if let Ok(stream) = UnixStream::connect(socket).await {
             attempt = 0; // a successful connect resets the backoff
-            if let ServeEnd::Signalled = serve_once(stream, command, about, &actor).await {
+            if let ServeEnd::Signalled = serve_once(stream, command, about, &grammar, &actor).await
+            {
                 break;
             }
             // ServeEnd::Disconnected falls through to the backoff + re-attach.
@@ -218,10 +221,15 @@ async fn serve_once(
     mut stream: UnixStream,
     command: &str,
     about: &str,
+    grammar: &Option<Value>,
     actor: &ActorRef<CapMsg>,
 ) -> ServeEnd {
-    // 1. Register the command, then confirm the hub accepted it.
-    let reg = serde_json::json!({ "op": "register", "command": command, "about": about });
+    // 1. Register the command (carrying the optional nested grammar, CAP11), then confirm the hub
+    //    accepted it.
+    let mut reg = serde_json::json!({ "op": "register", "command": command, "about": about });
+    if let Some(g) = grammar {
+        reg["grammar"] = g.clone();
+    }
     if write_frame(&mut stream, &reg).await.is_err() {
         return ServeEnd::Disconnected;
     }
@@ -306,7 +314,7 @@ mod tests {
                 max: Duration::from_millis(100),
                 factor: 2,
             };
-            let _ = serve_provider(&p, "chat", "demo", Echoer, policy).await;
+            let _ = serve_provider(&p, "chat", "demo", None, Echoer, policy).await;
         });
 
         // The hub appears only now. The provider must still find it and register.
