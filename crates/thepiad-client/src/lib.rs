@@ -469,6 +469,10 @@ mod autostart_tests {
                 std::env::set_var("HOME", &home);
                 // Never spawn a real daemon from a unit test: gate autostart off.
                 std::env::set_var("THEPIA_NO_AUTOSTART", "1");
+                // Hermetic reachability: point the probe at a dead socket so an ambient daemon on the
+                // default-track socket (a leftover dev/demo thepiad in temp_dir) cannot make this test
+                // report reachable. `is_reachable` connects to `hub_socket_path`, which honors this var.
+                std::env::set_var("THEPIA_DAEMON_SOCKET", home.join("no-daemon.sock"));
             }
             let reachable = ensure_setup();
             assert!(
@@ -510,14 +514,15 @@ mod autostart_tests {
         });
     }
 
-    // Env is process-global; these two tests mutate HOME / THEPIA_NO_AUTOSTART, so run them under one
-    // mutex to avoid interleaving.
+    // Env is process-global; these tests mutate HOME / THEPIA_NO_AUTOSTART / THEPIA_DAEMON_SOCKET, so run
+    // them under one mutex to avoid interleaving, and save/restore each.
     fn temp_env(f: impl FnOnce()) {
         use std::sync::Mutex;
         static LOCK: Mutex<()> = Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_home = std::env::var_os("HOME");
         let saved_no = std::env::var_os("THEPIA_NO_AUTOSTART");
+        let saved_socket = std::env::var_os("THEPIA_DAEMON_SOCKET");
         f();
         unsafe {
             match saved_home {
@@ -527,6 +532,10 @@ mod autostart_tests {
             match saved_no {
                 Some(v) => std::env::set_var("THEPIA_NO_AUTOSTART", v),
                 None => std::env::remove_var("THEPIA_NO_AUTOSTART"),
+            }
+            match saved_socket {
+                Some(v) => std::env::set_var("THEPIA_DAEMON_SOCKET", v),
+                None => std::env::remove_var("THEPIA_DAEMON_SOCKET"),
             }
         }
     }
