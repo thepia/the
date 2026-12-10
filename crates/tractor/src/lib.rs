@@ -170,6 +170,13 @@ pub use router::{InvokeError, InvokeResult, Router, RouterMsg, StreamFrame};
 /// The envelope version byte (`WIRE6`): migrations are mechanical, old frames distinguishable.
 pub const WIRE_V: u8 = 1;
 
+/// The reserved capability name for an interactive prompt (SPEC-0009 `WIRE8`). A provider-originated
+/// envelope with this `cap` on a live invocation `corr` is a **prompt** (`verb: Request`) the hub
+/// reverse-delivers to the parked caller, or the caller's **answer** (`verb: Reply`) the hub forwards
+/// back to the owning provider; neither releases the correlation. The router inspects only this marker
+/// (a routing decision, like `verb`); the `PromptSpec`/`PromptAnswer` payload stays opaque to it.
+pub const PROMPT_CAP: &str = "prompt";
+
 /// The three message verbs (SPEC-0009 VERB), plus `Reply` for the correlated response (a reply is a
 /// new one-way message matched by `corr`, VERB6) and `Cast` (fire-and-forget, VERB4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +280,37 @@ impl Envelope {
             corr: Some(corr),
             verb: Verb::Stream,
             cap: cap.into(),
+            payload,
+        }
+    }
+
+    /// A provider→caller **prompt** on the live invocation `corr` (SPEC-0009 `WIRE8`): `verb: Request`,
+    /// `cap: PROMPT_CAP`, carrying a `PromptSpec` payload. The hub reverse-delivers it to the parked
+    /// caller of `corr` without releasing the correlation; the caller answers with [`Envelope::prompt_answer`].
+    pub fn prompt(corr: u64, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("cli"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Request,
+            cap: PROMPT_CAP.to_string(),
+            payload,
+        }
+    }
+
+    /// The caller's **answer** to a `WIRE8` prompt on the live invocation `corr`: `verb: Reply`,
+    /// `cap: PROMPT_CAP`, carrying a `PromptAnswer` payload. The hub forwards it to `corr`'s owning
+    /// provider without releasing the correlation (the `cap: PROMPT_CAP` marker keeps it off the terminal
+    /// path).
+    pub fn prompt_answer(corr: u64, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("provider"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Reply,
+            cap: PROMPT_CAP.to_string(),
             payload,
         }
     }

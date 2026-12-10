@@ -21,6 +21,14 @@
 //! the single `verb: Reply` terminal (or an error) as the one [`StreamFrame::End`] that releases it. An
 //! [`RouterMsg::Cancel`] names an in-flight `corr`, is forwarded to the owning provider, resolves the caller
 //! terminally, and is idempotent for an unknown corr.
+//!
+//! **Prompt (`WIRE8`):** a provider has no TTY, so a mid-invocation prompt flows **provider→caller** on the
+//! live `corr`. An [`RouterMsg::InvokePrompting`] parks the caller with a **prompt sink** alongside its
+//! reply port; a provider-originated `verb: Request`, `cap: PROMPT_CAP` frame on that `corr` is
+//! reverse-delivered onto the sink (the correlation stays open, it is not a terminal). The caller answers
+//! with an [`RouterMsg::Answer`] (a `cap: PROMPT_CAP` `Reply`) the hub forwards back to the owning provider,
+//! also without releasing the correlation. Reverse delivery to a parked caller is the one capability WIRE8
+//! adds over WIRE7.
 
 use std::collections::HashMap;
 
@@ -29,7 +37,7 @@ use tokio::sync::mpsc;
 
 use serde_json::Value;
 
-use crate::{Envelope, Verb};
+use crate::{Envelope, PROMPT_CAP, Verb};
 
 /// Why an [`RouterMsg::Invoke`] could not be answered. The success case is the provider's reply
 /// [`Envelope`]; these are the terminal errors a caller renders as a call-to-action (`VERB7`).
@@ -62,6 +70,16 @@ pub enum StreamFrame {
 enum Waiter {
     Unary(RpcReplyPort<InvokeResult>),
     Stream(mpsc::Sender<StreamFrame>),
+}
+
+/// One parked caller in the correlation table: the command it is awaiting, its terminal [`Waiter`], and
+/// an optional `WIRE8` **prompt sink** (present only for a prompting invoke) onto which the hub
+/// reverse-delivers provider-originated prompts on this corr.
+struct Parked {
+    command: String,
+    waiter: Waiter,
+    /// The caller's prompt sink (`WIRE8`); `None` for a non-prompting [`RouterMsg::Invoke`]/`InvokeStream`.
+    prompts: Option<mpsc::Sender<Envelope>>,
 }
 
 /// Resolve a parked caller **terminally** (release the correlation): send a unary reply port its result,
@@ -119,6 +137,20 @@ pub enum RouterMsg {
         env: Envelope,
         frames: mpsc::Sender<StreamFrame>,
     },
+    /// The CLI leg for a **prompting** unary invoke (`WIRE8`): like [`RouterMsg::Invoke`], but the caller
+    /// also supplies a `prompts` sink. A provider-originated prompt (`verb: Request`, `cap: PROMPT_CAP`) on
+    /// the live corr is reverse-delivered onto `prompts` without releasing the correlation; the caller
+    /// renders it and answers via [`RouterMsg::Answer`]. The invocation still completes on `reply` as a
+    /// normal unary terminal (`VERB6`). A plain [`RouterMsg::Invoke`] discards any prompt (no sink).
+    InvokePrompting {
+        env: Envelope,
+        reply: RpcReplyPort<InvokeResult>,
+        prompts: mpsc::Sender<Envelope>,
+    },
+    /// A prompting caller's **answer** to a `WIRE8` prompt: forward `env` (a `cap: PROMPT_CAP` `Reply` on
+    /// the live `corr`) to that corr's owning provider **without releasing** the correlation.
+    /// **Idempotent**: an unknown or already-terminated `corr` is a no-op.
+    Answer { corr: u64, env: Envelope },
     /// Cancel an in-flight request or stream by its `corr` (VERB3/`WIRE7`): forward a `Cancel` envelope to
     /// the owning provider and resolve the parked caller terminally at once. **Idempotent** — an unknown or
     /// already-terminated `corr` is a no-op.
@@ -139,8 +171,9 @@ pub enum RouterMsg {
 #[derive(Default)]
 pub struct RouterState {
     by_command: HashMap<String, Route>,
-    /// `corr` -> (command, the caller's parked waiter). Bounded by in-flight invokes/streams.
-    pending: HashMap<u64, (String, Waiter)>,
+    /// `corr` -> the parked caller ([`Parked`]: command, terminal waiter, optional `WIRE8` prompt sink).
+    /// Bounded by in-flight invokes/streams.
+    pending: HashMap<u64, Parked>,
     next_token: u64,
 }
 
@@ -149,7 +182,7 @@ impl RouterState {
     /// timeout or a dropped stream receiver), so an abandoned invoke cannot leak a correlation entry
     /// (`VERB7`). Cheap; run on each routing message.
     fn reap_abandoned(&mut self) {
-        self.pending.retain(|_, (_, waiter)| match waiter {
+        self.pending.retain(|_, parked| match &parked.waiter {
             Waiter::Unary(port) => !port.is_closed(),
             Waiter::Stream(tx) => !tx.is_closed(),
         });
@@ -204,12 +237,12 @@ impl Actor for Router {
                 let orphaned: Vec<u64> = state
                     .pending
                     .iter()
-                    .filter(|(_, (c, _))| *c == command)
+                    .filter(|(_, parked)| parked.command == command)
                     .map(|(corr, _)| *corr)
                     .collect();
                 for corr in orphaned {
-                    if let Some((_, waiter)) = state.pending.remove(&corr) {
-                        resolve(waiter, Err(InvokeError::ProviderGone)).await;
+                    if let Some(parked) = state.pending.remove(&corr) {
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
                     }
                 }
             }
@@ -227,16 +260,66 @@ impl Actor for Router {
                 state.next_token += 1;
                 let corr = state.next_token;
                 let outbound = route.outbound.clone();
-                state
-                    .pending
-                    .insert(corr, (command.clone(), Waiter::Unary(reply)));
+                state.pending.insert(
+                    corr,
+                    Parked {
+                        command: command.clone(),
+                        waiter: Waiter::Unary(reply),
+                        prompts: None,
+                    },
+                );
                 // Forward the same envelope stamped with the token. A full/closed outbound means the
                 // provider's I/O task is gone: fail the parked caller now (SUP9/VERB7).
                 if outbound.send(env.with_corr(corr)).await.is_err() {
-                    if let Some((_, waiter)) = state.pending.remove(&corr) {
-                        resolve(waiter, Err(InvokeError::ProviderGone)).await;
+                    if let Some(parked) = state.pending.remove(&corr) {
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
                     }
                     state.by_command.remove(&command);
+                }
+            }
+
+            RouterMsg::InvokePrompting {
+                env,
+                reply,
+                prompts,
+            } => {
+                state.reap_abandoned();
+                let command = env.cap.clone();
+                let Some(route) = state.by_command.get(&command) else {
+                    let _ = reply.send(Err(InvokeError::NoProvider));
+                    return Ok(());
+                };
+                state.next_token += 1;
+                let corr = state.next_token;
+                let outbound = route.outbound.clone();
+                // Parked with a prompt sink (WIRE8): a provider prompt on this corr is reverse-delivered
+                // onto `prompts`, the unary result still arrives on `reply`.
+                state.pending.insert(
+                    corr,
+                    Parked {
+                        command: command.clone(),
+                        waiter: Waiter::Unary(reply),
+                        prompts: Some(prompts),
+                    },
+                );
+                if outbound.send(env.with_corr(corr)).await.is_err() {
+                    if let Some(parked) = state.pending.remove(&corr) {
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                    }
+                    state.by_command.remove(&command);
+                }
+            }
+
+            RouterMsg::Answer { corr, env } => {
+                state.reap_abandoned();
+                // Forward the caller's answer to the owning provider WITHOUT releasing the correlation
+                // (WIRE8). Unknown/terminated corr: no-op (idempotent).
+                let Some(parked) = state.pending.get(&corr) else {
+                    return Ok(());
+                };
+                if let Some(route) = state.by_command.get(&parked.command) {
+                    let outbound = route.outbound.clone();
+                    let _ = outbound.send(env.with_corr(corr)).await;
                 }
             }
 
@@ -255,13 +338,18 @@ impl Actor for Router {
                 state.next_token += 1;
                 let corr = state.next_token;
                 let outbound = route.outbound.clone();
-                state
-                    .pending
-                    .insert(corr, (command.clone(), Waiter::Stream(frames)));
+                state.pending.insert(
+                    corr,
+                    Parked {
+                        command: command.clone(),
+                        waiter: Waiter::Stream(frames),
+                        prompts: None,
+                    },
+                );
                 // Forward the Stream request (verb preserved) stamped with the token.
                 if outbound.send(env.with_corr(corr)).await.is_err() {
-                    if let Some((_, waiter)) = state.pending.remove(&corr) {
-                        resolve(waiter, Err(InvokeError::ProviderGone)).await;
+                    if let Some(parked) = state.pending.remove(&corr) {
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
                     }
                     state.by_command.remove(&command);
                 }
@@ -270,18 +358,18 @@ impl Actor for Router {
             RouterMsg::Cancel { corr } => {
                 state.reap_abandoned();
                 // Idempotent (WIRE7): an unknown or already-terminated corr is a no-op.
-                let Some((command, waiter)) = state.pending.remove(&corr) else {
+                let Some(parked) = state.pending.remove(&corr) else {
                     return Ok(());
                 };
                 // Tell the owning provider to stop emitting (best-effort); the caller is resolved
                 // regardless, so a provider that already went away never leaves the caller hanging.
-                if let Some(route) = state.by_command.get(&command) {
+                if let Some(route) = state.by_command.get(&parked.command) {
                     let outbound = route.outbound.clone();
                     let _ = outbound
-                        .send(Envelope::cancel(corr, command.as_str()))
+                        .send(Envelope::cancel(corr, parked.command.as_str()))
                         .await;
                 }
-                resolve(waiter, Err(InvokeError::Cancelled)).await;
+                resolve(parked.waiter, Err(InvokeError::Cancelled)).await;
             }
 
             RouterMsg::Reply { env } => {
@@ -289,13 +377,27 @@ impl Actor for Router {
                 let Some(corr) = env.corr else {
                     return Ok(());
                 };
+                // A provider-originated PROMPT on a live corr (WIRE8): reverse-deliver to the parked
+                // caller's prompt sink and KEEP the correlation open (not a terminal). Clone the sender out
+                // so no borrow of `state` is held across the await. A prompt for an unknown corr, or a
+                // caller with no prompt sink, is discarded (VERB7).
+                if env.verb == Verb::Request && env.cap == PROMPT_CAP {
+                    let sink = state.pending.get(&corr).and_then(|p| p.prompts.clone());
+                    if let Some(tx) = sink {
+                        let _ = tx.send(env).await;
+                    }
+                    return Ok(());
+                }
                 match env.verb {
                     // An intermediate stream item (WIRE7): deliver and KEEP the correlation open. Clone the
                     // sender out so no borrow of `state` is held across the await. A Stream frame for a
                     // unary or unknown corr is discarded (VERB7).
                     Verb::Stream => {
                         let tx = match state.pending.get(&corr) {
-                            Some((_, Waiter::Stream(tx))) => Some(tx.clone()),
+                            Some(Parked {
+                                waiter: Waiter::Stream(tx),
+                                ..
+                            }) => Some(tx.clone()),
                             _ => None,
                         };
                         if let Some(tx) = tx {
@@ -305,8 +407,8 @@ impl Actor for Router {
                     // The terminal (VERB6): complete and release the correlation. An unmatched terminal
                     // (the caller already timed out) is discarded (VERB7).
                     _ => {
-                        if let Some((_, waiter)) = state.pending.remove(&corr) {
-                            resolve(waiter, Ok(env)).await;
+                        if let Some(parked) = state.pending.remove(&corr) {
+                            resolve(parked.waiter, Ok(env)).await;
                         }
                     }
                 }
@@ -608,6 +710,123 @@ mod tests {
             StreamFrame::End(Err(InvokeError::NoProvider)) => {}
             f => panic!("expected End(NoProvider), got {f:?}"),
         }
+    }
+
+    // ---- WIRE8: interactive prompt on the live correlation (WORK-0090 P7) ----
+
+    /// A prompt round-trip: a provider emits a `prompt` Request on the live corr; the hub reverse-delivers
+    /// it to the parked caller's prompt sink (correlation stays open); the caller's answer is forwarded back
+    /// to the provider (also not terminal); the provider's terminal reply then completes the invocation.
+    #[tokio::test]
+    async fn prompt_round_trip_reverse_delivers_and_forwards_answer() {
+        let router = spawn_router().await;
+        let mut conn = register(&router, "flash", "board flash").await;
+
+        let (ptx, mut prx) = mpsc::channel(8);
+        let router2 = router.clone();
+        let caller = tokio::spawn(async move {
+            ractor::call!(router2, |reply| RouterMsg::InvokePrompting {
+                env: Envelope::request("flash", json!({ "board": "msp" })),
+                reply,
+                prompts: ptx,
+            })
+            .expect("call")
+        });
+
+        // The hub forwards the request with a minted corr (invoke is now parked with a prompt sink).
+        let fwd = conn.recv().await.expect("forwarded request");
+        let corr = fwd.corr.expect("hub-assigned corr");
+
+        // The provider emits a confirm prompt on the live corr.
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::prompt(
+                    corr,
+                    json!({ "id": 1, "kind": "confirm", "message": "flash msp?" }),
+                ),
+            })
+            .expect("deliver prompt");
+
+        // Reverse delivery: it lands on the caller's prompt sink, correlation still open.
+        let prompt = prx.recv().await.expect("prompt arrives");
+        assert_eq!(prompt.cap, PROMPT_CAP);
+        assert_eq!(prompt.verb, Verb::Request);
+        assert_eq!(prompt.payload["kind"], "confirm");
+        assert_eq!(prompt.corr, Some(corr));
+
+        // The caller answers; the hub forwards it to the provider on the same corr (not a terminal).
+        router
+            .send_message(RouterMsg::Answer {
+                corr,
+                env: Envelope::prompt_answer(corr, json!({ "id": 1, "value": true })),
+            })
+            .expect("answer");
+        let ans = conn.recv().await.expect("answer forwarded to provider");
+        assert_eq!(ans.verb, Verb::Reply);
+        assert_eq!(ans.cap, PROMPT_CAP);
+        assert_eq!(ans.corr, Some(corr));
+        assert_eq!(ans.payload["value"], true);
+
+        // The provider sends the terminal reply; the invocation completes.
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::reply(corr, "flash", json!({ "flashed": true })),
+            })
+            .expect("terminal");
+        let got = caller.await.expect("join").expect("ok reply");
+        assert_eq!(got.payload, json!({ "flashed": true }));
+    }
+
+    /// A prompt for a **non-prompting** invoke (no prompt sink) is discarded; the invocation completes
+    /// normally on its terminal (VERB7). This is the router-level analog of the off-TTY path: a caller that
+    /// cannot prompt never hangs on one.
+    #[tokio::test]
+    async fn prompt_to_a_non_prompting_invoke_is_discarded() {
+        let router = spawn_router().await;
+        let mut conn = register(&router, "flash", "demo").await;
+        let router2 = router.clone();
+        let caller = tokio::spawn(async move {
+            ractor::call!(router2, |reply| RouterMsg::Invoke {
+                env: Envelope::request("flash", json!(null)),
+                reply,
+            })
+            .expect("call")
+        });
+        let fwd = conn.recv().await.expect("forwarded");
+        let corr = fwd.corr.expect("corr");
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::prompt(corr, json!({ "id": 1, "kind": "confirm", "message": "?" })),
+            })
+            .expect("prompt discarded");
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::reply(corr, "flash", json!("done")),
+            })
+            .expect("terminal");
+        let got = caller.await.expect("join").expect("ok");
+        assert_eq!(got.payload, json!("done"));
+    }
+
+    /// A prompt or an answer for an unknown / already-terminated corr is a no-op (idempotent, VERB7); the
+    /// router stays healthy.
+    #[tokio::test]
+    async fn prompt_and_answer_for_unknown_corr_are_noops() {
+        let router = spawn_router().await;
+        let _conn = register(&router, "flash", "demo").await;
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::prompt(999, json!({ "id": 1, "kind": "line", "message": "?" })),
+            })
+            .expect("prompt unknown");
+        router
+            .send_message(RouterMsg::Answer {
+                corr: 999,
+                env: Envelope::prompt_answer(999, json!({ "id": 1, "value": "x" })),
+            })
+            .expect("answer unknown");
+        let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
+        assert_eq!(list.len(), 1, "router healthy after a no-op prompt/answer");
     }
 
     #[tokio::test]

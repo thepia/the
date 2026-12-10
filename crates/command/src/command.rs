@@ -14,10 +14,13 @@
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
+use std::rc::Rc;
 
 use crate::diag::{Diagnostic, Exit};
 use crate::output::Format;
 use clap::{ArgMatches, Command};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The concrete render target a result is written as. Human output is split into `Plain` (no ANSI)
 /// and `Ansi` (colored) so a module's render is an explicit choice, not a hidden branch; `Json` is
@@ -66,16 +69,158 @@ impl StreamState {
     }
 }
 
-/// Per-invocation context the pipeline threads to every target: the `--format` the user asked for,
-/// `--no-header`, and the resolved color/tty of stdout and stderr. It carries no group-specific
-/// state (a target builds its own scan/scope context from its typed args), so the core never learns
-/// a command's specifics.
+/// The kind of an interactive prompt (SPEC-0009 `WIRE8` / SPEC-0001 `CMD7`). `Confirm` is a yes/no,
+/// `Line` reads a value, `Secret` reads a value without echoing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptKind {
+    Confirm,
+    Line,
+    Secret,
+}
+
+/// A request for one interactive answer (`WIRE8` `PromptSpec`). `id` is the sub-correlation within the
+/// invocation (disambiguates successive prompts and rejects stale answers); `default` is the answer on
+/// bare Enter / the non-interactive fallback (a `Confirm` bool, or a `Line` string). Serde-derived so
+/// the **one** definition serves both the in-process seam and the provider wire (no drift).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptSpec {
+    pub id: u64,
+    pub kind: PromptKind,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub default: Option<Value>,
+}
+
+/// The answer to a [`PromptSpec`] (`WIRE8` `PromptAnswer`): `value` is a bool for `Confirm`, a string
+/// for `Line`/`Secret`. `id` echoes the spec's sub-correlation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptAnswer {
+    pub id: u64,
+    pub value: Value,
+}
+
+impl PromptAnswer {
+    /// A `Confirm` answer.
+    pub fn confirm(id: u64, yes: bool) -> Self {
+        Self {
+            id,
+            value: Value::Bool(yes),
+        }
+    }
+    /// A `Line`/`Secret` answer.
+    pub fn line(id: u64, s: impl Into<String>) -> Self {
+        Self {
+            id,
+            value: Value::String(s.into()),
+        }
+    }
+    /// Read a `Confirm` answer as a bool (any non-`true` JSON reads as `false`).
+    pub fn as_bool(&self) -> bool {
+        self.value.as_bool().unwrap_or(false)
+    }
+    /// Read a `Line`/`Secret` answer as a string.
+    pub fn as_str(&self) -> &str {
+        self.value.as_str().unwrap_or("")
+    }
+}
+
+/// Why a prompt could not be answered (`WIRE8`/`VERB7`: a prompt never blocks forever).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptError {
+    /// No interactive channel and no (pre-)answer for a required prompt: a terminal condition, not a hang.
+    NoAnswer,
+    /// The channel to the answering party was lost (the provider path) or the answer timed out.
+    Unavailable,
+    /// The user actively declined or aborted the prompt (e.g. EOF / Ctrl-C).
+    Declined,
+}
+
+impl PromptError {
+    /// Render as a command [`Diagnostic`] so a prompt that cannot be answered surfaces as a precise,
+    /// actionable CLI error (SPEC-0001 ERR), never a silent hang.
+    pub fn into_diagnostic(self) -> Diagnostic {
+        let (why, fix) = match self {
+            PromptError::NoAnswer => (
+                "this command needs an interactive answer, but stdin is not a terminal",
+                "re-run in a terminal, or pass the answer as a flag",
+            ),
+            PromptError::Unavailable => (
+                "the interactive prompt channel was lost before an answer arrived",
+                "re-run the command",
+            ),
+            PromptError::Declined => ("the prompt was declined", "re-run and confirm to proceed"),
+        };
+        Diagnostic::error("prompt-unanswered", why).help(fix)
+    }
+}
+
+/// The interactive-prompt seam (SPEC-0009 `WIRE8` / SPEC-0001 `CMD7`): a command that needs a confirm,
+/// a line, or a secret asks through this trait instead of touching the TTY directly, so the **same**
+/// command behaves identically in-process (a real TTY impl), across the provider contract (the answer
+/// is round-tripped to the TTY-owning CLI), and in tests (a scripted impl). `prompt` MUST NOT block
+/// forever (`VERB7`): an impl with no way to answer a required prompt returns [`PromptError::NoAnswer`].
+pub trait Interaction: std::fmt::Debug {
+    fn prompt(&self, spec: &PromptSpec) -> Result<PromptAnswer, PromptError>;
+}
+
+/// The default non-interactive interactor: it answers from the spec's `default` when present (bare-Enter
+/// semantics), and otherwise returns [`PromptError::NoAnswer`], never a hang. This is what a pipeline
+/// with no wired interactor (e.g. piped stdout, a daemon with no TTY and no flag pre-answer) uses.
 #[derive(Debug, Clone, Copy)]
+pub struct NoInteraction;
+
+impl Interaction for NoInteraction {
+    fn prompt(&self, spec: &PromptSpec) -> Result<PromptAnswer, PromptError> {
+        match &spec.default {
+            Some(v) => Ok(PromptAnswer {
+                id: spec.id,
+                value: v.clone(),
+            }),
+            None => Err(PromptError::NoAnswer),
+        }
+    }
+}
+
+/// A deterministic [`Interaction`] for tests: it replays a fixed queue of answers in order, matching
+/// each to the prompt's `id`, and returns [`PromptError::NoAnswer`] once the queue is empty (so a test
+/// can assert a command stops asking). Test-support, kept public so consumer crates (the CLI, provider
+/// tests) can drive a prompting command without a TTY. Interior-mutable so it fits the `&self` seam.
+#[derive(Debug, Default)]
+pub struct ScriptedInteraction {
+    answers: std::cell::RefCell<std::collections::VecDeque<PromptAnswer>>,
+}
+
+impl ScriptedInteraction {
+    /// Build from the answers to replay, in ask-order.
+    pub fn new(answers: impl IntoIterator<Item = PromptAnswer>) -> Self {
+        Self {
+            answers: std::cell::RefCell::new(answers.into_iter().collect()),
+        }
+    }
+}
+
+impl Interaction for ScriptedInteraction {
+    fn prompt(&self, _spec: &PromptSpec) -> Result<PromptAnswer, PromptError> {
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .ok_or(PromptError::NoAnswer)
+    }
+}
+
+/// Per-invocation context the pipeline threads to every target: the `--format` the user asked for,
+/// `--no-header`, the resolved color/tty of stdout and stderr, and the optional interactive-prompt
+/// seam ([`Interaction`]). It carries no group-specific state (a target builds its own scan/scope
+/// context from its typed args), so the core never learns a command's specifics.
+#[derive(Debug, Clone)]
 pub struct Ctx {
     format: Format,
     no_header: bool,
     out: StreamState,
     err: StreamState,
+    /// The interactive-prompt seam (`WIRE8`/`CMD7`); `None` = non-interactive (see [`NoInteraction`]).
+    interaction: Option<Rc<dyn Interaction>>,
 }
 
 impl Ctx {
@@ -85,28 +230,61 @@ impl Ctx {
             no_header,
             out,
             err,
+            interaction: None,
         }
     }
 
-    pub fn format(self) -> Format {
+    /// Wire an interactive-prompt seam onto this context (the CLI's TTY impl, or a test's scripted one).
+    #[must_use]
+    pub fn with_interaction(mut self, io: Rc<dyn Interaction>) -> Self {
+        self.interaction = Some(io);
+        self
+    }
+
+    pub fn format(&self) -> Format {
         self.format
     }
 
-    pub fn no_header(self) -> bool {
+    pub fn no_header(&self) -> bool {
         self.no_header
     }
 
-    pub fn stdout(self) -> StreamState {
+    pub fn stdout(&self) -> StreamState {
         self.out
     }
 
-    pub fn stderr(self) -> StreamState {
+    pub fn stderr(&self) -> StreamState {
         self.err
+    }
+
+    /// Ask an interactive prompt (`WIRE8`/`CMD7`). Delegates to the wired [`Interaction`], or to
+    /// [`NoInteraction`] (default-or-`NoAnswer`) when none is wired. Never blocks forever (`VERB7`).
+    pub fn prompt(&self, spec: &PromptSpec) -> Result<PromptAnswer, PromptError> {
+        match &self.interaction {
+            Some(io) => io.prompt(spec),
+            None => NoInteraction.prompt(spec),
+        }
+    }
+
+    /// A convenience `Confirm`: ask `message`, with `default` as the non-interactive / bare-Enter answer.
+    pub fn confirm(
+        &self,
+        id: u64,
+        message: impl Into<String>,
+        default: bool,
+    ) -> Result<bool, PromptError> {
+        self.prompt(&PromptSpec {
+            id,
+            kind: PromptKind::Confirm,
+            message: message.into(),
+            default: Some(Value::Bool(default)),
+        })
+        .map(|a| a.as_bool())
     }
 
     /// Resolve the concrete stdout render [`Form`]: JSON stays JSON; human output is `Ansi` when
     /// stdout is colored, else `Plain`.
-    pub fn form(self) -> Form {
+    pub fn form(&self) -> Form {
         match self.format {
             Format::Json => Form::Json,
             Format::Human => {
@@ -499,6 +677,123 @@ mod tests {
 
     const fn state(color: bool, tty: bool) -> StreamState {
         StreamState { color, tty }
+    }
+
+    fn plain_ctx() -> Ctx {
+        Ctx::new(
+            Format::Human,
+            false,
+            state(false, false),
+            state(false, false),
+        )
+    }
+
+    #[test]
+    fn no_interaction_uses_default_else_no_answer() {
+        // A spec with a default answers from it (bare-Enter / non-interactive fallback).
+        let with_default = PromptSpec {
+            id: 1,
+            kind: PromptKind::Confirm,
+            message: "proceed?".into(),
+            default: Some(Value::Bool(true)),
+        };
+        assert_eq!(
+            NoInteraction.prompt(&with_default),
+            Ok(PromptAnswer::confirm(1, true))
+        );
+        // A required prompt (no default) is a terminal NoAnswer, never a hang (VERB7).
+        let required = PromptSpec {
+            id: 2,
+            kind: PromptKind::Secret,
+            message: "token:".into(),
+            default: None,
+        };
+        assert_eq!(NoInteraction.prompt(&required), Err(PromptError::NoAnswer));
+    }
+
+    #[test]
+    fn ctx_without_interactor_is_non_interactive() {
+        let ctx = plain_ctx();
+        // confirm() carries a default, so it resolves even with no wired interactor.
+        assert_eq!(ctx.confirm(1, "ok?", true), Ok(true));
+        assert_eq!(ctx.confirm(2, "ok?", false), Ok(false));
+        // A required line prompt with no interactor is a terminal NoAnswer.
+        let spec = PromptSpec {
+            id: 3,
+            kind: PromptKind::Line,
+            message: "name:".into(),
+            default: None,
+        };
+        assert_eq!(ctx.prompt(&spec), Err(PromptError::NoAnswer));
+    }
+
+    #[test]
+    fn ctx_with_scripted_interactor_replays_answers_then_stops() {
+        let io = Rc::new(ScriptedInteraction::new([
+            PromptAnswer::confirm(1, true),
+            PromptAnswer::line(2, "secret-value"),
+        ]));
+        let ctx = plain_ctx().with_interaction(io);
+        let a = ctx
+            .prompt(&PromptSpec {
+                id: 1,
+                kind: PromptKind::Confirm,
+                message: "flash?".into(),
+                default: None,
+            })
+            .expect("first answer");
+        assert!(a.as_bool());
+        let b = ctx
+            .prompt(&PromptSpec {
+                id: 2,
+                kind: PromptKind::Secret,
+                message: "token:".into(),
+                default: None,
+            })
+            .expect("second answer");
+        assert_eq!(b.as_str(), "secret-value");
+        // The queue is exhausted: a third ask is a terminal NoAnswer, not a hang.
+        assert_eq!(
+            ctx.prompt(&PromptSpec {
+                id: 3,
+                kind: PromptKind::Line,
+                message: "more?".into(),
+                default: None,
+            }),
+            Err(PromptError::NoAnswer)
+        );
+    }
+
+    #[test]
+    fn prompt_error_renders_an_actionable_diagnostic() {
+        let d = PromptError::NoAnswer.into_diagnostic();
+        let text = d.render(Format::Human, crate::style::Term::PLAIN);
+        assert!(
+            text.contains("prompt-unanswered"),
+            "carries the stable code"
+        );
+        assert!(text.contains("not a terminal"), "says why");
+        assert!(text.contains("flag"), "says the fix");
+    }
+
+    #[test]
+    fn prompt_spec_round_trips_through_json() {
+        // One definition serves both the in-process seam and the WIRE8 provider wire, so it must
+        // serialize cleanly (no drift between the two halves).
+        let spec = PromptSpec {
+            id: 7,
+            kind: PromptKind::Confirm,
+            message: "flash msp?".into(),
+            default: Some(Value::Bool(false)),
+        };
+        let v = serde_json::to_value(&spec).unwrap();
+        assert_eq!(v["kind"], "confirm");
+        assert_eq!(v["id"], 7);
+        let back: PromptSpec = serde_json::from_value(v).unwrap();
+        assert_eq!(back, spec);
+        let ans = PromptAnswer::confirm(7, true);
+        let av = serde_json::to_value(&ans).unwrap();
+        assert_eq!(av["value"], true);
     }
 
     #[test]
