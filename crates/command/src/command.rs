@@ -358,6 +358,75 @@ pub trait Results {
     }
 }
 
+/// A **streaming** result (SPEC-0001 `OUT5`, WORK-0084 P6): a [`Results`] whose `render` emits its frames
+/// **incrementally**, flushing each as it is pulled, instead of buffering one block. Human form writes one
+/// line per frame via a formatter; `--format json` writes **JSONL** (one compact JSON object per line).
+/// The frame source is a **synchronous** iterator, so the output crate stays runtime-free; a producer with
+/// an async source (a SPEC-0009 `WIRE7` stream) bridges it into a blocking iterator (e.g. `std::iter::from_fn`
+/// draining a channel). It fits the existing [`Results`] contract with no signature change: `render`
+/// performs the pull-write-flush loop, so the pipeline and every consumer are unchanged.
+pub struct StreamResult {
+    frames: std::cell::RefCell<Box<dyn Iterator<Item = Value>>>,
+    line: Box<dyn Fn(&Value) -> String>,
+    diagnostics: Vec<Diagnostic>,
+    exit: u8,
+}
+
+impl StreamResult {
+    /// Build a stream from a frame iterator and a human line formatter (one rendered line per frame).
+    pub fn new(
+        frames: impl Iterator<Item = Value> + 'static,
+        line: impl Fn(&Value) -> String + 'static,
+    ) -> Self {
+        Self {
+            frames: std::cell::RefCell::new(Box::new(frames)),
+            line: Box::new(line),
+            diagnostics: Vec::new(),
+            exit: 0,
+        }
+    }
+
+    /// Attach terminal diagnostics (rendered to stderr after the stream) and the stream's exit code, so a
+    /// stream that ends in an error still reports `what/why/fix` + a semantic code (SPEC-0001 ERR).
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: Vec<Diagnostic>, exit: u8) -> Self {
+        self.diagnostics = diagnostics;
+        self.exit = exit;
+        self
+    }
+}
+
+impl Results for StreamResult {
+    fn render(&self, out: &mut dyn Write, form: Form) -> io::Result<()> {
+        let mut frames = self.frames.borrow_mut();
+        for frame in frames.by_ref() {
+            match form {
+                // JSONL: one compact JSON object per line, so a consumer reads it frame-by-frame.
+                Form::Json => {
+                    out.write_all(serde_json::to_string(&frame).unwrap_or_default().as_bytes())?;
+                    out.write_all(b"\n")?;
+                }
+                // Human: one formatted line per frame (color is the formatter's concern if it wants it).
+                Form::Plain | Form::Ansi => {
+                    out.write_all((self.line)(&frame).as_bytes())?;
+                    out.write_all(b"\n")?;
+                }
+            }
+            // Flush each frame so output is live as it arrives, not buffered until the stream ends.
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    fn exit_code(&self) -> u8 {
+        self.exit
+    }
+}
+
 /// The command-economy tier of a command (help grouping / surface governance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -794,6 +863,104 @@ mod tests {
         let ans = PromptAnswer::confirm(7, true);
         let av = serde_json::to_value(&ans).unwrap();
         assert_eq!(av["value"], true);
+    }
+
+    #[test]
+    fn stream_result_renders_frames_incrementally_human_and_jsonl() {
+        let frames = vec![
+            serde_json::json!({ "line": "a" }),
+            serde_json::json!({ "line": "b" }),
+            serde_json::json!({ "line": "c" }),
+        ];
+        // Human: one formatted line per frame.
+        let sr = StreamResult::new(frames.clone().into_iter(), |v| {
+            format!("> {}", v["line"].as_str().unwrap_or(""))
+        });
+        let mut out = Vec::new();
+        sr.render(&mut out, Form::Plain).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "> a\n> b\n> c\n");
+
+        // JSON: JSONL, one object per line, each independently parseable.
+        let sr = StreamResult::new(frames.into_iter(), |_| String::new());
+        let mut out = Vec::new();
+        sr.render(&mut out, Form::Json).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            serde_json::from_str::<Value>(lines[0]).unwrap()["line"],
+            "a"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(lines[2]).unwrap()["line"],
+            "c"
+        );
+    }
+
+    /// The defining P6 property: frames are written **as they are pulled**, not collected-then-written.
+    /// A logging iterator + a logging writer prove the pull/write calls interleave.
+    #[test]
+    fn stream_result_writes_each_frame_as_it_is_pulled() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let log_pull = log.clone();
+        let mut n = 0u32;
+        let frames = std::iter::from_fn(move || {
+            n += 1;
+            if n > 3 {
+                return None;
+            }
+            log_pull.borrow_mut().push(format!("pull {n}"));
+            Some(serde_json::json!({ "n": n }))
+        });
+
+        struct LogWriter(Rc<RefCell<Vec<String>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let s = String::from_utf8_lossy(buf).trim().to_string();
+                if !s.is_empty() {
+                    self.0.borrow_mut().push(format!("write {s}"));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sr = StreamResult::new(frames, |v| format!("n={}", v["n"]));
+        let mut w = LogWriter(log.clone());
+        sr.render(&mut w, Form::Plain).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "pull 1",
+                "write n=1",
+                "pull 2",
+                "write n=2",
+                "pull 3",
+                "write n=3",
+            ],
+            "frames interleave pull and write (incremental), not pull-all-then-write"
+        );
+    }
+
+    #[test]
+    fn stream_result_carries_terminal_diagnostics_and_exit() {
+        let d = Diagnostic::warning("w", "stream ended partial");
+        let sr =
+            StreamResult::new(std::iter::empty(), |_| String::new()).with_diagnostics(vec![d], 3);
+        assert_eq!(sr.exit_code(), 3);
+        let mut err = Vec::new();
+        sr.render_diagnostics(&mut err, Format::Human).unwrap();
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("stream ended partial"),
+            "terminal diagnostics render to stderr after the stream"
+        );
     }
 
     #[test]
