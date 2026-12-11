@@ -34,6 +34,12 @@ pub mod command;
 #[cfg(feature = "cli")]
 pub mod grammar;
 
+// Reconstructing daemon-provided commands (SPEC-0009 CAP4/CAP11) into routable `Target`s, with the dial
+// injected as a `ProviderRoute` so `the`/`cli` share the mechanism unpatched (WORK-0071). Needs clap +
+// the command pipeline, so `cli`.
+#[cfg(feature = "cli")]
+pub mod provider;
+
 // The command-pipeline types are re-exported at the crate root so consumers write `command::Target`,
 // `command::Registry`, etc. (the crate is named `command`; the `command::command::…` path would stutter).
 #[cfg(feature = "cli")]

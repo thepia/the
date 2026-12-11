@@ -42,11 +42,12 @@ fn with_live_providers(mut reg: Registry) -> Registry {
     if invoked_token_needs_daemon(&builtin) {
         thepiad_client::ensure_running();
     }
+    let route = providers::provider_route();
     for pc in providers::live_commands() {
         if builtin.contains(&pc.name) {
             continue;
         }
-        reg = reg.register(pc.into_target());
+        reg = reg.register(pc.into_target(route.clone()));
     }
     reg
 }
