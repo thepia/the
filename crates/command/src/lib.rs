@@ -16,6 +16,7 @@
 //! Rendering only: this crate never owns a transport/wire contract. A daemon's transportable
 //! diagnostic subset lives elsewhere and is rendered through [`diag`] at the CLI boundary.
 
+pub mod check;
 pub mod diag;
 pub mod output;
 pub mod style;
