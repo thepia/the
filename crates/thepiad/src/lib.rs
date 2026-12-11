@@ -16,9 +16,14 @@ pub mod ahp;
 pub mod build;
 pub mod launch;
 pub mod lsp;
+// The daemon entry point as a library function, so `the`'s bin and the `cli` bin build the same daemon
+// (WORK-0094). The bin is a one-line `fn main() { thepiad::run() }`.
+pub mod run;
 pub mod singleton;
 pub mod socket;
 pub mod watchdog;
+
+pub use run::run;
 
 pub use launch::{LaunchManager, Launched, Relationship};
 pub use socket::{Core, DaemonInfo};
