@@ -163,7 +163,10 @@ pub mod provider;
 #[cfg(feature = "runtime")]
 pub mod router;
 #[cfg(feature = "runtime")]
-pub use provider::{Capability, CapabilityActor, run_provider, serve_provider};
+pub use provider::{
+    Capability, CapabilityActor, PromptError, Prompter, PromptingCapability, run_provider,
+    serve_prompting_provider, serve_provider,
+};
 #[cfg(feature = "runtime")]
 pub use router::{InvokeError, InvokeResult, Router, RouterMsg, StreamFrame};
 

@@ -80,6 +80,72 @@ impl<C: Capability> Actor for CapabilityActor<C> {
     }
 }
 
+/// Why a mid-handle prompt could not be answered (SPEC-0009 `WIRE8`, provider side). Terminal, never a
+/// hang (`VERB7`): the caller going away or cancelling ends the prompt instead of blocking forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptError {
+    /// The caller / hub connection went away before an answer arrived (EOF or I/O error).
+    Unavailable,
+    /// The caller cancelled the invocation during the prompt (a `WIRE7` `Cancel` on this corr).
+    Cancelled,
+}
+
+/// The handle a [`PromptingCapability`] uses to ask the caller mid-invocation (SPEC-0009 `WIRE8`). It
+/// borrows the provider's hub connection for the life of one `handle`, writes a provider→caller `prompt`
+/// request on the live `corr`, and reads the caller's answer back, **payload-opaque** (a `Value` in, a
+/// `Value` out; the typed `PromptSpec`/`PromptAnswer` are the boundary's concern, not tractor's). At most
+/// one prompt is outstanding at a time (the sequential `serve_prompting_once` loop guarantees it, `WIRE8`).
+pub struct Prompter<'a, S> {
+    stream: &'a mut S,
+    corr: u64,
+}
+
+impl<'a, S: AsyncReadExt + AsyncWriteExt + Unpin> Prompter<'a, S> {
+    /// Send `payload` as a `prompt` request on the live corr and await the caller's answer payload. The
+    /// answer is the payload of a `cap: PROMPT_CAP` `Reply` on the same corr; a `WIRE7` `Cancel` on this
+    /// corr aborts with [`PromptError::Cancelled`]; a dropped connection is [`PromptError::Unavailable`].
+    pub async fn prompt(&mut self, payload: Value) -> Result<Value, PromptError> {
+        let req = Envelope::prompt(self.corr, payload);
+        let frame = serde_json::to_value(&req).unwrap_or(Value::Null);
+        if write_frame(self.stream, &frame).await.is_err() {
+            return Err(PromptError::Unavailable);
+        }
+        // Read the next frame; it is the answer (sequential serve loop: nothing else is in flight on this
+        // connection except a possible Cancel for this corr).
+        match read_frame(self.stream).await {
+            Ok(Some(v)) => match serde_json::from_value::<Envelope>(v) {
+                Ok(ans)
+                    if ans.verb == crate::Verb::Reply
+                        && ans.cap == crate::PROMPT_CAP
+                        && ans.corr == Some(self.corr) =>
+                {
+                    Ok(ans.payload)
+                }
+                Ok(c) if c.verb == crate::Verb::Cancel && c.corr == Some(self.corr) => {
+                    Err(PromptError::Cancelled)
+                }
+                // Any other frame on a live prompt is a protocol confusion we cannot answer against:
+                // treat as the caller being unavailable rather than blocking (VERB7).
+                _ => Err(PromptError::Unavailable),
+            },
+            _ => Err(PromptError::Unavailable), // EOF / read error: the caller is gone
+        }
+    }
+}
+
+/// A capability that may ask the caller mid-handle (SPEC-0009 `WIRE8`): the prompting cousin of
+/// [`Capability`]. `handle` gets a [`Prompter`] it can `prompt(payload).await` on; a capability that
+/// never prompts just ignores it and returns its result. Async (unlike one-shot [`Capability`]) because
+/// a prompt is a real round-trip to the caller. Served by [`serve_prompting_provider`].
+pub trait PromptingCapability: Send + Sync + 'static {
+    /// Answer one request, optionally prompting the caller first. Returns the response payload.
+    fn handle(
+        &self,
+        payload: Value,
+        prompter: &mut Prompter<'_, UnixStream>,
+    ) -> impl std::future::Future<Output = Value> + Send;
+}
+
 async fn write_frame(s: &mut (impl AsyncWriteExt + Unpin), v: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(v)?;
     s.write_all(&(body.len() as u32).to_be_bytes()).await?;
@@ -274,6 +340,103 @@ async fn serve_once(
     }
 }
 
+/// Like [`serve_provider`] but for a [`PromptingCapability`] that may prompt the caller mid-handle
+/// (`WIRE8`). The capability runs **inline** in the per-connection I/O task (not on a separate actor),
+/// because a prompt must read/write the live hub connection during the handle; the sequential serve loop
+/// keeps at most one request (hence one prompt) in flight, matching the `WIRE8` one-outstanding rule.
+/// Reconnects with backoff like [`serve_provider`] (`SUP7`); graceful on signal (daemon-lifecycle rule).
+pub async fn serve_prompting_provider<C: PromptingCapability>(
+    socket: &Path,
+    command: &str,
+    about: &str,
+    grammar: Option<Value>,
+    capability: C,
+    policy: ReconnectPolicy,
+) -> io::Result<()> {
+    let mut attempt: u32 = 0;
+    loop {
+        if let Ok(stream) = UnixStream::connect(socket).await {
+            attempt = 0;
+            if let ServeEnd::Signalled =
+                serve_prompting_once(stream, command, about, &grammar, &capability).await
+            {
+                break;
+            }
+        }
+        let delay = policy.delay(attempt);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = wait_for_shutdown() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    Ok(())
+}
+
+/// One prompting connection's lifetime: register, then serve forwarded requests by running the
+/// [`PromptingCapability`] **inline** so its `handle` can prompt on the live connection (`WIRE8`). The
+/// capability is lent a [`Prompter`] bound to the request's corr for the duration of its handle; the loop
+/// is sequential, so the stream is free to write the terminal reply once the handle (and any prompt)
+/// returns. Ends as [`ServeEnd::Disconnected`] on any I/O error so the caller re-attaches (`SUP7`).
+async fn serve_prompting_once<C: PromptingCapability>(
+    mut stream: UnixStream,
+    command: &str,
+    about: &str,
+    grammar: &Option<Value>,
+    capability: &C,
+) -> ServeEnd {
+    // 1. Register (carrying the optional nested grammar, CAP11), then confirm the ack.
+    let mut reg = serde_json::json!({ "op": "register", "command": command, "about": about });
+    if let Some(g) = grammar {
+        reg["grammar"] = g.clone();
+    }
+    if write_frame(&mut stream, &reg).await.is_err() {
+        return ServeEnd::Disconnected;
+    }
+    match read_frame(&mut stream).await {
+        Ok(Some(ack)) if ack.get("ok").is_some() => {}
+        _ => return ServeEnd::Disconnected,
+    }
+
+    // 2. Serve each request inline so a handle can prompt on the live connection (WIRE8). A forwarded
+    //    Cancel outside a handle, or stream emit, is not served here (same scope as serve_once).
+    loop {
+        tokio::select! {
+            _ = wait_for_shutdown() => return ServeEnd::Signalled,
+            frame = read_frame(&mut stream) => match frame {
+                Ok(Some(req)) => {
+                    let Ok(env) = serde_json::from_value::<Envelope>(req) else {
+                        continue; // not an envelope we can route; ignore (VERB7: never wedge)
+                    };
+                    if env.verb != crate::Verb::Request {
+                        continue;
+                    }
+                    let Some(corr) = env.corr else {
+                        continue; // a request with no corr cannot be replied to or prompted on
+                    };
+                    // Run the capability inline, lending it the connection to prompt on (WIRE8). The
+                    // Prompter's borrow of `stream` ends with the handle, so the stream is free below.
+                    let answer = {
+                        let mut prompter = Prompter {
+                            stream: &mut stream,
+                            corr,
+                        };
+                        capability.handle(env.payload.clone(), &mut prompter).await
+                    };
+                    let reply = Envelope::reply(corr, &env.cap, answer);
+                    if write_frame(&mut stream, &serde_json::to_value(&reply).unwrap_or(Value::Null))
+                        .await
+                        .is_err()
+                    {
+                        return ServeEnd::Disconnected;
+                    }
+                }
+                _ => return ServeEnd::Disconnected, // clean EOF or read error: the hub is gone
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +500,149 @@ mod tests {
         let reg: Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(reg["op"], "register");
         assert_eq!(reg["command"], "chat");
+
+        provider.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- WIRE8: provider-side prompting capability (WORK-0090 P7 step 5) ----
+
+    /// A prompting capability: ask the caller to confirm, then echo. On a prompt error it reports the
+    /// error kind so a test can assert the never-hang terminal (Cancelled / Unavailable).
+    struct ConfirmThenReport;
+    impl PromptingCapability for ConfirmThenReport {
+        async fn handle(&self, payload: Value, prompter: &mut Prompter<'_, UnixStream>) -> Value {
+            match prompter
+                .prompt(json!({ "id": 1, "kind": "confirm", "message": "proceed?" }))
+                .await
+            {
+                Ok(a) => json!({
+                    "confirmed": a.get("value").cloned().unwrap_or(Value::Null),
+                    "echo": payload,
+                }),
+                Err(e) => json!({ "prompt_err": format!("{e:?}") }),
+            }
+        }
+    }
+
+    /// Spawn a `ConfirmThenReport` prompting provider against a fake hub, register + ack, and return the
+    /// accepted connection + the provider task + the socket path (cleaned up by the caller).
+    async fn spawn_prompting_provider(
+        tag: &str,
+    ) -> (UnixStream, tokio::task::JoinHandle<()>, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("tractor-wire8-{tag}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind hub");
+        let p = path.clone();
+        let provider = tokio::spawn(async move {
+            let policy = ReconnectPolicy {
+                initial: Duration::from_millis(20),
+                max: Duration::from_millis(100),
+                factor: 2,
+            };
+            let _ = serve_prompting_provider(&p, "flash", "demo", None, ConfirmThenReport, policy)
+                .await;
+        });
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("provider connected within 2s")
+            .expect("accept");
+        let reg = read_frame(&mut conn)
+            .await
+            .expect("io")
+            .expect("register frame");
+        assert_eq!(reg["op"], "register");
+        assert_eq!(reg["command"], "flash");
+        write_frame(&mut conn, &json!({ "ok": true }))
+            .await
+            .expect("ack");
+        (conn, provider, path)
+    }
+
+    /// WIRE8 end to end on the provider side: a request triggers a prompt on the live corr; the hub
+    /// (test) answers; the capability resumes and the terminal reply carries both the answer and the echo.
+    #[tokio::test]
+    async fn prompting_capability_round_trips_a_prompt() {
+        let (mut conn, provider, path) = spawn_prompting_provider("rt").await;
+
+        // Hub forwards a request stamped with corr 7.
+        let req = Envelope::request("flash", json!({ "board": "msp" })).with_corr(7);
+        write_frame(&mut conn, &serde_json::to_value(&req).unwrap())
+            .await
+            .expect("send request");
+
+        // The provider emits a prompt on corr 7 (payload opaque: our PromptSpec-shaped Value).
+        let prompt: Envelope = serde_json::from_value(
+            read_frame(&mut conn)
+                .await
+                .expect("io")
+                .expect("prompt frame"),
+        )
+        .unwrap();
+        assert_eq!(prompt.verb, crate::Verb::Request);
+        assert_eq!(prompt.cap, crate::PROMPT_CAP);
+        assert_eq!(prompt.corr, Some(7));
+        assert_eq!(prompt.payload["kind"], "confirm");
+
+        // Answer it; the provider resumes and sends the terminal reply.
+        let ans = Envelope::prompt_answer(7, json!({ "id": 1, "value": true }));
+        write_frame(&mut conn, &serde_json::to_value(&ans).unwrap())
+            .await
+            .expect("answer");
+        let reply: Envelope = serde_json::from_value(
+            read_frame(&mut conn)
+                .await
+                .expect("io")
+                .expect("terminal reply"),
+        )
+        .unwrap();
+        assert_eq!(reply.verb, crate::Verb::Reply);
+        assert_eq!(reply.corr, Some(7));
+        assert_eq!(reply.payload["confirmed"], true);
+        assert_eq!(reply.payload["echo"]["board"], "msp");
+
+        provider.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// WIRE8 never-hang: if the caller sends a `Cancel` on the live corr instead of answering the prompt,
+    /// the prompt aborts terminally (Cancelled) and the invocation still completes (reports the error),
+    /// never blocking the provider.
+    #[tokio::test]
+    async fn prompt_aborts_when_caller_cancels() {
+        let (mut conn, provider, path) = spawn_prompting_provider("cancel").await;
+
+        let req = Envelope::request("flash", json!(null)).with_corr(9);
+        write_frame(&mut conn, &serde_json::to_value(&req).unwrap())
+            .await
+            .expect("send request");
+        // Drain the prompt, then cancel instead of answering.
+        let _prompt = read_frame(&mut conn)
+            .await
+            .expect("io")
+            .expect("prompt frame");
+        let cancel = Envelope::cancel(9, "flash");
+        write_frame(&mut conn, &serde_json::to_value(&cancel).unwrap())
+            .await
+            .expect("cancel");
+
+        let reply: Envelope = serde_json::from_value(
+            read_frame(&mut conn)
+                .await
+                .expect("io")
+                .expect("terminal reply"),
+        )
+        .unwrap();
+        assert_eq!(reply.corr, Some(9));
+        assert!(
+            reply.payload["prompt_err"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Cancelled"),
+            "prompt aborts with Cancelled, never hangs: {:?}",
+            reply.payload
+        );
 
         provider.abort();
         let _ = std::fs::remove_file(&path);
