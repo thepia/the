@@ -11,6 +11,7 @@ pub mod daemon;
 use std::io::{self, Write};
 
 use clap::Command as ClapCommand;
+use command::check::{Check, CheckState, Fix};
 use command::diag::Diagnostic;
 use command::output::Format;
 use command::style::Term;
@@ -93,7 +94,7 @@ impl Target for Doctor {
             }
         }
 
-        let report = Report::new().table("doctor", snapshot_table());
+        let report = Report::new().table("doctor", checks_to_table(&base_checks()));
         Ok(Box::new(DoctorResults {
             report,
             notes,
@@ -104,20 +105,17 @@ impl Target for Doctor {
     }
 }
 
-/// The snapshot table: the CLI, then the daemon's live state (SPEC-0007 DOC1).
-fn snapshot_table() -> Table {
-    let mut t = Table::new(vec![
-        Column::new("what", "WHAT"),
-        Column::new("state", "STATE"),
-        Column::new("version", "VERSION"),
-        Column::new("detail", "DETAIL").max_width(52),
-    ]);
-    t.push(vec![
-        Cell::from("thepia (CLI)"),
-        Cell::from("ok"),
-        Cell::from(env!("CARGO_PKG_VERSION")),
-        Cell::from("command line"),
-    ]);
+/// The doctor's in-process **base checks** (SPEC-0007 `DOC8` / SPEC-0009 `CAP12`): the CLI itself, the local
+/// `thepiad`'s reachability, and the installed-CLI staleness (`DOC7`), produced as standardized [`Check`]s.
+/// These **layer-on** with the `CheckReport`s aggregated from registered daemons (the aggregation
+/// increment), so the whole doctor report is one schema judged by one common logic.
+fn base_checks() -> Vec<Check> {
+    let mut checks = vec![
+        Check::new("cli", "thepia (CLI)", CheckState::Ok, "the")
+            .version(env!("CARGO_PKG_VERSION"))
+            .detail("command line"),
+    ];
+
     match daemon::status() {
         Some(s) => {
             let short: String = s.build_id.chars().take(8).collect();
@@ -126,36 +124,85 @@ fn snapshot_table() -> Table {
             } else {
                 ""
             };
-            t.push(vec![
-                Cell::from("thepiad"),
-                Cell::from("running"),
-                Cell::from(s.version),
-                Cell::from(format!(
-                    "{} build {short}{stale}; pid {}; up {}s",
-                    s.channel, s.pid, s.uptime_secs
-                )),
-            ]);
+            checks.push(
+                Check::new("thepiad", "thepiad", CheckState::Ok, "the")
+                    .version(s.version)
+                    .detail(format!(
+                        "{} build {short}{stale}; pid {}; up {}s",
+                        s.channel, s.pid, s.uptime_secs
+                    )),
+            );
         }
         None => {
+            // A stopped hub is a Warn, not a Fail: it autostarts on demand (CFG6), so it is not a
+            // problem, only a note that nothing is resident yet.
             let where_ = daemon::resolve_thepiad()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not installed".into());
-            t.push(vec![
-                Cell::from("thepiad"),
-                Cell::from("stopped"),
-                Cell::from("-"),
-                Cell::from(format!("not running ({where_})")),
-            ]);
+            checks.push(
+                Check::new("thepiad", "thepiad", CheckState::Warn, "the")
+                    .detail(format!("not running ({where_})"))
+                    .fix(Fix::action(
+                        "thepiad autostarts when a command needs it; start it now to keep it resident",
+                        "the doctor daemon start",
+                    )),
+            );
         }
     }
+
     // SPEC-0007 DOC7: flag a stale / version-skewed install in ~/.thepia/bin (the class behind the
     // stale-re-exec LSP crash). Absent when nothing is installed (nothing to report).
     if let Some((state, version, detail)) = installed_cli_status() {
+        checks.push(install_check_from(&state, version, detail));
+    }
+    checks
+}
+
+/// Map the `installed_cli_status` verdict (`DOC7`) to a [`Check`]: `"stale"` is a `Fail` with a reinstall
+/// fix (tier-2 action); anything else is `Ok`. Pure (unit-tested) so the staleness judgment is checkable
+/// without a filesystem probe.
+fn install_check_from(state: &str, version: String, detail: String) -> Check {
+    let cs = if state == "ok" {
+        CheckState::Ok
+    } else {
+        CheckState::Fail
+    };
+    let check = Check::new("cli-install", "cli install", cs, "the")
+        .version(version)
+        .detail(detail);
+    if cs == CheckState::Fail {
+        check.fix(Fix::action("reinstall the CLI", "the use +vscode"))
+    } else {
+        check
+    }
+}
+
+/// The human label for a check's judged state in the STATE column (`DOC8`): the verdict is uniform across
+/// base and daemon-contributed checks, so STATE is always `ok` / `warn` / `fail` and the specifics live in
+/// DETAIL.
+fn state_label(state: CheckState) -> &'static str {
+    match state {
+        CheckState::Ok => "ok",
+        CheckState::Warn => "warn",
+        CheckState::Fail => "fail",
+    }
+}
+
+/// Render an inventory of [`Check`]s to the doctor table (`DOC8`): WHAT / STATE / VERSION / DETAIL, with
+/// STATE the judged [`CheckState`]. One renderer for base + aggregated daemon checks.
+fn checks_to_table(checks: &[Check]) -> Table {
+    let mut t = Table::new(vec![
+        Column::new("what", "WHAT"),
+        Column::new("state", "STATE"),
+        Column::new("version", "VERSION"),
+        Column::new("detail", "DETAIL").max_width(52),
+    ]);
+    for c in checks {
         t.push(vec![
-            Cell::from("cli install"),
-            Cell::from(state),
-            Cell::from(version),
-            Cell::from(detail),
+            Cell::from(c.title.clone()),
+            Cell::from(state_label(c.state)),
+            Cell::from(c.version.clone().unwrap_or_else(|| "-".into())),
+            Cell::from(c.detail.clone().unwrap_or_default()),
         ]);
     }
     t
@@ -320,21 +367,74 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_table_reports_the_cli_and_a_thepiad_row() {
-        // Env-independent: the CLI row (with its version) and a thepiad row are always present,
+    fn base_checks_report_the_cli_and_a_thepiad_row() {
+        // Env-independent: the CLI check (with its version) and a thepiad check are always present,
         // whether or not a daemon happens to be running on the test host.
-        let rendered = Report::new().table("doctor", snapshot_table()).render(
-            Format::Human,
-            Human {
-                term: Term {
-                    color: false,
-                    tty: false,
-                },
-                header: true,
-            },
+        let checks = base_checks();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "cli" && c.state == CheckState::Ok)
         );
+        assert!(checks.iter().any(|c| c.id == "thepiad"));
+        // Rendered as the judged-state table (DOC8): WHAT/STATE/VERSION/DETAIL.
+        let rendered = Report::new()
+            .table("doctor", checks_to_table(&checks))
+            .render(
+                Format::Human,
+                Human {
+                    term: Term {
+                        color: false,
+                        tty: false,
+                    },
+                    header: true,
+                },
+            );
         assert!(rendered.contains("thepia (CLI)"));
         assert!(rendered.contains(env!("CARGO_PKG_VERSION")));
         assert!(rendered.contains("thepiad"));
+    }
+
+    #[test]
+    fn install_check_maps_stale_to_fail_with_a_reinstall_fix() {
+        // DOC7/DOC8: a stale install is a Fail carrying a tier-2 action fix.
+        let stale = install_check_from(
+            "stale",
+            "0.2.0".into(),
+            "installed 0.2.0, current is 0.6.0".into(),
+        );
+        assert_eq!(stale.state, CheckState::Fail);
+        let fix = stale.fix.expect("stale check carries a fix");
+        assert_eq!(fix.command.as_deref(), Some("the use +vscode"));
+        // An ok install is Ok with no fix.
+        let ok = install_check_from("ok", "0.6.0".into(), "matches current".into());
+        assert_eq!(ok.state, CheckState::Ok);
+        assert!(ok.fix.is_none());
+    }
+
+    #[test]
+    fn checks_to_table_shows_the_judged_state_uniformly() {
+        let checks = vec![
+            Check::new("a", "alpha", CheckState::Ok, "the"),
+            Check::new("b", "beta", CheckState::Warn, "the").detail("heads up"),
+            Check::new("c", "gamma", CheckState::Fail, "the"),
+        ];
+        let rendered = Report::new()
+            .table("doctor", checks_to_table(&checks))
+            .render(
+                Format::Human,
+                Human {
+                    term: Term {
+                        color: false,
+                        tty: false,
+                    },
+                    header: true,
+                },
+            );
+        // STATE column is the judged verdict (ok/warn/fail), uniform across rows.
+        assert!(rendered.contains("ok"));
+        assert!(rendered.contains("warn"));
+        assert!(rendered.contains("fail"));
+        assert!(rendered.contains("heads up"));
     }
 }

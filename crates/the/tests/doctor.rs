@@ -29,8 +29,8 @@ fn the_doctor_daemon_start_status_stop_translates_to_daemon_ops() {
     let start_out = String::from_utf8_lossy(&start.stdout);
     let start_err = String::from_utf8_lossy(&start.stderr);
     assert!(
-        start_out.contains("thepiad") && start_out.contains("running"),
-        "start snapshot should show thepiad running:\n{start_out}"
+        start_out.contains("thepiad") && start_out.contains("pid"),
+        "start snapshot should show thepiad running (a pid + uptime in DETAIL):\n{start_out}"
     );
     assert!(
         start_err.contains("started thepiad"),
@@ -41,8 +41,8 @@ fn the_doctor_daemon_start_status_stop_translates_to_daemon_ops() {
     let status = run(&sock, &["doctor", "daemon", "status"]);
     let status_out = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status_out.contains("running"),
-        "status should show the daemon running:\n{status_out}"
+        status_out.contains("pid"),
+        "status should show the daemon running (a pid + uptime in DETAIL):\n{status_out}"
     );
     // The snapshot reports the daemon's version (DOC1) — the resident build answered the status edge.
     assert!(
@@ -54,8 +54,8 @@ fn the_doctor_daemon_start_status_stop_translates_to_daemon_ops() {
     let stop = run(&sock, &["doctor", "daemon", "stop"]);
     let stop_out = String::from_utf8_lossy(&stop.stdout);
     assert!(
-        stop_out.contains("stopped"),
-        "stop snapshot should show the daemon stopped:\n{stop_out}"
+        stop_out.contains("not running"),
+        "stop snapshot should show the daemon not running:\n{stop_out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
