@@ -93,11 +93,30 @@ pub struct SubjectRegistry {
 }
 
 impl SubjectRegistry {
+    /// An **empty** registry (no built-ins). A consumer that wants only its own subjects starts here;
+    /// most compose onto [`with_builtins`](SubjectRegistry::with_builtins) via [`register`](SubjectRegistry::register).
+    pub fn new() -> Self {
+        Self {
+            subjects: Vec::new(),
+        }
+    }
+
     /// The registry with every built-in subject registered.
     pub fn with_builtins() -> Self {
         Self {
             subjects: vec![Box::new(vscode::VscodeExtension)],
         }
+    }
+
+    /// Register an additional subject: the **public extension seam** (WORK-0071) so a consumer (e.g. `cli`)
+    /// composes its own subjects (identity / iCloud / mesh) **onto** the built-ins instead of forking the
+    /// registry. Chainable, mirroring `command::Registry::register`; registration order is listing order.
+    /// Ids MUST be unique across the composed set; on a collision [`get`](SubjectRegistry::get) resolves to
+    /// the **first** registered (built-ins precede later registrations).
+    #[must_use]
+    pub fn register(mut self, subject: Box<dyn Subject>) -> Self {
+        self.subjects.push(subject);
+        self
     }
 
     /// The subject addressed by `id`, if registered.
@@ -266,6 +285,54 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    /// A stand-in for a cli-overlay subject (identity/iCloud/mesh), registered by composition.
+    struct FakeSubject;
+    impl Subject for FakeSubject {
+        fn id(&self) -> &'static str {
+            "identity"
+        }
+        fn kind(&self) -> &'static str {
+            "overlay"
+        }
+        fn summary(&self) -> &'static str {
+            "a composed host subject"
+        }
+        fn probe(&self, _env: &UseEnv) -> SubjectProbe {
+            SubjectProbe::default()
+        }
+        fn activate(&self, _env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
+            Ok(SubjectOutcome::default())
+        }
+        fn deactivate(&self, _env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
+            Ok(SubjectOutcome::default())
+        }
+    }
+
+    /// SPEC-0007 ONB6: a host composes its own subject onto the built-ins via the public `register` seam
+    /// (no fork), and it is a first-class catalog row routed by id, in registration order.
+    #[test]
+    fn register_composes_a_host_subject_onto_the_builtins() {
+        let reg = SubjectRegistry::with_builtins().register(Box::new(FakeSubject));
+        // The composed subject is routable by id and present in the listing after the built-in.
+        assert!(
+            reg.get("identity").is_some(),
+            "composed subject routes by id"
+        );
+        assert!(reg.get("vscode").is_some(), "built-in still present");
+        assert_eq!(
+            reg.ids(),
+            vec!["vscode", "identity"],
+            "registration order is listing order (built-ins precede)"
+        );
+        // An empty registry starts with nothing; composition builds it up.
+        assert!(SubjectRegistry::new().ids().is_empty());
+    }
 }
 
 #[cfg(test)]
