@@ -38,12 +38,23 @@ pub trait Capability: Send + Sync + 'static {
     /// Answer one request. Returning a [`Value`] keeps the contract codec-agnostic here (`WIRE3` JSON
     /// control plane); a typed/schema'd result (`RES2`) is the boundary's concern, not this trait's.
     fn handle(&self, payload: Value) -> Value;
+
+    /// Opt in to the **doctor/health inventory** (SPEC-0009 `CAP12`, the reserved [`DOCTOR_CAP`](crate::DOCTOR_CAP)):
+    /// return a serialized `CheckReport` describing this provider's health, or `None` (the default) to
+    /// contribute nothing. The serve loop answers a `cap: DOCTOR_CAP` request with this; thepiad aggregates
+    /// it across all providers. Payload-opaque here (a `CheckReport`-shaped [`Value`]); the typed schema
+    /// lives in the `command::check` boundary crate, keeping `tractor` codec-agnostic.
+    fn doctor(&self) -> Option<Value> {
+        None
+    }
 }
 
-/// Messages the capability actor accepts: one request/reply invoke (`VERB1`).
+/// Messages the capability actor accepts.
 pub enum CapMsg {
-    /// Answer `payload` through the reply port.
+    /// Answer `payload` through the reply port (`VERB1`).
     Invoke(Value, RpcReplyPort<Value>),
+    /// Answer the provider's doctor/health report (`CAP12`), or `None` if it contributes no checks.
+    Doctor(RpcReplyPort<Option<Value>>),
 }
 
 /// The generic capability actor (`IMPL3`): wraps a [`Capability`] in a ractor actor so a provider's
@@ -73,6 +84,11 @@ impl<C: Capability> Actor for CapabilityActor<C> {
             CapMsg::Invoke(payload, reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.0.handle(payload));
+                }
+            }
+            CapMsg::Doctor(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.0.doctor());
                 }
             }
         }
@@ -320,9 +336,19 @@ async fn serve_once(
                     if env.verb != crate::Verb::Request {
                         continue;
                     }
-                    let answer = match ractor::call!(actor, CapMsg::Invoke, env.payload.clone()) {
-                        Ok(v) => v,
-                        Err(e) => serde_json::json!({ "err": format!("capability error: {e}") }),
+                    // A doctor/health request (CAP12) is answered from the capability's `doctor()` report,
+                    // not its normal `handle`; a provider that contributes nothing replies `null`.
+                    let answer = if env.cap == crate::DOCTOR_CAP {
+                        match ractor::call!(actor, CapMsg::Doctor) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => Value::Null,
+                            Err(e) => serde_json::json!({ "err": format!("doctor error: {e}") }),
+                        }
+                    } else {
+                        match ractor::call!(actor, CapMsg::Invoke, env.payload.clone()) {
+                            Ok(v) => v,
+                            Err(e) => serde_json::json!({ "err": format!("capability error: {e}") }),
+                        }
                     };
                     if let Some(corr) = env.corr {
                         let reply = Envelope::reply(corr, &env.cap, answer);
@@ -449,6 +475,67 @@ mod tests {
         fn handle(&self, payload: Value) -> Value {
             json!({ "echo": payload })
         }
+    }
+
+    /// An Echoer that also opts into the doctor inventory (CAP12) with one `ok` check.
+    struct HealthyEchoer;
+    impl Capability for HealthyEchoer {
+        fn handle(&self, payload: Value) -> Value {
+            json!({ "echo": payload })
+        }
+        fn doctor(&self) -> Option<Value> {
+            Some(json!({
+                "v": 1,
+                "source": "echoer",
+                "checks": [{ "id": "echo", "title": "echoer", "state": "ok", "source": "echoer" }]
+            }))
+        }
+    }
+
+    /// CAP12: a `cap: DOCTOR_CAP` request is answered from the capability's `doctor()` report, not its
+    /// normal `handle`.
+    #[tokio::test]
+    async fn serve_answers_a_doctor_request_from_the_capability_report() {
+        let path = std::env::temp_dir().join(format!("tractor-doctor-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind hub");
+        let p = path.clone();
+        let provider = tokio::spawn(async move {
+            let policy = ReconnectPolicy {
+                initial: Duration::from_millis(20),
+                max: Duration::from_millis(100),
+                factor: 2,
+            };
+            let _ = serve_provider(&p, "echo", "demo", None, HealthyEchoer, policy).await;
+        });
+
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("provider connected")
+            .expect("accept");
+        // Register + ack.
+        let reg = read_frame(&mut conn).await.expect("io").expect("register");
+        assert_eq!(reg["command"], "echo");
+        write_frame(&mut conn, &json!({ "ok": true }))
+            .await
+            .expect("ack");
+
+        // A doctor request on the reserved cap → answered from doctor().
+        let req =
+            serde_json::to_value(Envelope::request(crate::DOCTOR_CAP, json!(null)).with_corr(5))
+                .unwrap();
+        write_frame(&mut conn, &req)
+            .await
+            .expect("send doctor request");
+        let reply: Envelope =
+            serde_json::from_value(read_frame(&mut conn).await.expect("io").expect("reply"))
+                .unwrap();
+        assert_eq!(reply.corr, Some(5));
+        assert_eq!(reply.payload["source"], "echoer");
+        assert_eq!(reply.payload["checks"][0]["state"], "ok");
+
+        provider.abort();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

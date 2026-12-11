@@ -188,6 +188,12 @@ pub const WIRE_V: u8 = 1;
 /// (a routing decision, like `verb`); the `PromptSpec`/`PromptAnswer` payload stays opaque to it.
 pub const PROMPT_CAP: &str = "prompt";
 
+/// The reserved capability name for the **doctor/health** inventory (SPEC-0009 `CAP12`). A provider
+/// **opts in** by answering a `Request` on this cap with a `CheckReport` payload; thepiad fans a
+/// `cap: DOCTOR_CAP` request out to every registered provider and aggregates the reports so `the doctor`
+/// renders one judged inventory. A provider that does not answer contributes nothing (silent default).
+pub const DOCTOR_CAP: &str = "doctor";
+
 /// The three message verbs (SPEC-0009 VERB), plus `Reply` for the correlated response (a reply is a
 /// new one-way message matched by `corr`, VERB6) and `Cast` (fire-and-forget, VERB4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -129,6 +129,15 @@ pub enum RouterMsg {
         env: Envelope,
         reply: RpcReplyPort<InvokeResult>,
     },
+    /// Route `env` to the provider registered under `command` **regardless of the envelope's `cap`**, so
+    /// the hub can send a provider a cross-cutting request (e.g. a `cap: DOCTOR_CAP` health request, `CAP12`)
+    /// it is not registered under. Parks a unary waiter exactly like [`RouterMsg::Invoke`]; `NoProvider`
+    /// if nothing is registered under `command`.
+    InvokeOn {
+        command: String,
+        env: Envelope,
+        reply: RpcReplyPort<InvokeResult>,
+    },
     /// The CLI leg for a **stream** (VERB2/`WIRE7`): route a `Stream` request to its provider, delivering
     /// the provider's `verb: Stream` frames onto `frames` as [`StreamFrame::Item`]s and the terminal as the
     /// one [`StreamFrame::End`]. The correlation is parked like [`RouterMsg::Invoke`] but **held open across
@@ -270,6 +279,37 @@ impl Actor for Router {
                 );
                 // Forward the same envelope stamped with the token. A full/closed outbound means the
                 // provider's I/O task is gone: fail the parked caller now (SUP9/VERB7).
+                if outbound.send(env.with_corr(corr)).await.is_err() {
+                    if let Some(parked) = state.pending.remove(&corr) {
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                    }
+                    state.by_command.remove(&command);
+                }
+            }
+
+            RouterMsg::InvokeOn {
+                command,
+                env,
+                reply,
+            } => {
+                state.reap_abandoned();
+                let Some(route) = state.by_command.get(&command) else {
+                    // No provider under that command: a terminal error now, never a hang (VERB7).
+                    let _ = reply.send(Err(InvokeError::NoProvider));
+                    return Ok(());
+                };
+                state.next_token += 1;
+                let corr = state.next_token;
+                let outbound = route.outbound.clone();
+                state.pending.insert(
+                    corr,
+                    Parked {
+                        command: command.clone(),
+                        waiter: Waiter::Unary(reply),
+                        prompts: None,
+                    },
+                );
+                // Forward the envelope (its `cap` preserved, e.g. DOCTOR_CAP) stamped with the token.
                 if outbound.send(env.with_corr(corr)).await.is_err() {
                     if let Some(parked) = state.pending.remove(&corr) {
                         resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
@@ -827,6 +867,37 @@ mod tests {
             .expect("answer unknown");
         let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
         assert_eq!(list.len(), 1, "router healthy after a no-op prompt/answer");
+    }
+
+    /// `InvokeOn` routes to a provider by its registered **command**, preserving the envelope's `cap` (so
+    /// the hub can send a `cap: DOCTOR_CAP` health request, CAP12, to a provider not registered under it).
+    #[tokio::test]
+    async fn invoke_on_routes_by_command_preserving_the_envelope_cap() {
+        let router = spawn_router().await;
+        let mut conn = register(&router, "hwd", "board control").await;
+        let router2 = router.clone();
+        let caller = tokio::spawn(async move {
+            ractor::call!(router2, |reply| RouterMsg::InvokeOn {
+                command: "hwd".to_string(),
+                env: Envelope::request(crate::DOCTOR_CAP, json!(null)),
+                reply,
+            })
+            .expect("call")
+        });
+        let fwd = conn.recv().await.expect("forwarded request");
+        let corr = fwd.corr.expect("hub-assigned corr");
+        assert_eq!(
+            fwd.cap,
+            crate::DOCTOR_CAP,
+            "the envelope cap is preserved, not the command"
+        );
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::reply(corr, "hwd", json!({ "v": 1, "checks": [] })),
+            })
+            .expect("deliver reply");
+        let got = caller.await.expect("join").expect("ok reply");
+        assert_eq!(got.payload["v"], 1);
     }
 
     #[tokio::test]

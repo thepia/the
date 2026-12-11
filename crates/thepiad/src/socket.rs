@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use tractor::{Envelope, InvokeError, Router, RouterMsg};
+use tractor::{DOCTOR_CAP, Envelope, InvokeError, Router, RouterMsg};
 
 use the_config::ConfigStore;
 
@@ -201,6 +201,7 @@ impl OpRegistry {
         r.register(Box::new(RegisterOp));
         r.register(Box::new(InvokeOp));
         r.register(Box::new(CommandsOp));
+        r.register(Box::new(DoctorOp));
         r.register(Box::new(LaunchOp));
         r
     }
@@ -453,6 +454,11 @@ impl Op for SubscribeOp {
 /// router drops its parked caller when this port closes, so the correlation entry is reclaimed.
 const INVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Per-provider timeout for the doctor fan-out (`CAP12`): a slow or non-answering provider is bounded so
+/// it contributes nothing and never blocks the aggregated report (`VERB7`). Shorter than `INVOKE_TIMEOUT`
+/// because a health check must be quick.
+const DOCTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
 /// **route** the router owns. This op is the connection's thin I/O task (IMPL3): it pushes request
 /// [`Envelope`]s the router hands it onto the wire, reads reply envelopes back and forwards them to the
@@ -611,6 +617,51 @@ impl Op for CommandsOp {
                 }));
             }
             ctx.reply(&json!({ "commands": list })).await
+        })
+    }
+}
+
+/// `doctor`: aggregate the health inventory across every connected provider (SPEC-0009 `CAP12`). Fan a
+/// `cap: DOCTOR_CAP` request out to each registered provider via [`RouterMsg::InvokeOn`], each bounded by a
+/// per-provider timeout so a slow or non-answering daemon never blocks the report (`VERB7`), and return the
+/// collected `CheckReport`s. A provider that contributes nothing (`null`), errors, times out, or has gone
+/// is simply omitted; `the doctor` composes these with its in-process base checks (SPEC-0007 `DOC8`).
+struct DoctorOp;
+impl Op for DoctorOp {
+    fn name(&self) -> &'static str {
+        "doctor"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            // The registered providers to ask (their command ids; grammar/about unused here).
+            let commands: Vec<String> =
+                match ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                    Ok(rows) => rows.into_iter().map(|(c, _, _)| c).collect(),
+                    Err(_) => Vec::new(),
+                };
+
+            let mut reports: Vec<Value> = Vec::new();
+            for command in commands {
+                let env = Envelope::request(DOCTOR_CAP, Value::Null);
+                let routed = ractor::call_t!(
+                    ctx.core.router,
+                    |reply| RouterMsg::InvokeOn {
+                        command: command.clone(),
+                        env,
+                        reply
+                    },
+                    DOCTOR_TIMEOUT.as_millis() as u64
+                );
+                // A provider that opted in replies with a CheckReport; one that did not replies `null`.
+                // Timeout / NoProvider / ProviderGone / an `err` frame all mean "contributes nothing".
+                if let Ok(Ok(reply_env)) = routed
+                    && !reply_env.payload.is_null()
+                    && reply_env.payload.get("err").is_none()
+                {
+                    reports.push(reply_env.payload);
+                }
+            }
+            ctx.reply(&json!({ "reports": reports })).await
         })
     }
 }

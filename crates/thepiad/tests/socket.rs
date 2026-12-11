@@ -196,6 +196,8 @@ fn builtin_ops_are_the_expected_set() {
             "register",
             "invoke",
             "commands",
+            // Aggregate the health inventory across connected providers (SPEC-0009 CAP12).
+            "doctor",
             // The-side "run" tier: thepiad spawns an added provider as a supervised child (SUP3/SUP4).
             "launch",
         ]
@@ -529,6 +531,63 @@ async fn invoke_with_no_provider_reports_it_without_hang() {
         Some("no-provider"),
         "an unattached command is an honest terminal error, never a hang"
     );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn doctor_op_aggregates_a_providers_check_report() {
+    use tractor::{DOCTOR_CAP, Envelope};
+    let srv = Server::start("doctor").await;
+
+    // A provider registers `hwd`, then answers a fanned-out doctor request with a CheckReport (CAP12).
+    let mut provider = Conn::connect(&srv.path).await.expect("connect provider");
+    provider
+        .send(&json!({ "op": "register", "command": "hwd", "about": "board control" }))
+        .await
+        .expect("register");
+    let ack = provider.recv().await.expect("recv").expect("ack");
+    assert_eq!(ack.get("ok").and_then(|v| v.as_str()), Some("registered"));
+
+    // Responder: reply to each forwarded doctor request with the provider's report.
+    let responder = tokio::spawn(async move {
+        while let Ok(Some(fwd)) = provider.recv().await {
+            let Ok(env) = serde_json::from_value::<Envelope>(fwd) else {
+                continue;
+            };
+            if let Some(corr) = env.corr {
+                let report = json!({
+                    "v": 1, "source": "hwd",
+                    "checks": [{ "id": "ports", "title": "usb ports", "state": "ok", "source": "hwd" }]
+                });
+                let reply =
+                    serde_json::to_value(Envelope::reply(corr, DOCTOR_CAP, report)).unwrap();
+                let _ = provider.send(&reply).await;
+            }
+        }
+    });
+
+    // The `doctor` edge fans out to the provider and aggregates its report.
+    let mut caller = Conn::connect(&srv.path).await.expect("connect caller");
+    caller
+        .send(&json!({ "op": "doctor" }))
+        .await
+        .expect("doctor");
+    let resp = tokio::time::timeout(Duration::from_secs(5), caller.recv())
+        .await
+        .expect("a doctor reply within 5s")
+        .expect("recv ok")
+        .expect("doctor reply");
+    let reports = resp
+        .get("reports")
+        .and_then(|r| r.as_array())
+        .expect("reports array");
+    let hwd = reports
+        .iter()
+        .find(|r| r.get("source").and_then(|v| v.as_str()) == Some("hwd"))
+        .expect("the provider's report is aggregated");
+    assert_eq!(hwd["checks"][0]["state"], "ok");
+
+    responder.abort();
     srv.stop().await;
 }
 
