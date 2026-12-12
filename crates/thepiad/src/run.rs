@@ -15,9 +15,35 @@ use std::sync::Arc;
 use ractor::Actor;
 use tokio::sync::watch;
 
-use crate::launch::LaunchManager;
+use crate::launch::{LaunchManager, Relationship};
 use crate::socket::{self, Core, DaemonInfo, OpRegistry};
 use crate::{Echo, Ticker};
+
+/// A daemon the host overlay wants thepiad to launch **on startup** and supervise (the IMPL4 overlay
+/// seam, WORK-0094). Distinct from the on-demand `launch` op (which wires a *provider* child with a
+/// dial-back socket): a startup child is launched with its own normal args and, as a [`Relationship::Child`],
+/// is SIGTERM-reaped when thepiad shuts down (never `-9`, the daemon-lifecycle rule). The cli overlay
+/// uses exactly one of these to make thepiad own `agentd`'s lifecycle, with `agentd` otherwise unchanged.
+#[derive(Debug, Clone)]
+pub struct ChildSpec {
+    /// Tracking name shown by the `children` op.
+    pub name: String,
+    /// The daemon binary to run.
+    pub program: PathBuf,
+    /// Its normal arguments (NOT a thepiad dial-back `--socket`; a startup child is not a provider).
+    pub args: Vec<String>,
+    /// How thepiad relates to it (the cli overlay uses `Child`, per the Option A supervised-children model).
+    pub relationship: Relationship,
+}
+
+/// How a host overlay parameterizes the daemon beyond the stock `the` binary (WORK-0094). Today it is
+/// just the startup children; identity / signing / mesh overlay fields grow here as IMPL4 lands. The
+/// `Default` is empty, so `the`'s own `run()` behaves exactly as before (no children auto-launched).
+#[derive(Debug, Clone, Default)]
+pub struct StartupConfig {
+    /// Daemons to launch and supervise as soon as the control socket is bound.
+    pub children: Vec<ChildSpec>,
+}
 
 fn socket_path() -> PathBuf {
     // Delegate to the shared resolver: `--socket` > `THEPIA_DAEMON_SOCKET` > the build channel's default
@@ -47,7 +73,24 @@ async fn wait_for_shutdown() {
     }
 }
 
-async fn run_daemon() {
+/// Launch and track each startup child (WORK-0094). Separated from [`run_daemon`] so the host-overlay
+/// seam is testable without running the whole daemon: it only needs the shared [`LaunchManager`]. A
+/// child that fails to spawn is reported to stderr and skipped, never aborting the daemon (an absent
+/// agentd is an honest degraded state, not a reason thepiad itself fails to come up).
+async fn launch_startup_children(
+    launches: &tokio::sync::Mutex<LaunchManager>,
+    children: &[ChildSpec],
+) {
+    let mut mgr = launches.lock().await;
+    for c in children {
+        match mgr.start(&c.name, &c.program, &c.args, c.relationship) {
+            Ok(pid) => eprintln!("thepiad: launched {} (pid {pid})", c.name),
+            Err(e) => eprintln!("thepiad: could not launch {}: {e}", c.name),
+        }
+    }
+}
+
+async fn run_daemon(config: StartupConfig) {
     let path = socket_path();
 
     // Install the process-global stall watchdog before the actors come up, so each actor handler is
@@ -90,6 +133,11 @@ async fn run_daemon() {
     let registry = Arc::new(OpRegistry::with_builtins());
     let server = tokio::spawn(socket::serve(listener, core, registry, sd_rx));
 
+    // The control socket is bound, so launch the host overlay's startup children (e.g. the cli's
+    // agentd) now: a child can dial thepiad immediately if it needs to, and `stop_owned` on our own
+    // shutdown gracefully stops the ones we own (WORK-0094).
+    launch_startup_children(&launches, &config.children).await;
+
     // Stop on a signal (SIGINT/SIGTERM) OR an op-requested `shutdown` (which sets the same signal).
     let mut op_shutdown = sd_tx.subscribe();
     tokio::select! {
@@ -118,10 +166,18 @@ USAGE:
     thepiad --help, -h          print this help
 ";
 
-/// The daemon entry point (`the`'s bin and the `cli` bin both call this, so the daemon is one source of
-/// truth, WORK-0094). Parses `std::env::args`, handles the plain modes (version/help/lsp, dev probes),
-/// acquires the single-instance guard, and runs the resident daemon.
+/// The stock daemon entry point: `the`'s own bin calls this (no startup children). Equivalent to
+/// [`run_with`] with the default (empty) [`StartupConfig`].
 pub fn run() {
+    run_with(StartupConfig::default());
+}
+
+/// The daemon entry point parameterized by a host overlay's [`StartupConfig`] (WORK-0094). `the`'s bin
+/// and the `cli` bin both reach the daemon through here, so the daemon is one source of truth; the cli
+/// passes a config that makes thepiad launch and supervise `agentd`, while `the` passes the default.
+/// Parses `std::env::args`, handles the plain modes (version/help/lsp, dev probes), acquires the
+/// single-instance guard, and runs the resident daemon with the configured startup children.
+pub fn run_with(config: StartupConfig) {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // Version/help are plain, non-daemon modes: the version string is the stdout result; help goes to
@@ -191,7 +247,7 @@ pub fn run() {
     };
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    rt.block_on(run_daemon());
+    rt.block_on(run_daemon(config));
 }
 
 /// The first argument that daemon mode does not understand (everything except `--socket <path>`), or
@@ -206,4 +262,69 @@ fn unknown_daemon_arg(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod startup_children_tests {
+    use super::*;
+
+    /// The host-overlay startup seam (WORK-0094): a `StartupConfig` child is launched and tracked as an
+    /// owned `Child`, then SIGTERM-reaped on thepiad's shutdown. This is the mechanism the cli overlay
+    /// uses to make thepiad own `agentd`'s lifecycle; proven here with a stub `sleep` child so it needs
+    /// no agentd. Mirrors the `LaunchManager` child test, but driven through `launch_startup_children`.
+    #[tokio::test]
+    async fn startup_child_is_launched_and_reaped_on_shutdown() {
+        let launches = tokio::sync::Mutex::new(LaunchManager::new());
+        let config = StartupConfig {
+            children: vec![ChildSpec {
+                name: "agentd-stub".into(),
+                program: "sleep".into(),
+                args: vec!["30".into()],
+                relationship: Relationship::Child,
+            }],
+        };
+
+        launch_startup_children(&launches, &config.children).await;
+
+        let pid = {
+            let mgr = launches.lock().await;
+            assert_eq!(mgr.launched().len(), 1, "the one startup child is tracked");
+            let l = &mgr.launched()[0];
+            assert_eq!(l.name, "agentd-stub");
+            assert_eq!(l.relationship, Relationship::Child);
+            assert!(l.alive(), "the launched child is running");
+            l.pid
+        };
+
+        // thepiad shutdown stops the ones it owns (SIGTERM + reap), per the daemon-lifecycle rule.
+        launches.lock().await.stop_owned();
+        let gone = {
+            let mut g = false;
+            for _ in 0..50 {
+                if !crate::singleton::pid_alive(pid) {
+                    g = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            g
+        };
+        assert!(
+            gone,
+            "an owned startup child is gracefully stopped on shutdown"
+        );
+        assert_eq!(
+            launches.lock().await.launched().len(),
+            0,
+            "the reaped child is no longer tracked"
+        );
+    }
+
+    /// The default config launches nothing, so `the`'s own `run()` is unchanged (no surprise children).
+    #[tokio::test]
+    async fn default_config_launches_no_children() {
+        let launches = tokio::sync::Mutex::new(LaunchManager::new());
+        launch_startup_children(&launches, &StartupConfig::default().children).await;
+        assert_eq!(launches.lock().await.launched().len(), 0);
+    }
 }

@@ -23,7 +23,7 @@ pub mod singleton;
 pub mod socket;
 pub mod watchdog;
 
-pub use run::run;
+pub use run::{ChildSpec, StartupConfig, run, run_with};
 
 pub use launch::{LaunchManager, Launched, Relationship};
 pub use socket::{Core, DaemonInfo};
