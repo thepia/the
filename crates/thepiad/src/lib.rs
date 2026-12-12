@@ -32,7 +32,9 @@ pub use watchdog::StallMonitor;
 
 /// thepiad's own config keys as a **lenient** [`Schema`] (SPEC-0009 CAP7): the daemon's known keys are
 /// type-validated while the-use's `[use]` table and any user keys in the shared `~/.thepia/config.toml`
-/// are left alone. `track` is a free-form track name; `autostart` is a bool the launch path reads.
+/// are left alone. `track` is a free-form track name; `autostart` is a bool the launch path reads;
+/// `daemons` is the `array<string>` of daemons thepiad starts + supervises (SUP10/CFG7), so a
+/// `config set daemons "agentd,hwd"` is type-checked and stored as a canonical TOML array.
 pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec {
         key: "autostart",
@@ -41,6 +43,10 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec {
         key: "track",
         kind: Kind::Str,
+    },
+    KeySpec {
+        key: "daemons",
+        kind: Kind::Array,
     },
 ];
 

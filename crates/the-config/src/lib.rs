@@ -36,6 +36,10 @@ pub enum Kind {
     Int,
     /// One of a fixed set of string values.
     Enum(&'static [&'static str]),
+    /// An `array<string>` (SPEC-0009 CFG7). On `set`, the value is decoded by [`decode_array`] (a
+    /// comma-separated list or a bracketed array literal, disambiguated by a leading `[`) and stored as
+    /// a canonical TOML array; [`ConfigStore::get_array`] reads it back.
+    Array,
 }
 
 impl Kind {
@@ -58,8 +62,66 @@ impl Kind {
                     Err(format!("`{key}` must be one of {vals:?}, got `{val}`"))
                 }
             }
+            // The value must decode as an array<string> in one of the CFG7 encodings.
+            Kind::Array => decode_array(val)
+                .map(|_| ())
+                .map_err(|e| format!("`{key}`: {e}")),
         }
     }
+}
+
+/// Decode a `config set` string value for an `array<string>` key into its elements (SPEC-0009 CFG7).
+/// The encoding is disambiguated by the **first non-space char**: a leading `[` is a **bracketed array
+/// literal** (parsed as a TOML/JSON literal, so quoted elements and an element containing a comma work,
+/// e.g. `["a,b","c"]`; an all-bare unquoted `[a, b]` is also accepted as a convenience), anything else is
+/// a **comma-separated** list (`a,b,c`). An empty value (or `[]`) is the empty list. Comma/convenience
+/// forms trim each element and drop empties; an explicit TOML literal is taken verbatim (so `["a","",
+/// "b"]` keeps the empty element). This is the decidable half of CFG7; the tests are its conformance
+/// vectors.
+pub fn decode_array(val: &str) -> Result<Vec<String>, String> {
+    let s = val.trim();
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    if s.starts_with('[') {
+        // Prefer a real TOML/JSON array literal: it is the only form that can carry a quoted element
+        // (and thus an element containing a comma). A successful parse (array of strings, or an error for
+        // a non-string element) is authoritative; a parse failure falls through to the unquoted path.
+        let literal = format!("__x = {s}")
+            .parse::<DocumentMut>()
+            .ok()
+            .and_then(|doc| {
+                doc.get("__x").and_then(|i| i.as_array()).map(|arr| {
+                    arr.iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| format!("array element must be a string, got `{v}`"))
+                        })
+                        .collect::<Result<Vec<String>, String>>()
+                })
+            });
+        if let Some(res) = literal {
+            return res;
+        }
+        // Unquoted convenience `[a, b]`: strip the brackets and comma-split the interior.
+        let inner = s
+            .strip_prefix('[')
+            .and_then(|x| x.strip_suffix(']'))
+            .ok_or_else(|| format!("unterminated array literal: `{val}`"))?;
+        Ok(split_comma(inner))
+    } else {
+        Ok(split_comma(s))
+    }
+}
+
+/// Split a comma-separated list: trim each element, drop empties (so a trailing comma is harmless).
+fn split_comma(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// One known key: its dotted name and the [`Kind`] its value must be.
@@ -104,6 +166,11 @@ impl Schema {
             None if self.reject_unknown => Err(format!("`{key}` is not a known config key")),
             None => Ok(()),
         }
+    }
+
+    /// The declared [`Kind`] of `key`, or `None` if `key` is not in the schema.
+    fn kind_of(&self, key: &str) -> Option<&Kind> {
+        self.keys.iter().find(|k| k.key == key).map(|s| &s.kind)
     }
 }
 
@@ -157,15 +224,34 @@ impl ConfigStore {
     /// the value is validated against the key's [`Kind`] first (and, in strict mode, the key must be
     /// declared), so an invalid write is rejected before touching the file.
     pub fn set(&self, key: &str, val: &str) -> io::Result<()> {
-        if let Some(schema) = &self.schema {
+        let is_array = if let Some(schema) = &self.schema {
             schema
                 .validate(key, val)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        }
+            matches!(schema.kind_of(key), Some(Kind::Array))
+        } else {
+            false
+        };
         let mut doc = self.load()?;
-        set_dotted(&mut doc, key, val)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if is_array {
+            // A schema-declared array<string> is stored as a canonical TOML array (CFG7: flexible
+            // input encoding in, one canonical form out), decoded from whichever encoding was given.
+            let items =
+                decode_array(val).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            set_dotted_array(&mut doc, key, &items)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        } else {
+            set_dotted(&mut doc, key, val)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         self.save(&doc)
+    }
+
+    /// Read a dotted `key` as an `array<string>` (CFG7). An array item yields its string elements; a
+    /// hand-edited **scalar string** is leniently decoded by [`decode_array`] too (so `daemons =
+    /// "agentd,hwd"` in a user-edited file still reads as a list); anything else (or unset) is empty.
+    pub fn get_array(&self, key: &str) -> io::Result<Vec<String>> {
+        Ok(get_dotted_array(&self.load()?, key))
     }
 
     /// Read a dotted `key` parsed as a typed `T` (CAP7): `Ok(None)` if unset, `Err` if the stored string
@@ -258,6 +344,55 @@ fn set_dotted(doc: &mut DocumentMut, key: &str, val: &str) -> Result<(), String>
     }
     tbl.insert(leaf, value(val));
     Ok(())
+}
+
+/// Like [`set_dotted`] but writes a TOML **array** of strings at the leaf (CFG7 canonical storage).
+fn set_dotted_array(doc: &mut DocumentMut, key: &str, items: &[String]) -> Result<(), String> {
+    let segs: Vec<&str> = key.split('.').collect();
+    if segs.iter().any(|s| s.is_empty()) {
+        return Err(format!("`{key}` has an empty key segment"));
+    }
+    let (leaf, parents) = segs
+        .split_last()
+        .expect("split on non-empty always yields a leaf");
+    let mut tbl: &mut Table = doc.as_table_mut();
+    for &seg in parents {
+        let entry = tbl.entry(seg).or_insert(Item::Table(Table::new()));
+        if !entry.is_table() {
+            *entry = Item::Table(Table::new());
+        }
+        tbl = entry.as_table_mut().expect("ensured a table above");
+    }
+    let mut arr = toml_edit::Array::new();
+    for s in items {
+        arr.push(s.as_str());
+    }
+    tbl.insert(leaf, value(arr));
+    Ok(())
+}
+
+/// Read the leaf at a dotted `key` as a list of strings: a TOML array yields its string elements; a
+/// scalar string is leniently decoded via [`decode_array`]; anything else (or absent) is empty.
+fn get_dotted_array(doc: &DocumentMut, key: &str) -> Vec<String> {
+    let segs: Vec<&str> = key.split('.').collect();
+    let Some((leaf, parents)) = segs.split_last() else {
+        return Vec::new();
+    };
+    let mut tbl = doc.as_table();
+    for &seg in parents {
+        match tbl.get(seg).and_then(|i| i.as_table()) {
+            Some(t) => tbl = t,
+            None => return Vec::new(),
+        }
+    }
+    match tbl.get(leaf).and_then(|i| i.as_value()) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        Some(Value::String(s)) => decode_array(s.value()).unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 fn remove_dotted(doc: &mut DocumentMut, key: &str) -> bool {
@@ -396,6 +531,10 @@ mod tests {
             key: "channel",
             kind: Kind::Enum(&["release", "dev"]),
         },
+        KeySpec {
+            key: "daemons",
+            kind: Kind::Array,
+        },
     ];
 
     #[test]
@@ -439,5 +578,82 @@ mod tests {
         // A value that does not parse as the requested T is an error, not a silent None.
         s.set("track", "notabool").unwrap();
         assert!(s.get_as::<bool>("track").is_err());
+    }
+
+    // ---- CFG7 conformance vectors (SPEC-0009): typed array<string> decode + canonical storage ----
+
+    /// The decode grammar: each input encoding -> the same element list.
+    #[test]
+    fn cfg7_decode_array_vectors() {
+        // comma-separated (the common form); trims + drops empties incl. a trailing comma.
+        assert_eq!(decode_array("agentd,hwd").unwrap(), ["agentd", "hwd"]);
+        assert_eq!(decode_array(" agentd , hwd ").unwrap(), ["agentd", "hwd"]);
+        assert_eq!(decode_array("agentd,hwd,").unwrap(), ["agentd", "hwd"]);
+        // bracketed TOML/JSON literal (quoted) — the only form that carries a comma-in-value.
+        assert_eq!(
+            decode_array(r#"["agentd","hwd"]"#).unwrap(),
+            ["agentd", "hwd"]
+        );
+        assert_eq!(decode_array(r#"["a,b","c"]"#).unwrap(), ["a,b", "c"]);
+        // an explicit TOML literal keeps an empty element (verbatim), unlike the convenience forms.
+        assert_eq!(decode_array(r#"["a","","b"]"#).unwrap(), ["a", "", "b"]);
+        // unquoted convenience `[a, b]`.
+        assert_eq!(decode_array("[agentd, hwd]").unwrap(), ["agentd", "hwd"]);
+        // paths are fine (no commas): name | relative | ~ | absolute entries round-trip.
+        assert_eq!(
+            decode_array("agentd,./bin/hwd,~/t/d,/usr/local/bin/x").unwrap(),
+            ["agentd", "./bin/hwd", "~/t/d", "/usr/local/bin/x"]
+        );
+        // empty forms -> empty list.
+        assert_eq!(decode_array("").unwrap(), Vec::<String>::new());
+        assert_eq!(decode_array("[]").unwrap(), Vec::<String>::new());
+        // a non-string element in a TOML literal is rejected (array<string>: these parse as integers).
+        assert!(
+            decode_array("[1, 2]").is_err(),
+            "integer elements are not array<string>"
+        );
+    }
+
+    /// `set` of an Array key stores a CANONICAL TOML array regardless of the input encoding, and
+    /// `get_array` reads it back (persisted on disk, not in memory).
+    #[test]
+    fn cfg7_array_set_stores_canonical_toml_and_get_array_reads_it() {
+        let s = temp_store_with(Schema::lenient(SCHEMA_KEYS));
+        // comma input -> canonical TOML array on disk.
+        s.set("daemons", "agentd,hwd").unwrap();
+        let text = std::fs::read_to_string(s.path()).unwrap();
+        assert!(
+            text.contains(r#"daemons = ["agentd", "hwd"]"#),
+            "stored canonically as a TOML array: {text}"
+        );
+        assert_eq!(s.get_array("daemons").unwrap(), ["agentd", "hwd"]);
+        // a fresh store reads the persisted array.
+        assert_eq!(
+            ConfigStore::with_schema(s.path(), Schema::lenient(SCHEMA_KEYS))
+                .get_array("daemons")
+                .unwrap(),
+            ["agentd", "hwd"]
+        );
+        // the bracketed-literal encoding yields the identical stored array.
+        s.set("daemons", r#"["agentd","hwd"]"#).unwrap();
+        assert_eq!(s.get_array("daemons").unwrap(), ["agentd", "hwd"]);
+    }
+
+    /// `get_array` leniently decodes a hand-edited SCALAR string value too (CFG7 read tolerance).
+    #[test]
+    fn cfg7_get_array_tolerates_a_hand_edited_scalar_string() {
+        let s = temp_store();
+        std::fs::create_dir_all(s.path().parent().unwrap()).unwrap();
+        std::fs::write(s.path(), "daemons = \"agentd,hwd\"\n").unwrap();
+        assert_eq!(s.get_array("daemons").unwrap(), ["agentd", "hwd"]);
+    }
+
+    /// An empty value clears an Array key to an empty TOML array.
+    #[test]
+    fn cfg7_array_empty_is_empty_list() {
+        let s = temp_store_with(Schema::lenient(SCHEMA_KEYS));
+        s.set("daemons", "agentd").unwrap();
+        s.set("daemons", "").unwrap();
+        assert_eq!(s.get_array("daemons").unwrap(), Vec::<String>::new());
     }
 }
