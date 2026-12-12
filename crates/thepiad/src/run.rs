@@ -166,10 +166,85 @@ USAGE:
     thepiad --help, -h          print this help
 ";
 
-/// The stock daemon entry point: `the`'s own bin calls this (no startup children). Equivalent to
-/// [`run_with`] with the default (empty) [`StartupConfig`].
+/// The stock daemon entry point: `the`'s own bin calls this. Reads the `daemons` config key (SUP10)
+/// with **no** host default, so stock `the` (which ships no sibling daemons) starts whatever the user
+/// configured, or nothing.
 pub fn run() {
-    run_with(StartupConfig::default());
+    run_with_defaults(&[]);
+}
+
+/// Daemon entry point for a host overlay that has a **default** daemon set (the cli: `["agentd","hwd"]`).
+/// Reads the `daemons` config key; if it is unset/empty, falls back to `default`. Each entry is resolved
+/// to its binary ([`resolve_daemon_path`]) and started as a monitored [`Relationship::Sibling`] (SUP10).
+pub fn run_with_defaults(default: &[&str]) {
+    run_with(daemons_startup(default));
+}
+
+/// Build the [`StartupConfig`] from the `daemons` config key (SUP10 / CFG7): the configured array of
+/// names-or-paths, or `default` when unset/empty, each resolved by [`resolve_daemon_path`] into a
+/// `Sibling` [`ChildSpec`]. Existence is **not** checked here: a missing binary is reported (and skipped)
+/// at launch ([`launch_startup_children`]), so a configured-but-absent daemon is an honest launch error,
+/// not a silent omission.
+pub fn daemons_startup(default: &[&str]) -> StartupConfig {
+    let configured = crate::config_store()
+        .get_array("daemons")
+        .unwrap_or_default();
+    let entries: Vec<String> = if configured.is_empty() {
+        default.iter().map(|s| s.to_string()).collect()
+    } else {
+        configured
+    };
+    if entries.is_empty() {
+        return StartupConfig::default();
+    }
+    let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
+    else {
+        eprintln!("thepiad: cannot resolve own binary dir; starting no daemons");
+        return StartupConfig::default();
+    };
+    let children = entries
+        .iter()
+        .map(|e| ChildSpec {
+            name: daemon_name(e),
+            program: resolve_daemon_path(e, &exe_dir),
+            args: Vec::new(),
+            relationship: Relationship::Sibling,
+        })
+        .collect();
+    StartupConfig { children }
+}
+
+/// Resolve one `daemons` entry to its binary path (SPEC-0009 CFG7, the four-form locator): an **absolute**
+/// path as-is; a **`~/`** path expanded against `$HOME`; a path containing `/` **relative** to the thepiad
+/// binary's directory; and a bare **name** to the product's sibling daemon `thepia-<name>` beside the
+/// thepiad binary.
+fn resolve_daemon_path(entry: &str, exe_dir: &std::path::Path) -> PathBuf {
+    if let Some((rest, home)) = entry
+        .strip_prefix("~/")
+        .and_then(|rest| std::env::var_os("HOME").map(|home| (rest, home)))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    let p = std::path::Path::new(entry);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if entry.contains('/') {
+        return exe_dir.join(p);
+    }
+    exe_dir.join(format!("thepia-{entry}"))
+}
+
+/// The tracking name for a `daemons` entry: its leaf file name minus the `thepia-` product prefix (so
+/// `agentd`, `thepia-agentd`, and `~/bin/thepia-agentd` all track as `agentd`).
+fn daemon_name(entry: &str) -> String {
+    let leaf = std::path::Path::new(entry)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(entry);
+    leaf.strip_prefix("thepia-").unwrap_or(leaf).to_string()
 }
 
 /// The daemon entry point parameterized by a host overlay's [`StartupConfig`] (WORK-0094). `the`'s bin
@@ -326,5 +401,75 @@ mod startup_children_tests {
         let launches = tokio::sync::Mutex::new(LaunchManager::new());
         launch_startup_children(&launches, &StartupConfig::default().children).await;
         assert_eq!(launches.lock().await.launched().len(), 0);
+    }
+
+    /// CFG7 four-form locator: a bare name -> sibling `thepia-<name>`; a `/`-path -> relative to the
+    /// binary dir; an absolute path as-is; a `~/` path expanded against `$HOME`.
+    #[test]
+    fn resolve_daemon_path_covers_the_four_forms() {
+        let dir = std::path::Path::new("/opt/thepia/bin");
+        assert_eq!(
+            resolve_daemon_path("agentd", dir),
+            std::path::PathBuf::from("/opt/thepia/bin/thepia-agentd")
+        );
+        assert_eq!(
+            resolve_daemon_path("sub/hwd", dir),
+            std::path::PathBuf::from("/opt/thepia/bin/sub/hwd")
+        );
+        assert_eq!(
+            resolve_daemon_path("/usr/local/bin/x", dir),
+            std::path::PathBuf::from("/usr/local/bin/x")
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(
+                resolve_daemon_path("~/t/d", dir),
+                std::path::PathBuf::from(home).join("t/d")
+            );
+        }
+    }
+
+    /// The tracking name is the leaf minus the `thepia-` product prefix, across all entry forms.
+    #[test]
+    fn daemon_name_strips_the_product_prefix() {
+        assert_eq!(daemon_name("agentd"), "agentd");
+        assert_eq!(daemon_name("thepia-agentd"), "agentd");
+        assert_eq!(daemon_name("/x/thepia-hwd"), "hwd");
+        assert_eq!(daemon_name("./bin/foo"), "foo");
+    }
+
+    /// `daemons_startup` reads the `daemons` config key and builds a Sibling per entry; unset/empty
+    /// falls back to the host default. Hermetic via `THEPIA_CONFIG_FILE`.
+    #[test]
+    fn daemons_startup_reads_config_else_default() {
+        let dir = std::env::temp_dir().join(format!("thepiad-daemons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        // SAFETY: single-threaded test; env is restored before return.
+        unsafe { std::env::set_var("THEPIA_CONFIG_FILE", &cfg) };
+
+        // Unset -> the host default is used.
+        let sc = daemons_startup(&["agentd", "hwd"]);
+        let names: Vec<_> = sc.children.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, ["agentd", "hwd"]);
+        assert!(
+            sc.children
+                .iter()
+                .all(|c| c.relationship == Relationship::Sibling)
+        );
+
+        // A configured array overrides the default.
+        std::fs::write(&cfg, "daemons = [\"agentd\"]\n").unwrap();
+        let sc = daemons_startup(&["agentd", "hwd"]);
+        assert_eq!(
+            sc.children
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>(),
+            ["agentd"]
+        );
+
+        unsafe { std::env::remove_var("THEPIA_CONFIG_FILE") };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
