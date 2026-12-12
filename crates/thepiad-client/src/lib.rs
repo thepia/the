@@ -88,6 +88,78 @@ pub fn request(_op: &str, _fields: Value) -> io::Result<Value> {
     ))
 }
 
+// ---- cli-transitional overlay (WORK-0096) ----
+//
+// The cli (private, IMPL4) does not yet route through thepiad: its daemons (`thepia-agentd`,
+// `thepia-hwd`) each serve their OWN control socket and the cli **peer-dials** them directly, speaking
+// **newline-delimited JSON** (`thepia_core::ctl`), a DIFFERENT framing from the hub's length-prefixed
+// frames (`send_frame`). So the cli cannot yet use `invoke`/`request` for those calls. This feature lets
+// the cli route its per-daemon calls through `thepiad-client` anyway, so it consumes ONE client crate
+// instead of hand-rolling a socket client: the API is **generic** (a socket path + a `serde_json::Value`
+// payload, never a cli type), so public `the` keeps NO dependency on private cli: the cli owns the
+// message shape (its `thepia_core::msg`), this crate owns only the transport.
+//
+// RETIRE when the cli's daemons attach as thepiad providers (WORK-0070 D/E) and the wire converges: each
+// `request_daemon(socket, payload)` then collapses to `invoke(command, payload)` through the hub, and
+// per-daemon reachability collapses to `is_reachable()` of the one hub (thepiad supervises the daemons,
+// SUP10). This module and its feature are removed at that point.
+#[cfg(feature = "cli-transitional")]
+pub mod cli_transitional {
+    use std::io;
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    /// Whether a daemon answers on its own control socket right now (a connect probe, no request sent).
+    /// The per-daemon analogue of [`super::is_reachable`], for the cli's peer model until the hub routes.
+    #[cfg(unix)]
+    pub fn is_daemon_reachable(socket_path: &Path) -> bool {
+        std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+    }
+
+    #[cfg(not(unix))]
+    pub fn is_daemon_reachable(_socket_path: &Path) -> bool {
+        false
+    }
+
+    /// One request/reply directly against a daemon's control socket in the cli peer model: write
+    /// `payload` as a single **newline-terminated JSON** line, read one line back, parse it as JSON.
+    /// This is exactly the framing `thepia_core::ctl` speaks, reproduced generically so the caller (cli)
+    /// supplies the full request object its daemon expects and gets the raw reply `Value` back; this
+    /// crate never names a cli message type. Blocking, runtime-free, 15s I/O timeout (a wedged daemon
+    /// surfaces as an error, not a hang). TRANSITIONAL (WORK-0096): collapses to [`super::invoke`] via
+    /// the hub once routing-through-thepiad lands.
+    #[cfg(unix)]
+    pub fn request_daemon(socket_path: &Path, payload: &Value) -> io::Result<Value> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+
+        let mut writer = stream.try_clone()?;
+        let mut line = serde_json::to_string(payload)?;
+        line.push('\n');
+        writer.write_all(line.as_bytes())?;
+        writer.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut resp = String::new();
+        reader.read_line(&mut resp)?;
+        Ok(serde_json::from_str(resp.trim())?)
+    }
+
+    #[cfg(not(unix))]
+    pub fn request_daemon(_socket_path: &Path, _payload: &Value) -> io::Result<Value> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a daemon control socket is unix-only",
+        ))
+    }
+}
+
 // ---- autostart (SPEC-0009 CFG6) ----
 //
 // When a client needs a daemon-served command and no daemon answers on the resolved socket (CFG2), the
@@ -538,5 +610,77 @@ mod autostart_tests {
                 None => std::env::remove_var("THEPIA_DAEMON_SOCKET"),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix, feature = "cli-transitional"))]
+mod cli_transitional_tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    use serde_json::json;
+
+    use super::cli_transitional::{is_daemon_reachable, request_daemon};
+
+    fn temp_sock(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "the-cli-transitional-{}-{tag}.sock",
+            std::process::id()
+        ))
+    }
+
+    // Reachability flips false -> true once a socket is bound, and back to false once the listener is
+    // gone. Kept on its OWN socket: a connect probe leaves a closed connection in the accept backlog, so
+    // probing a socket a server will `accept()` from would steal that server's first accept.
+    #[test]
+    fn reachability_tracks_a_bound_socket() {
+        let sock = temp_sock("reach");
+        let _ = std::fs::remove_file(&sock);
+        assert!(
+            !is_daemon_reachable(&sock),
+            "unbound socket is not reachable"
+        );
+
+        let listener = UnixListener::bind(&sock).expect("bind");
+        assert!(is_daemon_reachable(&sock), "reachable once bound");
+
+        drop(listener);
+        assert!(
+            !is_daemon_reachable(&sock),
+            "not reachable once the listener is gone"
+        );
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    // One newline-JSON round trip proves the dialer speaks the cli `thepia_core::ctl` framing: write one
+    // JSON line, read one JSON line back. The server echoes the request so both directions are checked.
+    #[test]
+    fn request_daemon_round_trips_newline_json() {
+        let sock = temp_sock("rt");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read request");
+            let req: serde_json::Value =
+                serde_json::from_str(req_line.trim()).expect("parse request");
+            let mut w = &stream;
+            let mut line = serde_json::to_string(&json!({ "echo": req })).unwrap();
+            line.push('\n');
+            w.write_all(line.as_bytes()).expect("write reply");
+            w.flush().expect("flush");
+        });
+
+        let reply =
+            request_daemon(&sock, &json!({ "op": "ping", "n": 1 })).expect("request_daemon");
+        assert_eq!(reply["echo"]["op"], "ping");
+        assert_eq!(reply["echo"]["n"], 1);
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_file(&sock);
     }
 }

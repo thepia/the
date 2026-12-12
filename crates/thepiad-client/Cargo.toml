@@ -29,3 +29,7 @@ toml = { workspace = true }
 dev = ["tractor/dev"]
 uat = ["tractor/uat"]
 rc = ["tractor/rc"]
+# Transitional per-daemon peer-dial overlay for the cli (WORK-0096). Off by default: `the` itself never
+# needs it (it routes via the hub). The cli enables it until its daemons route through thepiad, then it is
+# removed. Generic (path + JSON Value), so enabling it adds no dependency.
+cli-transitional = []
