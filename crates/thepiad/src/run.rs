@@ -73,23 +73,6 @@ async fn wait_for_shutdown() {
     }
 }
 
-/// Launch and track each startup child (WORK-0094). Separated from [`run_daemon`] so the host-overlay
-/// seam is testable without running the whole daemon: it only needs the shared [`LaunchManager`]. A
-/// child that fails to spawn is reported to stderr and skipped, never aborting the daemon (an absent
-/// agentd is an honest degraded state, not a reason thepiad itself fails to come up).
-async fn launch_startup_children(
-    launches: &tokio::sync::Mutex<LaunchManager>,
-    children: &[ChildSpec],
-) {
-    let mut mgr = launches.lock().await;
-    for c in children {
-        match mgr.start(&c.name, &c.program, &c.args, c.relationship) {
-            Ok(pid) => eprintln!("thepiad: launched {} (pid {pid})", c.name),
-            Err(e) => eprintln!("thepiad: could not launch {}: {e}", c.name),
-        }
-    }
-}
-
 async fn run_daemon(config: StartupConfig) {
     let path = socket_path();
 
@@ -133,10 +116,21 @@ async fn run_daemon(config: StartupConfig) {
     let registry = Arc::new(OpRegistry::with_builtins());
     let server = tokio::spawn(socket::serve(listener, core, registry, sd_rx));
 
-    // The control socket is bound, so launch the host overlay's startup children (e.g. the cli's
-    // agentd) now: a child can dial thepiad immediately if it needs to, and `stop_owned` on our own
-    // shutdown gracefully stops the ones we own (WORK-0094).
-    launch_startup_children(&launches, &config.children).await;
+    // The control socket is bound, so supervise each configured startup daemon now (SUP10): one task
+    // per daemon relaunches it on crash with a bounded backoff, reaps each exit, and watches the shared
+    // shutdown signal. A child can dial thepiad immediately if it needs to.
+    let mut supervisors = Vec::with_capacity(config.children.len());
+    for c in &config.children {
+        supervisors.push(tokio::spawn(crate::launch::supervise(
+            c.name.clone(),
+            c.program.clone(),
+            c.args.clone(),
+            c.relationship,
+            launches.clone(),
+            sd_tx.subscribe(),
+            crate::launch::RestartPolicy::default(),
+        )));
+    }
 
     // Stop on a signal (SIGINT/SIGTERM) OR an op-requested `shutdown` (which sets the same signal).
     let mut op_shutdown = sd_tx.subscribe();
@@ -146,7 +140,12 @@ async fn run_daemon(config: StartupConfig) {
     }
 
     eprintln!("thepiad: shutting down");
-    // Supervisor role: gracefully stop the daemons thepiad OWNS (children/forks) first; siblings stay.
+    // The supervisors see the shutdown signal and stop/reap their daemons (a Sibling is left running, an
+    // owned Child/Fork is SIGTERM-reaped, SUP10); wait for them to finish before tearing down the core.
+    for h in supervisors {
+        let _ = h.await;
+    }
+    // Any on-demand `launch`-op children (not supervised startup daemons) are stopped + reaped here.
     launches.lock().await.stop_owned();
     let _ = server.await;
     echo.stop(None);
@@ -183,7 +182,7 @@ pub fn run_with_defaults(default: &[&str]) {
 /// Build the [`StartupConfig`] from the `daemons` config key (SUP10 / CFG7): the configured array of
 /// names-or-paths, or `default` when unset/empty, each resolved by [`resolve_daemon_path`] into a
 /// `Sibling` [`ChildSpec`]. Existence is **not** checked here: a missing binary is reported (and skipped)
-/// at launch ([`launch_startup_children`]), so a configured-but-absent daemon is an honest launch error,
+/// at launch (by [`crate::launch::supervise`]), so a configured-but-absent daemon is an honest launch error,
 /// not a silent omission.
 pub fn daemons_startup(default: &[&str]) -> StartupConfig {
     let configured = crate::config_store()
@@ -342,66 +341,6 @@ fn unknown_daemon_arg(args: &[String]) -> Option<String> {
 #[cfg(all(test, unix))]
 mod startup_children_tests {
     use super::*;
-
-    /// The host-overlay startup seam (WORK-0094): a `StartupConfig` child is launched and tracked as an
-    /// owned `Child`, then SIGTERM-reaped on thepiad's shutdown. This is the mechanism the cli overlay
-    /// uses to make thepiad own `agentd`'s lifecycle; proven here with a stub `sleep` child so it needs
-    /// no agentd. Mirrors the `LaunchManager` child test, but driven through `launch_startup_children`.
-    #[tokio::test]
-    async fn startup_child_is_launched_and_reaped_on_shutdown() {
-        let launches = tokio::sync::Mutex::new(LaunchManager::new());
-        let config = StartupConfig {
-            children: vec![ChildSpec {
-                name: "agentd-stub".into(),
-                program: "sleep".into(),
-                args: vec!["30".into()],
-                relationship: Relationship::Child,
-            }],
-        };
-
-        launch_startup_children(&launches, &config.children).await;
-
-        let pid = {
-            let mgr = launches.lock().await;
-            assert_eq!(mgr.launched().len(), 1, "the one startup child is tracked");
-            let l = &mgr.launched()[0];
-            assert_eq!(l.name, "agentd-stub");
-            assert_eq!(l.relationship, Relationship::Child);
-            assert!(l.alive(), "the launched child is running");
-            l.pid
-        };
-
-        // thepiad shutdown stops the ones it owns (SIGTERM + reap), per the daemon-lifecycle rule.
-        launches.lock().await.stop_owned();
-        let gone = {
-            let mut g = false;
-            for _ in 0..50 {
-                if !crate::singleton::pid_alive(pid) {
-                    g = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            g
-        };
-        assert!(
-            gone,
-            "an owned startup child is gracefully stopped on shutdown"
-        );
-        assert_eq!(
-            launches.lock().await.launched().len(),
-            0,
-            "the reaped child is no longer tracked"
-        );
-    }
-
-    /// The default config launches nothing, so `the`'s own `run()` is unchanged (no surprise children).
-    #[tokio::test]
-    async fn default_config_launches_no_children() {
-        let launches = tokio::sync::Mutex::new(LaunchManager::new());
-        launch_startup_children(&launches, &StartupConfig::default().children).await;
-        assert_eq!(launches.lock().await.launched().len(), 0);
-    }
 
     /// CFG7 four-form locator: a bare name -> sibling `thepia-<name>`; a `/`-path -> relative to the
     /// binary dir; an absolute path as-is; a `~/` path expanded against `$HOME`.

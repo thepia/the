@@ -20,7 +20,9 @@ name = "thepiad"
 path = "src/bin/thepiad.rs"
 
 [dependencies]
-tokio = { workspace = true }
+# `process` adds `tokio::process::Child::wait` for the SUP10 event-driven restart-on-crash watch (a
+# SIGCHLD/pidfd-backed exit future, not a poll loop); the other features come from the workspace.
+tokio = { workspace = true, features = ["process"] }
 ractor = { workspace = true }
 # The control socket speaks length-prefixed JSON frames.
 serde_json = { workspace = true }
