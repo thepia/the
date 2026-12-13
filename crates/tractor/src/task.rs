@@ -310,6 +310,121 @@ impl Default for Registry {
     }
 }
 
+/// The async task manager (SPEC-0009 TASK, `runtime` feature): the bounded [`Registry`] behind an
+/// async-safe lock, plus the tokio tasks running the ops. A daemon holds one. `spawn` runs an op as a
+/// task (TASK2) with its deadline enforced (TASK3: past the deadline it ends `failed("timeout")`), and
+/// `status` / `cancel` are quick (TASK1). Idempotent by key (TASK6): a re-submit with a live key returns
+/// the existing task and does not run the op again.
+#[cfg(feature = "runtime")]
+pub struct TaskManager {
+    inner: std::sync::Arc<std::sync::Mutex<Registry>>,
+    handles: std::sync::Arc<std::sync::Mutex<HashMap<TaskId, tokio::task::JoinHandle<()>>>>,
+    base: std::time::Instant,
+}
+
+#[cfg(feature = "runtime")]
+impl TaskManager {
+    /// A manager with the production registry (100 tasks, 24h TTL).
+    pub fn new() -> Self {
+        Self::with_registry(Registry::new())
+    }
+
+    /// A manager over an explicit registry (tests use small bounds).
+    pub fn with_registry(reg: Registry) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(reg)),
+            handles: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            base: std::time::Instant::now(),
+        }
+    }
+
+    /// Monotonic milliseconds for registry bookkeeping (TTL, timestamps). The actual op deadline is
+    /// enforced with `tokio::time`, so this clock only orders registry events.
+    fn now_ms(&self) -> u64 {
+        self.base.elapsed().as_millis() as u64
+    }
+
+    /// Submit `op` and run `fut` as its task, bounded by `timeout` (TASK3). Returns the handle at once
+    /// (TASK2), or [`SubmitError::Backpressure`] if the registry is full of running tasks (TASK5). A
+    /// re-submit with a live `key` returns [`Submitted::Existing`] and does NOT run `fut` again (TASK6);
+    /// the unused `fut` is dropped without being polled.
+    pub fn spawn<F>(
+        &self,
+        op: impl Into<String>,
+        key: Option<String>,
+        timeout: std::time::Duration,
+        fut: F,
+    ) -> Result<Submitted, SubmitError>
+    where
+        F: std::future::Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        let now = self.now_ms();
+        let deadline_ms = now.saturating_add(timeout.as_millis() as u64);
+        let submitted = self
+            .inner
+            .lock()
+            .unwrap()
+            .submit(op, key, deadline_ms, now)?;
+        let id = match &submitted {
+            Submitted::Existing(_) => return Ok(submitted),
+            Submitted::New(id) => id.clone(),
+        };
+        self.inner.lock().unwrap().start(&id, self.now_ms());
+
+        let inner = self.inner.clone();
+        let base = self.base;
+        let tid = id.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = tokio::time::timeout(timeout, fut).await;
+            let now_ms = base.elapsed().as_millis() as u64;
+            let mut reg = inner.lock().unwrap();
+            match outcome {
+                Ok(Ok(value)) => reg.complete(&tid, value, now_ms),
+                Ok(Err(e)) => reg.fail(&tid, e, now_ms),
+                Err(_elapsed) => reg.fail(&tid, "timeout", now_ms),
+            }
+        });
+        // Prune finished handles (bounded: at most one new per spawn) then record this one, so a task
+        // that finished before we got here does not strand its handle, and `cancel` can abort a live one.
+        let mut handles = self.handles.lock().unwrap();
+        handles.retain(|_, h| !h.is_finished());
+        handles.insert(id, handle);
+        Ok(submitted)
+    }
+
+    /// The task's current record (a clone), or `None` if unknown/evicted (TASK7). Quick (TASK1).
+    pub fn status(&self, id: &str) -> Option<Task> {
+        self.inner.lock().unwrap().get(id).cloned()
+    }
+
+    /// Cancel a task by id (TASK3 / VERB3): abort its running future and mark it `Cancelled`. Quick and
+    /// idempotent: a cancel for an unknown or already-terminal id is harmless.
+    pub fn cancel(&self, id: &str) {
+        if let Some(h) = self.handles.lock().unwrap().remove(id) {
+            h.abort();
+        }
+        self.inner.lock().unwrap().cancel(id, self.now_ms());
+    }
+
+    /// Sweep TTL-expired terminal tasks (TASK5); a daemon may call this on a timer.
+    pub fn sweep(&self) {
+        self.inner.lock().unwrap().sweep(self.now_ms());
+        self.handles.lock().unwrap().retain(|_, h| !h.is_finished());
+    }
+
+    /// Number of tasks currently running.
+    pub fn running(&self) -> usize {
+        self.inner.lock().unwrap().running()
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl Default for TaskManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +581,157 @@ mod tests {
             r.get(&a).and_then(|t| t.result.clone()),
             Some(json!({"ok": true}))
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod runtime_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const DL: Duration = Duration::from_secs(60);
+
+    /// Poll `status` until the task reaches a terminal state, sleeping briefly between checks so the
+    /// spawned task runs and wall time (for a real timeout) can pass. Bounded (~5s) so a bug cannot hang.
+    async fn await_terminal(mgr: &TaskManager, id: &str) -> Task {
+        for _ in 0..5_000 {
+            if let Some(t) = mgr.status(id)
+                && t.state.is_terminal()
+            {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("task {id} did not reach a terminal state");
+    }
+
+    // TASK2: spawn returns a handle immediately and the op runs async; a successful op ends Done(result).
+    #[tokio::test]
+    async fn spawn_runs_to_done() {
+        let mgr = TaskManager::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let id = mgr
+            .spawn("exec", None, DL, async move {
+                rx.await.ok();
+                Ok(json!({"out": "hello"}))
+            })
+            .unwrap()
+            .id()
+            .clone();
+        // Before the op completes it is running (TASK1: status is quick, never blocks on the op).
+        assert_eq!(mgr.status(&id).map(|t| t.state), Some(State::Running));
+        tx.send(()).unwrap();
+        let t = await_terminal(&mgr, &id).await;
+        assert_eq!(t.state, State::Done);
+        assert_eq!(t.result, Some(json!({"out": "hello"})));
+    }
+
+    // An op that returns Err ends Failed with that reason.
+    #[tokio::test]
+    async fn spawn_failure_is_recorded() {
+        let mgr = TaskManager::new();
+        let id = mgr
+            .spawn("exec", None, DL, async move { Err("boom".to_string()) })
+            .unwrap()
+            .id()
+            .clone();
+        let t = await_terminal(&mgr, &id).await;
+        assert_eq!(t.state, State::Failed);
+        assert_eq!(t.error.as_deref(), Some("boom"));
+    }
+
+    // TASK3: an op that runs past its deadline ends failed("timeout"). A short real timeout (50ms) cuts
+    // off a long op; the test completes when the timeout fires, not when the op would have.
+    #[tokio::test]
+    async fn spawn_past_deadline_times_out() {
+        let mgr = TaskManager::new();
+        let id = mgr
+            .spawn("exec", None, Duration::from_millis(50), async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(json!("never"))
+            })
+            .unwrap()
+            .id()
+            .clone();
+        let t = await_terminal(&mgr, &id).await;
+        assert_eq!(t.state, State::Failed);
+        assert_eq!(t.error.as_deref(), Some("timeout"));
+    }
+
+    // TASK6: a re-submit with the same idempotency key returns the existing task and does NOT run the op
+    // a second time (the second future is dropped un-polled).
+    #[tokio::test]
+    async fn idempotent_spawn_runs_op_once() {
+        let mgr = TaskManager::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let r1 = runs.clone();
+        let first = mgr
+            .spawn("flash", Some("k".into()), DL, async move {
+                r1.fetch_add(1, Ordering::SeqCst);
+                rx.await.ok();
+                Ok(json!("done"))
+            })
+            .unwrap();
+        assert!(matches!(first, Submitted::New(_)));
+
+        let r2 = runs.clone();
+        let second = mgr
+            .spawn("flash", Some("k".into()), DL, async move {
+                r2.fetch_add(1, Ordering::SeqCst);
+                Ok(json!("dup"))
+            })
+            .unwrap();
+        assert!(matches!(second, Submitted::Existing(_)));
+        assert_eq!(first.id(), second.id());
+
+        tx.send(()).unwrap();
+        let t = await_terminal(&mgr, first.id()).await;
+        assert_eq!(t.state, State::Done);
+        assert_eq!(
+            t.result,
+            Some(json!("done")),
+            "the FIRST op's result, not the duplicate's"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "a destructive op must run exactly once"
+        );
+    }
+
+    // TASK3 / VERB3: cancel aborts a running op and marks the task Cancelled; the op never completes.
+    #[tokio::test]
+    async fn cancel_aborts_and_marks_cancelled() {
+        let mgr = TaskManager::new();
+        let ran_to_end = Arc::new(AtomicUsize::new(0));
+        let flag = ran_to_end.clone();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let id = mgr
+            .spawn("exec", None, DL, async move {
+                rx.await.ok(); // never resolves (tx held), so the op parks here until aborted
+                flag.fetch_add(1, Ordering::SeqCst);
+                Ok(json!("unreached"))
+            })
+            .unwrap()
+            .id()
+            .clone();
+        assert_eq!(mgr.status(&id).map(|t| t.state), Some(State::Running));
+
+        mgr.cancel(&id);
+        let t = mgr.status(&id).expect("still present");
+        assert_eq!(t.state, State::Cancelled);
+        // Give any (aborted) continuation a chance; it must not have run past the await.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            ran_to_end.load(Ordering::SeqCst),
+            0,
+            "aborted op did not run to completion"
+        );
+        assert_eq!(mgr.running(), 0);
     }
 }
