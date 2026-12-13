@@ -33,6 +33,13 @@ pub use reconnect::ReconnectPolicy;
 pub mod manifest;
 pub use manifest::Manifest;
 
+/// The bounded async-task registry (SPEC-0009 TASK, WORK-0097): a daemon embeds it so a long op becomes
+/// a task and no control request is unbounded. Pure (no runtime), so it is un-gated like `manifest`.
+pub mod task;
+pub use task::{
+    Registry as TaskRegistry, State as TaskState, SubmitError, Submitted, Task, TaskId,
+};
+
 // The static manifest sniffer (reads a binary's section via the `object` crate). Feature-gated so the
 // base lean CLI does not pull `object`; a consumer that inspects binaries enables `tractor/sniff`.
 #[cfg(feature = "sniff")]
