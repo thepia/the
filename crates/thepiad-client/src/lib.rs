@@ -126,18 +126,18 @@ pub mod cli_transitional {
     /// `payload` as a single **newline-terminated JSON** line, read one line back, parse it as JSON.
     /// This is exactly the framing `thepia_core::ctl` speaks, reproduced generically so the caller (cli)
     /// supplies the full request object its daemon expects and gets the raw reply `Value` back; this
-    /// crate never names a cli message type. Blocking, runtime-free, 15s I/O timeout (a wedged daemon
-    /// surfaces as an error, not a hang). TRANSITIONAL (WORK-0096): collapses to [`super::invoke`] via
-    /// the hub once routing-through-thepiad lands.
+    /// crate never names a cli message type. **Blocking and unbounded**, matching the `ctl::request` it
+    /// replaces: a long-running daemon op (e.g. `hwd exec` with a large `timeout_ms`, a flash) must not
+    /// be cut off by a short socket read deadline. A caller that wants a bounded wait uses the timeout
+    /// variant (the `ctl::request_timeout` analogue, added to the overlay when a consumer needs it).
+    /// TRANSITIONAL (WORK-0096): collapses to [`super::invoke`] via the hub once routing-through-thepiad
+    /// lands.
     #[cfg(unix)]
     pub fn request_daemon(socket_path: &Path, payload: &Value) -> io::Result<Value> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
-        use std::time::Duration;
 
         let stream = UnixStream::connect(socket_path)?;
-        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
         let mut writer = stream.try_clone()?;
         let mut line = serde_json::to_string(payload)?;
