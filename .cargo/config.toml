@@ -1,6 +1,6 @@
 # Never incrementally cache the crates we edit and test.
 #
-# Cargo applies incremental compilation only to the local workspace crates (the-output, the-skills,
+# Cargo applies incremental compilation only to the local workspace crates (command, the-skills,
 # the), never to registry dependencies. Those workspace crates are exactly the ones under test, and a
 # half-updated incremental codegen unit can leave a binary where new code is linked in but an old call
 # path still runs (new strings present, stale behaviour) -- a bug that passes `cargo test` yet ships in

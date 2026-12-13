@@ -11,10 +11,10 @@ use std::collections::HashSet;
 use std::io;
 use std::process::ExitCode;
 
-use the_output::command::{Registry, StreamState, dispatch};
+use command::{Registry, StreamState, dispatch};
 
 /// The built-in command registry: every command group is its own crate, registered here as a
-/// [`the_output::command::Target`]. Adding a group is a `register` + a crate dep, not a dispatch arm.
+/// [`command::Target`]. Adding a group is a `register` + a crate dep, not a dispatch arm.
 /// Static and I/O-free (the drift tests build it); daemon-provided commands are folded on separately
 /// at runtime by [`with_live_providers`].
 fn registry() -> Registry {
@@ -42,11 +42,12 @@ fn with_live_providers(mut reg: Registry) -> Registry {
     if invoked_token_needs_daemon(&builtin) {
         thepiad_client::ensure_running();
     }
-    for (name, about) in providers::live_commands() {
-        if builtin.contains(&name) {
+    let route = providers::provider_route();
+    for pc in providers::live_commands() {
+        if builtin.contains(&pc.name) {
             continue;
         }
-        reg = reg.register(providers::dynamic_target(name, about));
+        reg = reg.register(pc.into_target(route.clone()));
     }
     reg
 }

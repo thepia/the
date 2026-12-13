@@ -1,15 +1,15 @@
 //! Linting one agent definition: field validity, delegation quality, and reused security smoke.
 //!
 //! Each check emits a [`Finding`] carrying a rule `code` from [`crate::rules`]; the command renders a
-//! finding into a `the-output` diagnostic via [`diagnostic`]. The frontmatter parser and the
+//! finding into a `command` diagnostic via [`diagnostic`]. The frontmatter parser and the
 //! security-smoke detection are reused from `the-skills` (the generic lint core); the agent-specific
 //! field rules live here.
 
 use std::path::Path;
 
+use command::diag::{Diagnostic, Exit};
 use serde::Serialize;
 use serde_json::Value;
-use the_output::diag::{Diagnostic, Exit};
 use the_skills::parse::{Parsed, name_format_ok};
 
 use crate::keys;
@@ -307,7 +307,7 @@ fn check_security(parsed: &Parsed, raw: &str, parent: &Path, out: &mut Vec<Findi
     }
 }
 
-/// Render a finding as a `the-output` diagnostic: the what (label) leads the title, the specific
+/// Render a finding as a `command` diagnostic: the what (label) leads the title, the specific
 /// message and the rule's why form the cause, the fix is the help, and the source location (with any
 /// `:line:col`) is the context, so it renders as a clickable `path:line:col`.
 pub fn diagnostic(f: &Finding, agent_name: &str, path: &Path) -> Diagnostic {

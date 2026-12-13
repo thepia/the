@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use clap::{Arg, ArgAction, Command as ClapCommand};
-use the_output::command::{CommandDescriptor, Ctx, Invocation, Results, Target, Tier};
-use the_output::diag::{Diagnostic, Exit};
+use command::diag::{Diagnostic, Exit};
+use command::{CommandDescriptor, Ctx, Invocation, Results, Target, Tier};
 
 /// The binary that hosts the language server.
 const BINARY: &str = "thepiad";

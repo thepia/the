@@ -16,6 +16,7 @@
 //! Rendering only: this crate never owns a transport/wire contract. A daemon's transportable
 //! diagnostic subset lives elsewhere and is rendered through [`diag`] at the CLI boundary.
 
+pub mod check;
 pub mod diag;
 pub mod output;
 pub mod style;
@@ -26,3 +27,20 @@ pub mod table;
 // command group is a crate implementing `command::Target`; the binary registers each one.
 #[cfg(feature = "cli")]
 pub mod command;
+
+// The serializable nested command grammar (SPEC-0009 CAP11): a provider declares its command tree as
+// data, and `the`/thepiad reconstructs it into a clap parser. Needs clap (reconstruction), so `cli`.
+// The runtime (provider) path, parallel to the compile-time `Target` registry.
+#[cfg(feature = "cli")]
+pub mod grammar;
+
+// Reconstructing daemon-provided commands (SPEC-0009 CAP4/CAP11) into routable `Target`s, with the dial
+// injected as a `ProviderRoute` so `the`/`cli` share the mechanism unpatched (WORK-0071). Needs clap +
+// the command pipeline, so `cli`.
+#[cfg(feature = "cli")]
+pub mod provider;
+
+// The command-pipeline types are re-exported at the crate root so consumers write `command::Target`,
+// `command::Registry`, etc. (the crate is named `command`; the `command::command::…` path would stutter).
+#[cfg(feature = "cli")]
+pub use crate::command::*;

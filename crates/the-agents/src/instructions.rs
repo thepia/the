@@ -21,8 +21,8 @@
 
 use std::path::{Path, PathBuf};
 
+use command::diag::{Diagnostic, Exit};
 use serde::Serialize;
-use the_output::diag::{Diagnostic, Exit};
 use the_skills::locate::Env;
 
 use crate::Scope;
@@ -380,7 +380,7 @@ fn resolve_import(path: &str, file_dir: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Render an instruction finding as a `the-output` diagnostic (the same shape as a definition finding:
+/// Render an instruction finding as a `command` diagnostic (the same shape as a definition finding:
 /// label leads the title, message + why form the cause, fix is the help, `path:line` is the context).
 pub fn diagnostic(f: &Finding, file: &InstructionFile) -> Diagnostic {
     let r = rule(f.code);
@@ -599,6 +599,6 @@ An email user@example.com is not an import.
         let err = diagnostic(&finding("instruction-file-too-large", "big", None), &file);
         assert_eq!(err.exit, Exit::Generic);
         let note = diagnostic(&finding("instruction-file-long", "long", None), &file);
-        assert_eq!(note.level, the_output::diag::Level::Note);
+        assert_eq!(note.level, command::diag::Level::Note);
     }
 }

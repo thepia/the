@@ -8,7 +8,7 @@
 //!
 //! This crate is the **self-contained `skills` command group**: besides the logic modules it owns its
 //! clap grammar ([`cli`]) and its command adapter ([`cmd`], which implements
-//! [`the_output::command::Target`] and renders through `the-output`). The binary just registers
+//! [`command::Target`] and renders through `command`). The binary just registers
 //! [`Skills`]. A command group is a crate.
 //!
 //! - [`locate`]: where each agent looks (search plan).

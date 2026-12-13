@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 # Crates that MUST stay runtime-free in their default build: the CLI binary, the command crates, the
 # lean client halves, and tractor's core. (thepiad and chatd's `daemon` feature are daemons — they
 # legitimately use the runtime and are NOT listed.)
-LEAN=(tractor thepia the-output the-doctor chatd the-skills the-agents the-use the-proxy)
+LEAN=(tractor thepia command the-doctor chatd the-skills the-agents the-use the-proxy)
 
 # A runtime dependency is exactly the crate `tokio` or `ractor` (not `tokio-util` etc.): match the
 # `cargo tree` form "<name> v<version>".
