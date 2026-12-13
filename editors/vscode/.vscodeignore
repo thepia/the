@@ -1,10 +1,15 @@
+# Files excluded from the packaged .vsix (vsce). Ship only the compiled client (out/*.js, no tests),
+# the bundled binaries (bin/), and the manifest/readme/license/icon. Everything else is build-time only.
 .vscode/**
+.vscode-test/**
 src/**
-tsconfig.json
-**/*.map
+out/test/**
+out/**/*.map
 **/*.ts
-# The extension is bundled (esbuild) into out/extension.js, so no node_modules
-# ship in the vsix. This removes the fragile per-dependency whitelist that
-# previously dropped a transitive dep (minimatch) and broke the installed
-# extension while source-loaded tests stayed green.
+tsconfig.json
+.gitignore
+.vscodeignore
+pnpm-lock.yaml
+package-lock.json
 node_modules/**
+*.vsix
