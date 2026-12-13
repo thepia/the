@@ -392,6 +392,24 @@ impl TaskManager {
         Ok(submitted)
     }
 
+    /// Submit the op named `name` from `ops` (SPEC-0009 TASK8): look up its factory, build the future
+    /// from `args`, and run it as a task via [`TaskManager::spawn`]. `Err(SpawnError::UnknownOp)` if the
+    /// daemon has not registered that op (an honest absence, not a fake). This is the seam the wire
+    /// `submit` op calls, and the one a consumer (hwd) populates with its real ops.
+    pub fn spawn_op(
+        &self,
+        ops: &TaskOps,
+        name: &str,
+        args: Value,
+        key: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Result<Submitted, SpawnError> {
+        let fut = ops
+            .make(name, args)
+            .ok_or_else(|| SpawnError::UnknownOp(name.to_string()))?;
+        Ok(self.spawn(name, key, timeout, fut)?)
+    }
+
     /// The task's current record (a clone), or `None` if unknown/evicted (TASK7). Quick (TASK1).
     pub fn status(&self, id: &str) -> Option<Task> {
         self.inner.lock().unwrap().get(id).cloned()
@@ -422,6 +440,87 @@ impl TaskManager {
 impl Default for TaskManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Why [`TaskManager::spawn_op`] could not start a task.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnError {
+    /// The registry is full of running tasks (TASK5); the caller retries later.
+    Backpressure,
+    /// No op is registered under this name (TASK8): an honest "unknown op", not a started-then-failed
+    /// task. The daemon simply does not offer that long op (yet).
+    UnknownOp(String),
+}
+
+#[cfg(feature = "runtime")]
+impl From<SubmitError> for SpawnError {
+    fn from(_: SubmitError) -> Self {
+        SpawnError::Backpressure
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpawnError::Backpressure => {
+                write!(f, "task registry at capacity (all running); retry later")
+            }
+            SpawnError::UnknownOp(n) => write!(f, "no task op named `{n}`"),
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl std::error::Error for SpawnError {}
+
+/// A future a task op produces: its result as a JSON value, or an error string.
+#[cfg(feature = "runtime")]
+pub type TaskOpFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
+
+/// A daemon's registry of named ops that may run as tasks (SPEC-0009 TASK8). The consumer (hwd, agentd)
+/// registers each long op by name with a factory that, given the request `args`, builds the op's future;
+/// the wire `submit` op looks a name up here. **Empty by default**: a daemon with no long ops offers
+/// none, so a `submit` of an unknown op is an honest `UnknownOp`, never a fake task.
+#[cfg(feature = "runtime")]
+#[derive(Default)]
+pub struct TaskOps {
+    ops: HashMap<String, Box<dyn Fn(Value) -> TaskOpFuture + Send + Sync>>,
+}
+
+#[cfg(feature = "runtime")]
+impl TaskOps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register op `name` with a `factory(args) -> future`.
+    pub fn register<F, Fut>(&mut self, name: impl Into<String>, factory: F) -> &mut Self
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.ops
+            .insert(name.into(), Box::new(move |args| Box::pin(factory(args))));
+        self
+    }
+
+    /// Whether op `name` is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.ops.contains_key(name)
+    }
+
+    /// Build the op's future for `args`, or `None` if `name` is not registered.
+    pub fn make(&self, name: &str, args: Value) -> Option<TaskOpFuture> {
+        self.ops.get(name).map(|f| f(args))
+    }
+
+    /// The registered op names (for a `commands`-style listing).
+    pub fn names(&self) -> Vec<&str> {
+        self.ops.keys().map(String::as_str).collect()
     }
 }
 
@@ -733,5 +832,27 @@ mod runtime_tests {
             "aborted op did not run to completion"
         );
         assert_eq!(mgr.running(), 0);
+    }
+
+    // TASK8: spawn_op runs a REGISTERED op (returning its result) and rejects an unknown op honestly
+    // (UnknownOp, no task started) rather than faking one.
+    #[tokio::test]
+    async fn spawn_op_runs_registered_rejects_unknown() {
+        let mut ops = TaskOps::new();
+        ops.register("echo", |args: Value| async move { Ok(args) });
+        let mgr = TaskManager::new();
+
+        let err = mgr.spawn_op(&ops, "nope", json!({}), None, DL).unwrap_err();
+        assert_eq!(err, SpawnError::UnknownOp("nope".into()));
+        assert_eq!(mgr.running(), 0, "an unknown op starts no task");
+
+        let id = mgr
+            .spawn_op(&ops, "echo", json!({"x": 1}), None, DL)
+            .unwrap()
+            .id()
+            .clone();
+        let t = await_terminal(&mgr, &id).await;
+        assert_eq!(t.state, State::Done);
+        assert_eq!(t.result, Some(json!({"x": 1})));
     }
 }
