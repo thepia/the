@@ -127,10 +127,11 @@ impl Subject for VscodeExtension {
                     "cannot find a `thepiad` binary to install",
                 )
                 .cause("not beside the `thepia` executable, and not on PATH")
-                .help(
+                .help(format!(
                     "build it with `just build` (or `cargo build --release -p thepiad`) and \
-                     ensure `thepiad` is on PATH, then re-run `thepia use +vscode`",
-                )
+                     ensure `thepiad` is on PATH, then re-run `{} use +vscode`",
+                    env.program()
+                ))
                 .exit(Exit::NotFound));
             }
         };
@@ -139,7 +140,10 @@ impl Subject for VscodeExtension {
         env.set_enabled(self.id(), true).map_err(|e| {
             Diagnostic::error(
                 "vsc-enable",
-                "could not record the enable in ~/.thepia/config.toml",
+                format!(
+                    "could not record the enable in {}",
+                    env.config_path().display()
+                ),
             )
             .cause(e.to_string())
             .exit(Exit::Generic)
@@ -171,9 +175,12 @@ impl Subject for VscodeExtension {
 
     fn deactivate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
         env.set_enabled(self.id(), false).map_err(|e| {
-            Diagnostic::error("vsc-disable", "could not update ~/.thepia/config.toml")
-                .cause(e.to_string())
-                .exit(Exit::Generic)
+            Diagnostic::error(
+                "vsc-disable",
+                format!("could not update {}", env.config_path().display()),
+            )
+            .cause(e.to_string())
+            .exit(Exit::Generic)
         })?;
         let outcome = SubjectOutcome::new().note(
             Diagnostic::note(

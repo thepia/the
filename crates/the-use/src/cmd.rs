@@ -47,6 +47,7 @@ pub struct Use {
     subjects: fn() -> SubjectRegistry,
     setup: fn(),
     registration: Registration,
+    env: fn() -> UseEnv,
     flags: &'static [Flag],
     aliases: &'static [&'static str],
 }
@@ -62,6 +63,7 @@ impl Default for Use {
                 let _ = thepiad_client::ensure_setup();
             },
             registration: crate::register::register,
+            env: UseEnv::detect,
             flags: &[],
             aliases: &[],
         }
@@ -92,6 +94,14 @@ impl Use {
     #[must_use]
     pub fn registration(mut self, registration: Registration) -> Self {
         self.registration = registration;
+        self
+    }
+    /// The environment the command works in. A host with release tracks returns
+    /// `UseEnv::detect().with_track(..)`, and replaces [`setup`](Use::setup) too, since the public one
+    /// prepares the release's folders.
+    #[must_use]
+    pub fn env(mut self, env: fn() -> UseEnv) -> Self {
+        self.env = env;
         self
     }
     #[must_use]
@@ -159,7 +169,7 @@ impl Target for Use {
         if let Some(sub) = args.subject.as_deref()
             && looks_like_path(sub)
         {
-            return run_daemon(std::path::Path::new(sub));
+            return run_daemon(std::path::Path::new(sub), self.program);
         }
         let action = Action::parse(args.subject.as_deref()).map_err(|bad| {
             Diagnostic::error(
@@ -167,7 +177,10 @@ impl Target for Use {
                 format!("not a usable subject token: `{bad}`"),
             )
             .cause("a subject is a name, optionally prefixed `+` (enable) or `-` (disable)")
-            .help("e.g. `the use +vscode`; run `the use` to list subjects")
+            .help(format!(
+                "e.g. `{0} use +vscode`; run `{0} use` to list subjects",
+                self.program
+            ))
             .exit(Exit::Usage)
         })?;
 
@@ -191,7 +204,7 @@ impl Target for Use {
             update: set(Flag::Update),
         };
         let reg = (self.subjects)();
-        let env = UseEnv::detect();
+        let env = (self.env)().with_program(self.program);
         // `the use` renders exactly ONE catalog table across kinds. The bare list view also folds in the
         // provider daemons thepiad has configured (live detection via the `daemons` op; empty when the
         // hub is down). thepiad the *hub* itself is not a catalog row — its health lives in `doctor`.
@@ -200,15 +213,7 @@ impl Target for Use {
         } else {
             Vec::new()
         };
-        let built = run_action(
-            &reg,
-            &env,
-            self.program,
-            self.registration,
-            action,
-            cx,
-            &providers,
-        )?;
+        let built = run_action(&reg, &env, self.registration, action, cx, &providers)?;
         Ok(Box::new(UseResults {
             report: built.report,
             details: built.details,
@@ -292,7 +297,10 @@ fn looks_like_path(s: &str) -> bool {
 /// running thepiad to spawn it as a supervised child (SUP3/SUP4) so it connects + registers. Ephemeral
 /// (lives with the hub); the persistent managed-service **install** is the `cli` tier (IMPL4). Refuses
 /// a binary that carries no thepia manifest (nothing to run).
-fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
+fn run_daemon(
+    path: &std::path::Path,
+    program: &'static str,
+) -> Result<Box<dyn Results>, Diagnostic> {
     let manifest = match tractor::sniff::read_manifest(path) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -301,7 +309,9 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
                 format!("{} is not a thepia daemon", path.display()),
             )
             .cause("the binary carries no embedded thepia manifest (CAP8)")
-            .help("inspect it first: `the use --inspect <path>`; only a thepia daemon can be run")
+            .help(format!(
+                "inspect it first: `{program} use --inspect <path>`; only a thepia daemon can be run"
+            ))
             .exit(Exit::Usage));
         }
         Err(e) => {
@@ -334,7 +344,9 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
             ) {
                 Diagnostic::error("use-run-no-daemon", "thepiad is not running")
                     .cause(format!("cannot reach the control socket: {e}"))
-                    .help("start it: `the doctor daemon start`, then retry")
+                    .help(format!(
+                        "start it: `{program} doctor daemon start`, then retry"
+                    ))
                     .exit(Exit::NotFound)
             } else {
                 Diagnostic::error("use-run-io", "could not ask thepiad to run the daemon")
@@ -353,6 +365,7 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
     }
     let pid = reply.get("pid").and_then(|p| p.as_u64()).unwrap_or(0);
     Ok(Box::new(RunResults {
+        program,
         name,
         path: abs,
         pid,
@@ -361,6 +374,7 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
 
 /// The result of `the use <path>` (run): the provider now running as a thepiad child.
 struct RunResults {
+    program: &'static str,
     name: String,
     path: String,
     pid: u64,
@@ -376,8 +390,8 @@ impl Results for RunResults {
             ),
             _ => writeln!(
                 out,
-                "running `{}` from {} (pid {}); `the {}` is now available",
-                self.name, self.path, self.pid, self.name
+                "running `{}` from {} (pid {}); `{} {}` is now available",
+                self.name, self.path, self.pid, self.program, self.name
             ),
         }
     }
@@ -397,12 +411,12 @@ pub(crate) struct Built {
 pub(crate) fn run_action(
     reg: &SubjectRegistry,
     env: &UseEnv,
-    program: &str,
     register: Registration,
     action: Action,
     cx: UseContext,
     providers: &[(String, String)],
 ) -> Result<Built, Diagnostic> {
+    let program = env.program();
     let mut details = Vec::new();
     let mut notes = Vec::new();
     let only = match action {
@@ -747,7 +761,6 @@ mod tests {
         let built = run_action(
             &reg,
             &env,
-            "the",
             unregistered,
             Action::List,
             UseContext::default(),
@@ -822,7 +835,6 @@ mod tests {
         let built = run_action(
             &reg,
             &env,
-            "the",
             unregistered,
             Action::Enable("vscode".to_string()),
             asked(),
@@ -844,7 +856,6 @@ mod tests {
         let err = run_action(
             &reg,
             &env,
-            "the",
             unregistered,
             Action::Enable("nope".to_string()),
             asked(),
@@ -938,7 +949,14 @@ mod tests {
     }
 
     fn run(env: &UseEnv, action: Action, cx: UseContext) -> Result<Built, Diagnostic> {
-        run_action(&host(), env, "thepia", unregistered, action, cx, &[])
+        run_action(
+            &host(),
+            &env.clone().with_program("thepia"),
+            unregistered,
+            action,
+            cx,
+            &[],
+        )
     }
 
     fn rendered(built: Built, form: Form) -> String {
@@ -997,7 +1015,7 @@ mod tests {
         let home = temp_home("registers");
         let env = UseEnv::at(&home);
         let registered = |action| {
-            run_action(&host(), &env, "thepia", marked, action, asked(), &[])
+            run_action(&host(), &env, marked, action, asked(), &[])
                 .map(|built| !built.details.is_empty() && built.details[0].0 == "registered")
                 .unwrap()
         };
@@ -1045,6 +1063,15 @@ mod tests {
         assert_eq!(err.code, "use-required");
         assert_eq!(err.cause.as_deref(), Some("there is no logout"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn messages_name_the_host_program() {
+        let err = run_daemon(std::path::Path::new("/bin/echo"), "thepia")
+            .err()
+            .expect("not a daemon");
+        assert!(err.help.unwrap().contains("`thepia use --inspect"));
     }
 
     #[test]

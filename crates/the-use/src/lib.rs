@@ -200,6 +200,10 @@ pub struct UseEnv {
     path: Option<std::ffi::OsString>,
     /// `$THEPIA_CONFIG_FILE` names the config, so its location is the user's to manage.
     config_override: bool,
+    /// The release track of a host's dev or UAT build; `None` is the release.
+    track: Option<String>,
+    /// The command name the running host is suggested under.
+    program: &'static str,
 }
 
 impl UseEnv {
@@ -222,6 +226,8 @@ impl UseEnv {
             xdg_config_home: absolute("XDG_CONFIG_HOME"),
             path: std::env::var_os("PATH"),
             config_override: std::env::var_os("THEPIA_CONFIG_FILE").is_some(),
+            track: None,
+            program: "the",
         }
     }
 
@@ -238,6 +244,40 @@ impl UseEnv {
             xdg_config_home: None,
             path: None,
             config_override: false,
+            track: None,
+            program: "the",
+        }
+    }
+
+    /// Keep a dev or UAT build apart from the release: its folders carry the track
+    /// (`~/.thepia.<track>`, `com.thepia.<track>`), and registering it leaves `PATH` and the service
+    /// alone. A host with tracks sets this; an empty track is the release.
+    #[must_use]
+    pub fn with_track(mut self, track: impl Into<String>) -> Self {
+        self.track = Some(track.into()).filter(|t| !t.is_empty());
+        self
+    }
+
+    pub fn track(&self) -> Option<&str> {
+        self.track.as_deref()
+    }
+
+    /// The command name suggestions use (`the`, `thepia`).
+    #[must_use]
+    pub fn with_program(mut self, program: &'static str) -> Self {
+        self.program = program;
+        self
+    }
+
+    pub fn program(&self) -> &'static str {
+        self.program
+    }
+
+    /// `name` with the track after it, as in `com.thepia.dev`.
+    fn tracked(&self, name: &str) -> String {
+        match &self.track {
+            Some(track) => format!("{name}.{track}"),
+            None => name.to_string(),
         }
     }
 
@@ -273,12 +313,14 @@ impl UseEnv {
             return None;
         }
         let dir = if cfg!(target_os = "macos") {
-            self.home.join("Library/Application Support/com.thepia")
+            self.home
+                .join("Library/Application Support")
+                .join(self.tracked("com.thepia"))
         } else if cfg!(target_os = "linux") {
             self.xdg_config_home
                 .clone()
                 .unwrap_or_else(|| self.home.join(".config"))
-                .join("thepia")
+                .join(self.tracked("thepia"))
         } else {
             return None;
         };
@@ -307,7 +349,7 @@ impl UseEnv {
 
     /// `~/.thepia`, the Thepia per-user base directory.
     pub fn thepia_dir(&self) -> PathBuf {
-        self.home.join(".thepia")
+        self.home.join(self.tracked(".thepia"))
     }
     /// `~/.thepia/bin`, where `thepia use` installs feature binaries (PATH-reachable).
     pub fn bin_dir(&self) -> PathBuf {

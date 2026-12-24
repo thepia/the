@@ -194,7 +194,8 @@ fn binaries(env: &UseEnv, _: &UseContext, out: &mut SubjectOutcome) -> std::io::
 /// Put `~/.thepia/bin` on `PATH` with one marked line in the shell's profile.
 fn path(env: &UseEnv, _: &UseContext, out: &mut SubjectOutcome) -> std::io::Result<()> {
     let bin = env.bin_dir();
-    if !bin.is_dir() || env.on_path(&bin) {
+    // The release's folder is the one on PATH, so a tracked build adds none.
+    if env.track().is_some() || !bin.is_dir() || env.on_path(&bin) {
         return Ok(());
     }
     let Some(shell) = env.shell() else {
@@ -263,7 +264,8 @@ fn path(env: &UseEnv, _: &UseContext, out: &mut SubjectOutcome) -> std::io::Resu
 #[cfg(target_os = "linux")]
 fn service(env: &UseEnv, cx: &UseContext, out: &mut SubjectOutcome) -> std::io::Result<()> {
     let daemon = env.bin_dir().join(DAEMON);
-    if !env.manage_services() || !daemon.is_file() {
+    // The unit has one name, so a tracked build would take over the release's: its host registers it.
+    if env.track().is_some() || !env.manage_services() || !daemon.is_file() {
         return Ok(());
     }
     let plan = crate::service::plan(env.home(), &daemon);
@@ -412,6 +414,35 @@ mod tests {
             std::fs::read(&exe).unwrap()
         );
         assert!(std::fs::read_to_string(&old).unwrap().contains("0.2.0"));
+    }
+
+    #[test]
+    fn a_tracked_build_keeps_to_its_own_folders_and_off_path() {
+        let release = temp_env("track");
+        let exe = release.home().join("build/thepia");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "#!/bin/sh\necho thepia 1.0.0\n").unwrap();
+        let env = release
+            .clone()
+            .with_exe(&exe)
+            .with_shell("zsh")
+            .with_track("dev");
+
+        run(&env);
+
+        assert!(env.home().join(".thepia.dev/bin/thepia").is_file());
+        assert!(is_link_to_os_config(&env));
+        assert!(
+            env.os_config_path()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".dev")
+        );
+        assert!(!release.thepia_dir().exists(), "the release is untouched");
+        assert!(!env.home().join(".zshrc").exists(), "PATH is left alone");
+        assert!(release.with_track("").track().is_none());
     }
 
     #[test]

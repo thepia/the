@@ -20,7 +20,7 @@ daemon restarts more reliably.
 - `the use` and `the use +subject` register the app on the machine: the config in the OS location with
   `~/.thepia/config.toml` linking to it, `thepia`, `the`, `th` and `thepiad` in `~/.thepia/bin`, that
   folder on `PATH`, and a systemd user service on Linux.
-- A host can build on `use` with its own subjects, registration, flags and aliases.
+- A host can build on `use` with its own subjects, registration, flags, aliases and release track.
 
 ### Changed
 
