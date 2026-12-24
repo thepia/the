@@ -1068,9 +1068,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn messages_name_the_host_program() {
-        let err = run_daemon(std::path::Path::new("/bin/echo"), "thepia")
-            .err()
-            .expect("not a daemon");
+        // The test binary is a program that exists everywhere and is not a daemon. A build sandbox
+        // may have no `/bin/echo`.
+        let other = std::env::current_exe().unwrap();
+        let err = run_daemon(&other, "thepia").err().expect("not a daemon");
         assert!(err.help.unwrap().contains("`thepia use --inspect"));
     }
 
