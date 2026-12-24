@@ -6,7 +6,8 @@
 //! of per-feature match arms (see the rust-metadata-tables norm; this mirrors the daemon's
 //! `OpRegistry` and the command catalog).
 //!
-//! - `thepia use` — set up every subject that needs no attention from the user, then list them.
+//! - `thepia use` — register the app on the machine ([`register`]), repair the enabled subjects as
+//!   far as that needs no attention, then list them. It adds no feature.
 //! - `thepia use +<subject>` — install the feature and configure it to run from then on (enable).
 //! - `thepia use -<subject>` — disable it (stop configuring it to run; the install is left in place).
 //!
@@ -27,6 +28,7 @@ use command::diag::Diagnostic;
 pub mod cli;
 pub mod cmd;
 pub mod install;
+pub mod register;
 pub mod service;
 pub mod vscode;
 
@@ -191,6 +193,13 @@ pub struct UseEnv {
     home: PathBuf,
     exe: Option<PathBuf>,
     manage_services: bool,
+    /// The user's shell (`zsh`, `bash`), for the `PATH` line. `None` leaves every profile alone.
+    shell: Option<String>,
+    zdotdir: Option<PathBuf>,
+    xdg_config_home: Option<PathBuf>,
+    path: Option<std::ffi::OsString>,
+    /// `$THEPIA_CONFIG_FILE` names the config, so its location is the user's to manage.
+    config_override: bool,
 }
 
 impl UseEnv {
@@ -203,7 +212,16 @@ impl UseEnv {
         Self {
             home,
             exe: std::env::current_exe().ok(),
-            manage_services: true,
+            manage_services: std::env::var_os("THEPIA_NO_AUTOSTART").is_none(),
+            shell: std::env::var_os("SHELL").and_then(|s| {
+                PathBuf::from(s)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            }),
+            zdotdir: absolute("ZDOTDIR"),
+            xdg_config_home: absolute("XDG_CONFIG_HOME"),
+            path: std::env::var_os("PATH"),
+            config_override: std::env::var_os("THEPIA_CONFIG_FILE").is_some(),
         }
     }
 
@@ -215,7 +233,56 @@ impl UseEnv {
             home: home.into(),
             exe: None,
             manage_services: false,
+            shell: None,
+            zdotdir: None,
+            xdg_config_home: None,
+            path: None,
+            config_override: false,
         }
+    }
+
+    /// Override the shell (for tests of the `PATH` line).
+    #[must_use]
+    pub fn with_shell(mut self, shell: impl Into<String>) -> Self {
+        self.shell = Some(shell.into());
+        self
+    }
+
+    pub fn shell(&self) -> Option<&str> {
+        self.shell.as_deref()
+    }
+
+    /// Where zsh reads its profile from.
+    fn zsh_dir(&self) -> PathBuf {
+        self.zdotdir.clone().unwrap_or_else(|| self.home.clone())
+    }
+
+    /// Whether `dir` is one of the entries on `$PATH` (compared by canonical path when possible).
+    fn on_path(&self, dir: &std::path::Path) -> bool {
+        let canonical = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let want = canonical(dir);
+        self.path
+            .as_ref()
+            .is_some_and(|path| std::env::split_paths(path).any(|p| canonical(&p) == want))
+    }
+
+    /// Where the config file really lives (SPEC-0001 `USE8`). `None` where no location is settled, or
+    /// when `$THEPIA_CONFIG_FILE` names one.
+    pub fn os_config_path(&self) -> Option<PathBuf> {
+        if self.config_override {
+            return None;
+        }
+        let dir = if cfg!(target_os = "macos") {
+            self.home.join("Library/Application Support/com.thepia")
+        } else if cfg!(target_os = "linux") {
+            self.xdg_config_home
+                .clone()
+                .unwrap_or_else(|| self.home.join(".config"))
+                .join("thepia")
+        } else {
+            return None;
+        };
+        Some(dir.join("config.toml"))
     }
 
     /// Whether this environment manages system services (systemd `--user` registration on Linux).
@@ -305,6 +372,13 @@ impl UseEnv {
 
         std::fs::write(&path, doc.to_string())
     }
+}
+
+/// An environment variable holding an absolute path.
+fn absolute(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 /// The strings of `[use] <key>`.

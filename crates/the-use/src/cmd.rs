@@ -1,5 +1,5 @@
-//! `the use [+SUBJECT | -SUBJECT]` as a routable [`Target`]. A bare `use` sets up what needs no
-//! attention and lists the subjects; `+SUBJECT` installs and enables a feature, `-SUBJECT` disables it. The result (the
+//! `the use [+SUBJECT | -SUBJECT]` as a routable [`Target`]. A bare `use` registers the app on the
+//! machine, repairs the enabled subjects and lists them all; `+SUBJECT` installs and enables a feature, `-SUBJECT` disables it. The result (the
 //! resulting state, as a table) goes to stdout; the operational notes (what was installed, PATH and
 //! editor next steps) go to stderr, per the channel-discipline rule.
 
@@ -13,7 +13,10 @@ use command::table::{Cell, Column, Human, Report, Table, Tone};
 use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
 
 use crate::cli::{Action, UseArgs};
-use crate::{Subject, SubjectRegistry, UseContext, UseEnv};
+use crate::{Subject, SubjectOutcome, SubjectRegistry, UseContext, UseEnv};
+
+/// How the app is registered on the machine: [`crate::register::register`], or a host's extension of it.
+pub type Registration = fn(&UseEnv, &UseContext) -> SubjectOutcome;
 
 /// An option a host's subjects act on. It is in the grammar only when the host offers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,7 @@ pub struct Use {
     program: &'static str,
     subjects: fn() -> SubjectRegistry,
     setup: fn(),
+    registration: Registration,
     flags: &'static [Flag],
     aliases: &'static [&'static str],
 }
@@ -57,6 +61,7 @@ impl Default for Use {
             setup: || {
                 let _ = thepiad_client::ensure_setup();
             },
+            registration: crate::register::register,
             flags: &[],
             aliases: &[],
         }
@@ -80,6 +85,13 @@ impl Use {
     #[must_use]
     pub fn setup(mut self, setup: fn()) -> Self {
         self.setup = setup;
+        self
+    }
+    /// What registers the app, in place of the public tasks. A host that registers more calls
+    /// [`crate::register::register`] and adds to its outcome.
+    #[must_use]
+    pub fn registration(mut self, registration: Registration) -> Self {
+        self.registration = registration;
         self
     }
     #[must_use]
@@ -188,7 +200,15 @@ impl Target for Use {
         } else {
             Vec::new()
         };
-        let built = run_action(&reg, &env, self.program, action, cx, &providers)?;
+        let built = run_action(
+            &reg,
+            &env,
+            self.program,
+            self.registration,
+            action,
+            cx,
+            &providers,
+        )?;
         Ok(Box::new(UseResults {
             report: built.report,
             details: built.details,
@@ -378,6 +398,7 @@ pub(crate) fn run_action(
     reg: &SubjectRegistry,
     env: &UseEnv,
     program: &str,
+    register: Registration,
     action: Action,
     cx: UseContext,
     providers: &[(String, String)],
@@ -385,12 +406,15 @@ pub(crate) fn run_action(
     let mut details = Vec::new();
     let mut notes = Vec::new();
     let only = match action {
-        // Bare `use`: set up everything that needs no attention and has not been disabled. One subject
-        // failing is reported and does not stop the others.
+        // Bare `use`: register the app, then repair what is enabled, without attention. It adds no
+        // feature. One subject failing is reported and does not stop the others.
         Action::List => {
-            let disabled = env.disabled_subjects();
+            let registered = register(env, &cx);
+            details.extend(registered.details);
+            notes.extend(registered.notes);
+            let enabled = env.enabled_subjects();
             for s in reg.iter() {
-                if disabled.iter().any(|d| d == s.id()) || !s.applies(env) {
+                if !enabled.iter().any(|e| e == s.id()) || !s.applies(env) {
                     continue;
                 }
                 match s.activate(env, &cx) {
@@ -412,9 +436,12 @@ pub(crate) fn run_action(
         }
         Action::Enable(id) => {
             let subject = lookup(reg, &id)?;
+            let registered = register(env, &cx);
             let outcome = subject.activate(env, &cx)?;
-            details = outcome.details;
-            notes = outcome.notes;
+            details.extend(registered.details);
+            details.extend(outcome.details);
+            notes.extend(registered.notes);
+            notes.extend(outcome.notes);
             Some(subject.id())
         }
         Action::Disable(id) => {
@@ -721,6 +748,7 @@ mod tests {
             &reg,
             &env,
             "the",
+            unregistered,
             Action::List,
             UseContext::default(),
             &providers,
@@ -795,6 +823,7 @@ mod tests {
             &reg,
             &env,
             "the",
+            unregistered,
             Action::Enable("vscode".to_string()),
             asked(),
             &[],
@@ -816,6 +845,7 @@ mod tests {
             &reg,
             &env,
             "the",
+            unregistered,
             Action::Enable("nope".to_string()),
             asked(),
             &[],
@@ -826,6 +856,11 @@ mod tests {
         assert_eq!(err.exit, Exit::NotFound);
         assert!(err.help.unwrap().contains("vscode"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// No registration: these tests are about the subjects.
+    fn unregistered(_: &UseEnv, _: &UseContext) -> SubjectOutcome {
+        SubjectOutcome::new()
     }
 
     fn asked() -> UseContext {
@@ -903,7 +938,7 @@ mod tests {
     }
 
     fn run(env: &UseEnv, action: Action, cx: UseContext) -> Result<Built, Diagnostic> {
-        run_action(&host(), env, "thepia", action, cx, &[])
+        run_action(&host(), env, "thepia", unregistered, action, cx, &[])
     }
 
     fn rendered(built: Built, form: Form) -> String {
@@ -925,9 +960,11 @@ mod tests {
     }
 
     #[test]
-    fn bare_use_sets_up_without_attention_past_a_failure_and_says_what_is_left() {
-        let home = temp_home("converge");
+    fn bare_use_repairs_what_is_enabled_past_a_failure_and_says_what_is_left() {
+        let home = temp_home("repair");
         let env = UseEnv::at(&home);
+        env.set_enabled("broken", true).unwrap();
+        env.set_enabled("identity", true).unwrap();
         let built = run(&env, Action::List, UseContext::default()).unwrap();
         assert_eq!(
             std::fs::read_to_string(home.join("probe.log")).unwrap(),
@@ -937,6 +974,36 @@ mod tests {
         let codes: Vec<&str> = built.notes.iter().map(|n| n.code).collect();
         assert_eq!(codes, vec!["use-incomplete", "use-pending"]);
         assert_eq!(built.notes[1].help.as_deref(), Some("thepia use +identity"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bare_use_adds_no_feature() {
+        let home = temp_home("adds-nothing");
+        let env = UseEnv::at(&home);
+        let built = run(&env, Action::List, UseContext::default()).unwrap();
+        assert!(!home.join("probe.log").exists(), "nothing was activated");
+        assert!(env.enabled_subjects().is_empty());
+        let codes: Vec<&str> = built.notes.iter().map(|n| n.code).collect();
+        assert_eq!(codes, vec!["use-pending"], "it says how to add one");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn registration_runs_for_a_bare_use_and_an_enable_but_not_a_disable() {
+        fn marked(_: &UseEnv, _: &UseContext) -> SubjectOutcome {
+            SubjectOutcome::new().detail("registered", true)
+        }
+        let home = temp_home("registers");
+        let env = UseEnv::at(&home);
+        let registered = |action| {
+            run_action(&host(), &env, "thepia", marked, action, asked(), &[])
+                .map(|built| !built.details.is_empty() && built.details[0].0 == "registered")
+                .unwrap()
+        };
+        assert!(registered(Action::List));
+        assert!(registered(Action::Enable("identity".to_string())));
+        assert!(!registered(Action::Disable("broken".to_string())));
         let _ = std::fs::remove_dir_all(&home);
     }
 
