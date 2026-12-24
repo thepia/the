@@ -59,7 +59,7 @@ let resolvedCommand = "the";
 //   - an explicit, non-default `serverPath` is honored verbatim (leading `~` expanded);
 //   - in DEVELOPMENT (F5 Extension Host) always the bundled binary, never a stale `~/.thepia/bin`;
 //   - otherwise prefer the installed `~/.thepia/bin/the`, falling back to the bundled binary.
-// TODO(WORK-00NN): make this TRUE latest-wins by version within the SAME variant (channel), comparing
+// TODO(WORK-0098): make this TRUE latest-wins by version within the SAME variant (channel), comparing
 // the bundled vs installed `the` and running the newer, instead of the current installed-first order.
 function resolveCommand(context: vscode.ExtensionContext, configured: string): string {
   if (configured && configured !== "the") {
