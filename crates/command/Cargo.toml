@@ -1,5 +1,5 @@
 [package]
-name = "the-output"
+name = "command"
 description = "Rustc-quality CLI output primitives (diagnostics, tables, styling, format switch) shared by the Thepia command lines"
 version.workspace = true
 edition.workspace = true
@@ -18,4 +18,5 @@ cli = ["dep:clap"]
 [dependencies]
 anstyle.workspace = true
 clap = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json.workspace = true

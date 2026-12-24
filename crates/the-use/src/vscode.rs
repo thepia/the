@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use the_output::diag::{Diagnostic, Exit};
+use command::diag::{Diagnostic, Exit};
 
 use crate::install::{self, Outcome};
 use crate::{Subject, SubjectOutcome, SubjectProbe, UseEnv, which};

@@ -770,13 +770,13 @@ pub fn lint(p: &Parsed, dir_name: &str) -> Vec<Problem> {
             ));
         }
     }
-    // Angle brackets in the description break Codex's skill parser.
+    // Agents load these, but claude.ai upload and the skill-creator validators reject them.
     if let Some(d) = p.str_field("description")
         && (d.contains('<') || d.contains('>'))
     {
         out.push(Problem::new(
             "description-angle-brackets",
-            "`description` contains `<` or `>`, which breaks Codex's skill parser",
+            "`description` contains `<` or `>`, which claude.ai and skill-creator validators reject",
         ));
     }
     // Claude Code extended field values (closed sets / type / dependency; open sets are not checked).
@@ -963,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn description_angle_brackets_flag_codex_breakage() {
+    fn description_angle_brackets_are_flagged() {
         let f = |d: &str| {
             codes(&lint(
                 &parse(&format!("---\nname: a\ndescription: {d}\n---\n\nB.\n")),

@@ -20,6 +20,11 @@ You might use more than one machine
 - Use models running on other machines
 - Handle configurations on remote coding servers like you do locally
 
+## Installing or updating `the`
+
+The extension restarts its language server when `~/.thepia/bin/the` (or the `serverPath` you set) is
+installed or replaced. You do not need to reload the window.
+
 ## Settings
 
 | Setting | Default | Meaning |

@@ -238,8 +238,8 @@ pub const RULES: &[Rule] = &[
     Rule {
         code: "description-angle-brackets",
         label: "angle brackets in description",
-        why: "Codex's parser breaks on `<`/`>`, so the skill fails to load there",
-        fix: "remove `<`/`>` from `description`; they break Codex's skill parser (keep it plain prose)",
+        why: "claude.ai rejects XML tags on upload, and the skill-creator validators reject any `<`/`>`",
+        fix: "write `description` without `<`/`>`: plain words, or `{name}` for a placeholder",
         kind: Spec,
         severity: Note,
         stability: Default,

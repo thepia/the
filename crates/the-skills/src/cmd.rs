@@ -4,10 +4,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Command, FromArgMatches};
+use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier, is_path_like};
 use serde_json::{Value, json};
-use the_output::command::{
-    CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier, is_path_like,
-};
 
 use crate::analysis::corpus_findings;
 use crate::cli::{ListForm, SearchArgs, SkillsArgs, SkillsCmd};
@@ -17,10 +15,10 @@ use crate::locate::{Env, SearchRoot, plan, plan_for};
 use crate::parse::{Problem, ProblemKind};
 use crate::resolve::{Catalog, RootInfo, Skill, Status, build, build_for};
 use crate::{Agent, Scope, bundled_files};
-use the_output::diag::{Diagnostic, Exit, Level, summarize};
-use the_output::output::Format;
-use the_output::style::{self, Term};
-use the_output::table::{Block, Cell, Column, Human, Record, Report, Table, Tone};
+use command::diag::{Diagnostic, Exit, Level, summarize};
+use command::output::Format;
+use command::style::{self, Term};
+use command::table::{Block, Cell, Column, Human, Record, Report, Table, Tone};
 
 const DESCRIPTION_WIDTH: usize = 72;
 
@@ -1423,26 +1421,33 @@ fn apply_frontmatter_fixes(skills: &[&Skill]) -> (Vec<Fixed>, Vec<Diagnostic>) {
         if !seen.insert(s.path.clone()) {
             continue;
         }
-        let text = match std::fs::read_to_string(&s.path) {
+        let mut text = match std::fs::read_to_string(&s.path) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(fix_skip_note(&s.path, &format!("cannot read: {e}")));
                 continue;
             }
         };
-        let Some((new_text, line)) = fix::fix_frontmatter(&text) else {
+        let mut edits = Vec::new();
+        for fixer in fix::SKILL_FIXERS {
+            if let Some((new_text, lines)) = (fixer.apply)(&text) {
+                text = new_text;
+                edits.extend(lines.into_iter().map(|line| (line, fixer.what)));
+            }
+        }
+        if edits.is_empty() {
             continue;
-        };
-        if let Err(e) = std::fs::write(&s.path, &new_text) {
+        }
+        if let Err(e) = std::fs::write(&s.path, &text) {
             warnings.push(fix_skip_note(&s.path, &format!("cannot write: {e}")));
             continue;
         }
-        applied.push(Fixed {
+        applied.extend(edits.into_iter().map(|(line, what)| Fixed {
             name: s.name.clone(),
             path: s.path.clone(),
             line,
-            what: "quoted the frontmatter value (invalid YAML)",
-        });
+            what,
+        }));
     }
     (applied, warnings)
 }
@@ -1697,7 +1702,7 @@ mod tests {
             ])
             .unwrap();
         let (_id, sub) = m.subcommand().unwrap();
-        let plain = the_output::command::StreamState {
+        let plain = command::StreamState {
             color: false,
             tty: false,
         };
@@ -1735,8 +1740,8 @@ mod tests {
     // crate proves flexibility cheaply; add a line here when a new subcommand or flag lands.
     #[test]
     fn skills_matrix_is_form_stable() {
+        use command::{Registry, conformance};
         use std::fs;
-        use the_output::command::{Registry, conformance};
 
         let dir = std::env::temp_dir().join(format!("the-skills-matrix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1817,7 +1822,7 @@ mod tests {
 
     #[cfg(test)]
     fn plain_ctx() -> Ctx {
-        let plain = the_output::command::StreamState {
+        let plain = command::StreamState {
             color: false,
             tty: false,
         };
@@ -1908,8 +1913,8 @@ mod tests {
     // that a swallowed `--beta` would change the output and fail the comparison.
     #[test]
     fn flags_are_placement_independent() {
+        use command::{Registry, conformance};
         use std::fs;
-        use the_output::command::{Registry, conformance};
 
         let dir = std::env::temp_dir().join(format!("the-skills-placement-{}", std::process::id()));
         let skill = dir.join("orphaned");

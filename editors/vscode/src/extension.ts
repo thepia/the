@@ -25,6 +25,7 @@ import {
   TransportKind,
 } from "vscode-languageclient/node";
 import { isLintFile, lintSelector } from "./fileKinds";
+import { watchBinary } from "./binaryWatch";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
@@ -58,6 +59,8 @@ let resolvedCommand = "the";
 //   - an explicit, non-default `serverPath` is honored verbatim (leading `~` expanded);
 //   - in DEVELOPMENT (F5 Extension Host) always the bundled binary, never a stale `~/.thepia/bin`;
 //   - otherwise prefer the installed `~/.thepia/bin/the`, falling back to the bundled binary.
+// TODO(WORK-0098): make this TRUE latest-wins by version within the SAME variant (channel), comparing
+// the bundled vs installed `the` and running the newer, instead of the current installed-first order.
 function resolveCommand(context: vscode.ExtensionContext, configured: string): string {
   if (configured && configured !== "the") {
     return configured.startsWith("~/")
@@ -424,6 +427,30 @@ async function showMenu(context: vscode.ExtensionContext): Promise<void> {
   await picked?.run();
 }
 
+// Restart when `the` is installed or updated, so nobody has to ask: the installed `~/.thepia/bin/the`,
+// or an explicit `serverPath`. A development host runs the bundled binary and watches nothing.
+function watchServerBinary(context: vscode.ExtensionContext): void {
+  if (context.extensionMode === vscode.ExtensionMode.Development) return;
+  const configured = vscode.workspace.getConfiguration("thepia.lsp").get<string>("serverPath", "the");
+  const file =
+    configured && configured !== "the"
+      ? resolveCommand(context, configured)
+      : path.join(os.homedir(), ".thepia", "bin", "the");
+  if (!path.isAbsolute(file)) return;
+
+  const reload = () => {
+    if (serverState === "starting") {
+      setTimeout(reload, 1000);
+      return;
+    }
+    // With nothing started and no folder open there is no server to have; opening a file starts one.
+    if (!started && !vscode.workspace.workspaceFolders?.length) return;
+    log?.info(`${file} was installed or updated; restarting the language server.`);
+    void restartClient(context);
+  };
+  context.subscriptions.push(watchBinary(file, reload));
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   // Create the log channel first so every later step (status bar, resolution, start) can report to it.
   log = vscode.window.createOutputChannel("Thepia Personal Flows", { log: true });
@@ -447,6 +474,8 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.commands.executeCommand("workbench.actions.view.problems");
     }),
   );
+
+  watchServerBinary(context);
 
   // Keep the status bar's summary live as the server publishes findings.
   let pending: NodeJS.Timeout | undefined;

@@ -1,5 +1,5 @@
 //! Workspace-manifest tripwires. These run inside `cargo test --workspace` (the CI gate), so a new
-//! crate split cannot silently reintroduce the packaging regressions that the the-output / the-skills
+//! crate split cannot silently reintroduce the packaging regressions that the command / the-skills
 //! split did (2026-11): an internal path dependency with no `version`, or a crate directory left out
 //! of the workspace. Deterministic, offline (`cargo metadata --no-deps` reads only local manifests).
 

@@ -75,8 +75,8 @@ pub fn plan_advice(skills: &[&Skill]) -> Vec<Advice> {
                 skill: s.name.clone(),
                 path: s.path.clone(),
                 code,
-                class: classify(code, name),
-                strategy: strategy(code, name, problem),
+                class: classify(code, name, s.parsed.str_field("description")),
+                strategy: strategy(code, name, s.parsed.str_field("description"), problem),
             });
         };
         let mut seen: Vec<&'static str> = Vec::new();
@@ -102,11 +102,13 @@ pub fn plan_advice(skills: &[&Skill]) -> Vec<Advice> {
     out
 }
 
-/// The repair class for `code`, given the skill's frontmatter `name`. `name-format` is the only code
-/// whose class is data-dependent: a purely-uppercase name lowercases losslessly (`Auto`), any other
-/// malformation needs a human-chosen replacement (`Assisted`).
-fn classify(code: &str, name: Option<&str>) -> FixClass {
+/// The repair class for `code`, given the skill's `name` and `description`. Two codes depend on the
+/// value: a purely-uppercase name lowercases losslessly (`Auto`) where any other malformation needs a
+/// human-chosen replacement (`Assisted`), and angle brackets are `Auto` when all of them have a plain
+/// equivalent.
+fn classify(code: &str, name: Option<&str>, description: Option<&str>) -> FixClass {
     match code {
+        "description-angle-brackets" if description.is_some_and(brackets_fixable) => FixClass::Auto,
         "name-format" if lowercasing_fixes_name(name) => FixClass::Auto,
         "name-format" | "name-mismatch" | "name-missing" => FixClass::Assisted,
         _ => FixClass::Manual,
@@ -125,8 +127,17 @@ fn lowercasing_fixes_name(name: Option<&str>) -> bool {
 /// `Auto` name-format case names the exact lowercased value, and the cross-skill codes
 /// (`skill-conflict`, `claude-alias-collision`) carry their own advice since they have no single
 /// `Problem`.
-fn strategy(code: &str, name: Option<&str>, problem: Option<&Problem>) -> String {
+fn strategy(
+    code: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    problem: Option<&Problem>,
+) -> String {
     match code {
+        "description-angle-brackets" if description.is_some_and(brackets_fixable) => {
+            "`--fix` writes a `<name>` in a path or command as `{name}`, and arrows or comparisons as single characters"
+                .to_owned()
+        }
         "name-format" if lowercasing_fixes_name(name) => {
             let lower = name.unwrap_or_default().to_ascii_lowercase();
             format!("lowercase `name:` to `{lower}` (the only issue is capitalisation)")
@@ -197,20 +208,177 @@ pub fn quote_value_fix(text: &str, line: usize) -> Option<LineEdit> {
 }
 
 /// Apply the available deterministic frontmatter fixes to `text`, returning the fixed text and the
-/// 1-based line fixed, or `None` when nothing applies. Pure (no I/O): the caller reads and writes.
+/// 1-based lines fixed, or `None` when nothing applies. Pure (no I/O): the caller reads and writes.
 /// Today the one concrete fixer is the `frontmatter-invalid` quote-the-value fix ([`quote_value_fix`]);
 /// it re-shapes text the author already wrote and never fabricates content (the no-dummy-values norm).
-/// The YAML parser reports one frontmatter error at a time, so this fixes one line per call; a caller
-/// that wants to clear a cascade re-runs after writing. More `Auto` fixers plug in here as they gain a
-/// concrete edit.
-pub fn fix_frontmatter(text: &str) -> Option<(String, usize)> {
-    let parsed = crate::parse::parse(text);
-    let e = parsed.frontmatter_error.as_ref()?;
-    if e.code != "frontmatter-invalid" {
+/// The YAML parser reports one error at a time, so this repeats until the frontmatter parses or the
+/// reported line is not one that can safely be quoted. It ends because a quoted line is never matched
+/// again. More `Auto` fixers plug in here as they gain a concrete edit.
+pub fn fix_frontmatter(text: &str) -> Option<(String, Vec<usize>)> {
+    let mut fixed = text.to_owned();
+    let mut lines = Vec::new();
+    loop {
+        let parsed = crate::parse::parse(&fixed);
+        let Some(line) = parsed
+            .frontmatter_error
+            .as_ref()
+            .filter(|e| e.code == "frontmatter-invalid")
+            .and_then(|e| e.line)
+        else {
+            break;
+        };
+        let Some(edit) = quote_value_fix(&fixed, line) else {
+            break;
+        };
+        fixed = replace_line(&fixed, edit.line, &edit.new_line)?;
+        lines.push(edit.line);
+    }
+    (!lines.is_empty()).then_some((fixed, lines))
+}
+
+/// A rewritten file: the new text and the 1-based lines changed.
+pub type Edited = (String, Vec<usize>);
+
+/// One fix `--fix` can apply to a `SKILL.md`: the rule it clears, what it says it did, and the pure
+/// edit.
+pub struct SkillFixer {
+    pub code: &'static str,
+    pub what: &'static str,
+    pub apply: fn(&str) -> Option<Edited>,
+}
+
+/// Every skill fix, in the order to apply them: the frontmatter has to parse before a field can be
+/// rewritten. Skills only: an agent definition's description uses tags such as `<example>` on purpose.
+pub const SKILL_FIXERS: &[SkillFixer] = &[
+    SkillFixer {
+        code: "frontmatter-invalid",
+        what: "quoted the frontmatter value (invalid YAML)",
+        apply: fix_frontmatter,
+    },
+    SkillFixer {
+        code: "description-angle-brackets",
+        what: "rewrote angle brackets in the description",
+        apply: fix_angle_brackets,
+    },
+];
+
+/// `text` with the angle brackets that have a plain equivalent rewritten: a placeholder `<name>` in a
+/// path, filename or command becomes `{name}`, and the arrows and comparisons become their single
+/// characters. A bracket that means, or may mean, something else (`a < b`, `Vec<String>`, a tag such
+/// as `<div>` named in prose) is left.
+fn plain_brackets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let glued = out.chars().next_back().is_some_and(char::is_alphanumeric);
+        match after.find('>').map(|close| &after[..close]) {
+            Some(inner)
+                if !glued
+                    && is_placeholder(inner)
+                    && in_path_or_command(&out, &after[inner.len() + 1..]) =>
+            {
+                out.push('{');
+                out.push_str(inner);
+                out.push('}');
+                rest = &after[inner.len() + 1..];
+            }
+            _ => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    // Longest first, so `<=>` is not read as `<=` followed by `>`.
+    for (ascii, plain) in [
+        ("<=>", "⇔"),
+        ("<->", "↔"),
+        ("->", "→"),
+        ("=>", "⇒"),
+        (">=", "≥"),
+        ("<=", "≤"),
+    ] {
+        out = out.replace(ascii, plain);
+    }
+    out
+}
+
+/// Whether the text around a `<name>` shows that it stands for a value: it is part of a path or
+/// filename, or follows other text inside a code span (a command). The same word alone may be a tag the
+/// description is about, which only its author can tell.
+fn in_path_or_command(before: &str, after: &str) -> bool {
+    let mut following = after.chars();
+    let path = before.ends_with(['/', '_', '.'])
+        || match following.next() {
+            Some('/' | '_') => true,
+            Some('.') => following.next().is_some_and(char::is_alphanumeric),
+            _ => false,
+        };
+    let command = before.matches('`').count() % 2 == 1
+        && before
+            .rsplit('`')
+            .next()
+            .is_some_and(|span| !span.is_empty() && !span.starts_with('<'));
+    path || command
+}
+
+/// A name between brackets: words, not an operator or a closing tag.
+fn is_placeholder(inner: &str) -> bool {
+    inner.starts_with(|c: char| c.is_alphanumeric())
+        && !inner.ends_with(' ')
+        && inner
+            .chars()
+            .all(|c| c.is_alphanumeric() || " _-.|/".contains(c))
+}
+
+/// Whether every angle bracket in `description` has a plain equivalent.
+fn brackets_fixable(description: &str) -> bool {
+    !plain_brackets(description).contains(['<', '>'])
+}
+
+/// Rewrite the angle brackets in the `description` field (see [`plain_brackets`]), editing only that
+/// field's lines. `None` unless every bracket has an equivalent and the field then reads exactly as the
+/// old one with those replaced, so a half-rewritten or reshaped value is never written.
+pub fn fix_angle_brackets(text: &str) -> Option<(String, Vec<usize>)> {
+    let before = crate::parse::parse(text);
+    let old = before.str_field("description")?;
+    if before.frontmatter_error.is_some() || !old.contains(['<', '>']) || !brackets_fixable(old) {
         return None;
     }
-    let edit = quote_value_fix(text, e.line?)?;
-    Some((replace_line(text, edit.line, &edit.new_line)?, edit.line))
+    let mut fixed = text.to_owned();
+    let mut lines = Vec::new();
+    let mut in_description = false;
+    // Line 1 is the opening `---`.
+    for (index, line) in text.lines().enumerate().skip(1) {
+        if line.trim_end() == "---" {
+            break;
+        }
+        let value = if let Some(value) = line.strip_prefix("description:") {
+            in_description = true;
+            // A block header (`>-`, `|`) is YAML syntax, not part of the text.
+            if value.trim_start().starts_with(['>', '|']) {
+                continue;
+            }
+            value
+        } else if in_description && (line.starts_with([' ', '\t']) || line.is_empty()) {
+            line
+        } else {
+            in_description = false;
+            continue;
+        };
+        let plain = plain_brackets(value);
+        if plain != value {
+            let key = &line[..line.len() - value.len()];
+            fixed = replace_line(&fixed, index + 1, &format!("{key}{plain}"))?;
+            lines.push(index + 1);
+        }
+    }
+    let after = crate::parse::parse(&fixed);
+    let same = after.frontmatter_error.is_none()
+        && after.str_field("description") == Some(plain_brackets(old).as_str());
+    (same && !lines.is_empty()).then_some((fixed, lines))
 }
 
 /// Replace the 1-based `line`'s content in `text` with `new_line`, preserving every other byte (other
@@ -236,14 +404,95 @@ mod tests {
     #[test]
     fn fix_frontmatter_quotes_the_value_and_preserves_the_file() {
         let text = "---\nname: demo\ndescription: Use when the user says: hi\n---\n\n# Body\n";
-        let (fixed, line) = fix_frontmatter(text).expect("the mapping-values error is fixable");
-        assert_eq!(line, 3);
+        let (fixed, lines) = fix_frontmatter(text).expect("the mapping-values error is fixable");
+        assert_eq!(lines, [3]);
         assert_eq!(
             fixed,
             "---\nname: demo\ndescription: \"Use when the user says: hi\"\n---\n\n# Body\n"
         );
         // The fixed text now parses (no frontmatter error), so a re-run is a no-op.
         assert_eq!(fix_frontmatter(&fixed), None);
+    }
+
+    #[test]
+    fn fix_frontmatter_repairs_every_broken_line() {
+        // Regression: only the first reported line was quoted, leaving the file still invalid.
+        let text = "---\nname: demo\ndescription: Use when: publishing\nlicense: MIT\n\
+                    compatibility: needs: node\n---\n";
+        let (fixed, lines) = fix_frontmatter(text).expect("both lines are quotable");
+        assert_eq!(lines, [3, 5]);
+        assert_eq!(
+            fixed,
+            "---\nname: demo\ndescription: \"Use when: publishing\"\nlicense: MIT\n\
+             compatibility: \"needs: node\"\n---\n"
+        );
+        assert!(crate::parse::parse(&fixed).frontmatter_error.is_none());
+    }
+
+    #[test]
+    fn fix_frontmatter_keeps_what_it_can_when_another_line_is_beyond_it() {
+        let text = "---\nname: demo\ndescription: Use when: publishing\ntags: [unclosed\n---\n";
+        let (fixed, lines) = fix_frontmatter(text).expect("line 3 is quotable");
+        assert_eq!(lines, [3]);
+        assert!(fixed.contains("tags: [unclosed\n"));
+        assert!(crate::parse::parse(&fixed).frontmatter_error.is_some());
+    }
+
+    #[test]
+    fn angle_brackets_become_plain_text_in_the_description_only() {
+        let text = "---\nname: demo\ndescription: Plan in `.plans/<branch>.md`, a -> b, n >= 2\n---\n\
+                    \n# <Body> stays\n";
+        let (fixed, lines) = fix_angle_brackets(text).expect("every bracket has an equivalent");
+        assert_eq!(lines, [3]);
+        assert_eq!(
+            fixed,
+            "---\nname: demo\ndescription: Plan in `.plans/{branch}.md`, a → b, n ≥ 2\n---\n\
+             \n# <Body> stays\n"
+        );
+        assert_eq!(fix_angle_brackets(&fixed), None);
+    }
+
+    #[test]
+    fn angle_brackets_in_a_block_description_keep_the_block_header() {
+        let text =
+            "---\nname: demo\ndescription: >-\n  Use for `run <thing>`\n  and x => y.\n---\n";
+        let (fixed, lines) = fix_angle_brackets(text).expect("fixable");
+        assert_eq!(lines, [4, 5]);
+        assert_eq!(
+            fixed,
+            "---\nname: demo\ndescription: >-\n  Use for `run {thing}`\n  and x ⇒ y.\n---\n"
+        );
+    }
+
+    #[test]
+    fn angle_brackets_without_an_equivalent_are_left_to_the_author() {
+        for description in [
+            "latency < 5ms",
+            "a Vec<String> helper",
+            "Render </div> blocks",
+            "Use .plans/<name>.md when x > y",
+            "Render <div> blocks",
+            "Write <important if> blocks",
+            "Wrap it in `<div>`.",
+            "Ends a sentence with <br>.",
+        ] {
+            let text = format!("---\nname: demo\ndescription: {description}\n---\n");
+            assert_eq!(fix_angle_brackets(&text), None, "{description}");
+            assert!(!brackets_fixable(description), "{description}");
+        }
+        for (description, plain) in [
+            ("see tooling/<dim>/rules", "see tooling/{dim}/rules"),
+            ("writes <name>.yaml", "writes {name}.yaml"),
+            ("run `thepia use <tool>`", "run `thepia use {tool}`"),
+            ("branch <prefix>/<slug>", "branch {prefix}/{slug}"),
+        ] {
+            assert_eq!(plain_brackets(description), plain);
+        }
+        // Rewriting would turn the value into a YAML mapping.
+        assert_eq!(
+            fix_angle_brackets("---\nname: demo\ndescription: <name> does it\n---\n"),
+            None
+        );
     }
 
     #[test]
@@ -297,8 +546,8 @@ mod tests {
     #[test]
     fn uppercase_only_name_is_auto_lowercase_and_names_the_value() {
         // A name whose only fault is capitalisation lowercases losslessly: the one Auto case.
-        assert_eq!(classify("name-format", Some("PDF")), FixClass::Auto);
-        let s = strategy("name-format", Some("PDF"), None);
+        assert_eq!(classify("name-format", Some("PDF"), None), FixClass::Auto);
+        let s = strategy("name-format", Some("PDF"), None, None);
         assert!(s.contains("lowercase"), "{s}");
         assert!(s.contains("`pdf`"), "names the exact lowercased value: {s}");
     }
@@ -309,7 +558,7 @@ mod tests {
         // must choose a valid name, so these are Assisted (never Auto), and never Manual.
         for name in ["-bad", "a b", "a--b", "endshyphen-"] {
             assert_eq!(
-                classify("name-format", Some(name)),
+                classify("name-format", Some(name), None),
                 FixClass::Assisted,
                 "name `{name}` needs a human-chosen replacement"
             );
@@ -322,8 +571,11 @@ mod tests {
 
     #[test]
     fn name_identity_codes_are_assisted() {
-        assert_eq!(classify("name-mismatch", Some("x")), FixClass::Assisted);
-        assert_eq!(classify("name-missing", None), FixClass::Assisted);
+        assert_eq!(
+            classify("name-mismatch", Some("x"), None),
+            FixClass::Assisted
+        );
+        assert_eq!(classify("name-missing", None, None), FixClass::Assisted);
     }
 
     #[test]
@@ -348,7 +600,7 @@ mod tests {
             "frontmatter-invalid",
         ] {
             assert_eq!(
-                classify(code, Some("x")),
+                classify(code, Some("x"), None),
                 FixClass::Manual,
                 "`{code}` must be advice-only"
             );
@@ -358,14 +610,14 @@ mod tests {
     #[test]
     fn strategy_uses_the_problems_own_fix_when_present() {
         let p = Problem::new("description-too-long", "too long");
-        let s = strategy("description-too-long", Some("x"), Some(&p));
+        let s = strategy("description-too-long", Some("x"), None, Some(&p));
         assert_eq!(s, p.fix);
     }
 
     #[test]
     fn cross_skill_codes_have_their_own_advice_without_a_problem() {
-        assert!(strategy("skill-conflict", None, None).contains("rename"));
-        assert!(strategy("claude-alias-collision", None, None).contains("unique `name:`"));
+        assert!(strategy("skill-conflict", None, None, None).contains("rename"));
+        assert!(strategy("claude-alias-collision", None, None, None).contains("unique `name:`"));
     }
 
     #[test]

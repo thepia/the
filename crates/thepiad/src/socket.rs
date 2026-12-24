@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use tractor::{Envelope, InvokeError, Router, RouterMsg};
+use tractor::{DOCTOR_CAP, Envelope, InvokeError, Router, RouterMsg};
 
 use the_config::ConfigStore;
 
@@ -105,7 +105,7 @@ impl Core {
             launches: Arc::new(Mutex::new(LaunchManager::new())),
             router,
             socket: std::env::temp_dir().join("thepiad.sock"),
-            config: Arc::new(Mutex::new(ConfigStore::at(ConfigStore::default_path()))),
+            config: Arc::new(Mutex::new(crate::config_store())),
         }
     }
 }
@@ -201,6 +201,7 @@ impl OpRegistry {
         r.register(Box::new(RegisterOp));
         r.register(Box::new(InvokeOp));
         r.register(Box::new(CommandsOp));
+        r.register(Box::new(DoctorOp));
         r.register(Box::new(LaunchOp));
         r
     }
@@ -346,7 +347,11 @@ impl Op for DaemonsOp {
             // (the runtime register does not retain it — durable config will).
             let abouts: std::collections::HashMap<String, String> =
                 ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply })
-                    .map(|pairs| pairs.into_iter().collect())
+                    .map(|rows| {
+                        rows.into_iter()
+                            .map(|(cmd, about, _grammar)| (cmd, about))
+                            .collect()
+                    })
                     .unwrap_or_default();
             let mgr = ctx.core.launches.lock().await;
             let daemons: Vec<Value> = mgr
@@ -449,6 +454,11 @@ impl Op for SubscribeOp {
 /// router drops its parked caller when this port closes, so the correlation entry is reclaimed.
 const INVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Per-provider timeout for the doctor fan-out (`CAP12`): a slow or non-answering provider is bounded so
+/// it contributes nothing and never blocks the aggregated report (`VERB7`). Shorter than `INVOKE_TIMEOUT`
+/// because a health check must be quick.
+const DOCTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `register`: a connecting daemon advertises a command it provides, then its connection becomes a
 /// **route** the router owns. This op is the connection's thin I/O task (IMPL3): it pushes request
 /// [`Envelope`]s the router hands it onto the wire, reads reply envelopes back and forwards them to the
@@ -464,6 +474,9 @@ impl Op for RegisterOp {
         Box::pin(async move {
             let command = ctx.arg("command").to_string();
             let about = ctx.arg("about").to_string();
+            // The optional nested grammar (CAP11): carried verbatim to the router so the `commands`
+            // edge can hand it to the CLI for reconstruction. Absent = opaque-tier provider.
+            let grammar = ctx.req.get("grammar").cloned();
             // Destructure into disjoint locals so the split stream and the shutdown await don't
             // conflict on a borrow of `ctx` (same shape as SubscribeOp).
             let core = ctx.core;
@@ -479,6 +492,7 @@ impl Op for RegisterOp {
             if ractor::call!(core.router, |ack| RouterMsg::Register {
                 command: command.clone(),
                 about,
+                grammar,
                 outbound: out_tx,
                 ack,
             })
@@ -562,6 +576,11 @@ impl Op for InvokeOp {
                 Ok(Err(InvokeError::ProviderGone)) => {
                     json!({ "err": "provider-gone", "command": command })
                 }
+                // The unary invoke op never issues a cancel, so a Cancelled result is not reachable here
+                // today; surface it honestly rather than panicking if the stream path ever routes through.
+                Ok(Err(InvokeError::Cancelled)) => {
+                    json!({ "err": "cancelled", "command": command })
+                }
                 // call_t! timed out (or the router is gone): the provider never answered in time.
                 Err(_) => json!({ "err": "timeout", "command": command }),
             };
@@ -586,14 +605,63 @@ impl Op for CommandsOp {
                 .iter()
                 .map(|(command, about)| json!({ "command": command, "about": about }))
                 .collect();
-            if let Ok(pairs) = ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
-                list.extend(
-                    pairs
-                        .into_iter()
-                        .map(|(command, about)| json!({ "command": command, "about": about })),
-                );
+            if let Ok(rows) = ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                list.extend(rows.into_iter().map(|(command, about, grammar)| {
+                    let mut entry = json!({ "command": command, "about": about });
+                    // Carry the provider's nested grammar when it registered one (CAP11); omit it
+                    // otherwise so an opaque-tier command stays `{command, about}` (CAP4).
+                    if let Some(g) = grammar {
+                        entry["grammar"] = g;
+                    }
+                    entry
+                }));
             }
             ctx.reply(&json!({ "commands": list })).await
+        })
+    }
+}
+
+/// `doctor`: aggregate the health inventory across every connected provider (SPEC-0009 `CAP12`). Fan a
+/// `cap: DOCTOR_CAP` request out to each registered provider via [`RouterMsg::InvokeOn`], each bounded by a
+/// per-provider timeout so a slow or non-answering daemon never blocks the report (`VERB7`), and return the
+/// collected `CheckReport`s. A provider that contributes nothing (`null`), errors, times out, or has gone
+/// is simply omitted; `the doctor` composes these with its in-process base checks (SPEC-0007 `DOC8`).
+struct DoctorOp;
+impl Op for DoctorOp {
+    fn name(&self) -> &'static str {
+        "doctor"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            // The registered providers to ask (their command ids; grammar/about unused here).
+            let commands: Vec<String> =
+                match ractor::call!(ctx.core.router, |reply| RouterMsg::List { reply }) {
+                    Ok(rows) => rows.into_iter().map(|(c, _, _)| c).collect(),
+                    Err(_) => Vec::new(),
+                };
+
+            let mut reports: Vec<Value> = Vec::new();
+            for command in commands {
+                let env = Envelope::request(DOCTOR_CAP, Value::Null);
+                let routed = ractor::call_t!(
+                    ctx.core.router,
+                    |reply| RouterMsg::InvokeOn {
+                        command: command.clone(),
+                        env,
+                        reply
+                    },
+                    DOCTOR_TIMEOUT.as_millis() as u64
+                );
+                // A provider that opted in replies with a CheckReport; one that did not replies `null`.
+                // Timeout / NoProvider / ProviderGone / an `err` frame all mean "contributes nothing".
+                if let Ok(Ok(reply_env)) = routed
+                    && !reply_env.payload.is_null()
+                    && reply_env.payload.get("err").is_none()
+                {
+                    reports.push(reply_env.payload);
+                }
+            }
+            ctx.reply(&json!({ "reports": reports })).await
         })
     }
 }

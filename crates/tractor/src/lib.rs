@@ -13,6 +13,8 @@
 //! Codec is JSON here — the human/debug control plane (`WIRE3`); postcard (the `WIRE3` default) is the
 //! boundary codec a later increment swaps in. The fields are `WIRE1` verbatim so that swap is codec-only.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,6 +32,13 @@ pub use reconnect::ReconnectPolicy;
 // Lean (no `object` dep); the sniffer that reads it out of a binary is behind the `sniff` feature.
 pub mod manifest;
 pub use manifest::Manifest;
+
+/// The bounded async-task registry (SPEC-0009 TASK, WORK-0097): a daemon embeds it so a long op becomes
+/// a task and no control request is unbounded. Pure (no runtime), so it is un-gated like `manifest`.
+pub mod task;
+pub use task::{
+    Registry as TaskRegistry, State as TaskState, SubmitError, Submitted, Task, TaskId,
+};
 
 // The static manifest sniffer (reads a binary's section via the `object` crate). Feature-gated so the
 // base lean CLI does not pull `object`; a consumer that inspects binaries enables `tractor/sniff`.
@@ -162,13 +171,35 @@ mod channel_tests {
 pub mod provider;
 #[cfg(feature = "runtime")]
 pub mod router;
+// The transport port (SPEC-0009 IMPL5): the pluggable seam by which an envelope is carried to a peer node.
+// The local-socket impl ships here; the iroh impl is cli-side (the core stays iroh-free).
 #[cfg(feature = "runtime")]
-pub use provider::{Capability, CapabilityActor, run_provider, serve_provider};
+pub mod transport;
 #[cfg(feature = "runtime")]
-pub use router::{InvokeError, InvokeResult, Router, RouterMsg};
+pub use provider::{
+    Capability, CapabilityActor, PromptError, Prompter, PromptingCapability, run_provider,
+    serve_prompting_provider, serve_provider,
+};
+#[cfg(feature = "runtime")]
+pub use router::{InvokeError, InvokeResult, Router, RouterMsg, StreamFrame};
+#[cfg(feature = "runtime")]
+pub use transport::{LocalSocketTransport, Transport, TransportError};
 
 /// The envelope version byte (`WIRE6`): migrations are mechanical, old frames distinguishable.
 pub const WIRE_V: u8 = 1;
+
+/// The reserved capability name for an interactive prompt (SPEC-0009 `WIRE8`). A provider-originated
+/// envelope with this `cap` on a live invocation `corr` is a **prompt** (`verb: Request`) the hub
+/// reverse-delivers to the parked caller, or the caller's **answer** (`verb: Reply`) the hub forwards
+/// back to the owning provider; neither releases the correlation. The router inspects only this marker
+/// (a routing decision, like `verb`); the `PromptSpec`/`PromptAnswer` payload stays opaque to it.
+pub const PROMPT_CAP: &str = "prompt";
+
+/// The reserved capability name for the **doctor/health** inventory (SPEC-0009 `CAP12`). A provider
+/// **opts in** by answering a `Request` on this cap with a `CheckReport` payload; thepiad fans a
+/// `cap: DOCTOR_CAP` request out to every registered provider and aggregates the reports so `the doctor`
+/// renders one judged inventory. A provider that does not answer contributes nothing (silent default).
+pub const DOCTOR_CAP: &str = "doctor";
 
 /// The three message verbs (SPEC-0009 VERB), plus `Reply` for the correlated response (a reply is a
 /// new one-way message matched by `corr`, VERB6) and `Cast` (fire-and-forget, VERB4).
@@ -182,16 +213,125 @@ pub enum Verb {
     Cast,
 }
 
-/// An actor address (SPEC-0009 `ADDR2`, reduced). `actor` names the capability/command; the node is
-/// implied `Local` for the local-socket leg, and gains an iroh `NodeId` when the mesh leg lands.
+/// An opaque **node identity** (SPEC-0009 `ADDR2`): the 32-byte ed25519 public key, byte-identical to an
+/// iroh `NodeId`. `tractor`'s core treats it **opaquely** (iroh-free, `IMPL5`); the cli-side iroh transport
+/// interprets it. Serializes as lowercase hex.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(pub [u8; 32]);
+
+impl NodeId {
+    /// Lowercase hex (64 chars).
+    pub fn to_hex(&self) -> String {
+        use fmt::Write as _;
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+
+    /// Parse 64 lowercase/uppercase hex chars into a `NodeId`; `None` if malformed.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(NodeId(out))
+    }
+}
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NodeId({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for NodeId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        NodeId::from_hex(&s)
+            .ok_or_else(|| serde::de::Error::custom("NodeId: expected 64 hex chars"))
+    }
+}
+
+/// Where an actor lives (SPEC-0009 `ADDR2`): the local node, or a remote node by [`NodeId`]. `Local` is the
+/// default and the common case (same-host in-process / local-socket legs); a `Node` selects the mesh
+/// transport (`IMPL5`). Serializes as the string `"local"` or the node's hex, so it is one compact token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeRef {
+    #[default]
+    Local,
+    Node(NodeId),
+}
+
+impl NodeRef {
+    /// Whether this is the local node (used to omit `Local` from the wire, keeping a bare Address unchanged).
+    pub fn is_local(&self) -> bool {
+        matches!(self, NodeRef::Local)
+    }
+}
+
+impl Serialize for NodeRef {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            NodeRef::Local => s.serialize_str("local"),
+            NodeRef::Node(id) => s.serialize_str(&id.to_hex()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeRef {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s == "local" {
+            Ok(NodeRef::Local)
+        } else {
+            NodeId::from_hex(&s).map(NodeRef::Node).ok_or_else(|| {
+                serde::de::Error::custom("NodeRef: expected \"local\" or 64 hex chars")
+            })
+        }
+    }
+}
+
+/// An actor address (SPEC-0009 `ADDR2`). `actor` names the capability/command (a `Named` id); `node` is
+/// which node it lives on (`Local` by default). A `Local` node is omitted from the wire, so a bare
+/// `{actor}` Address is unchanged (backward-compatible, `WIRE6`), and the mesh transport (`IMPL5`) is
+/// selected by a non-`Local` `node` without the sender branching on location (`ADDR1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address {
+    #[serde(default, skip_serializing_if = "NodeRef::is_local")]
+    pub node: NodeRef,
     pub actor: String,
 }
 
 impl Address {
+    /// A **local-node** address for `actor` (the common case).
     pub fn new(actor: impl Into<String>) -> Self {
         Self {
+            node: NodeRef::Local,
+            actor: actor.into(),
+        }
+    }
+
+    /// An address for `actor` on a specific `node` (`ADDR2` remote).
+    pub fn at(node: NodeRef, actor: impl Into<String>) -> Self {
+        Self {
+            node,
             actor: actor.into(),
         }
     }
@@ -246,6 +386,81 @@ impl Envelope {
     pub fn with_corr(mut self, corr: u64) -> Self {
         self.corr = Some(corr);
         self
+    }
+
+    /// A **stream** subscription request to `cap` (VERB2/`WIRE7`): like [`Envelope::request`] but
+    /// `verb: Stream`, so the hub keeps the correlation open for N stream frames plus a terminal reply.
+    pub fn subscribe(cap: impl Into<String>, payload: Value) -> Self {
+        let cap = cap.into();
+        Self {
+            v: WIRE_V,
+            to: Address::new(cap.clone()),
+            reply_to: Some(Address::new("cli")),
+            corr: None,
+            verb: Verb::Stream,
+            cap,
+            payload,
+        }
+    }
+
+    /// One intermediate **stream item** from a provider (VERB2/`WIRE7`): `verb: Stream` carrying the
+    /// request's `corr`. The stream ends with an [`Envelope::reply`] on the same `corr` (the terminal).
+    pub fn stream_frame(corr: u64, cap: impl Into<String>, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("cli"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Stream,
+            cap: cap.into(),
+            payload,
+        }
+    }
+
+    /// A provider→caller **prompt** on the live invocation `corr` (SPEC-0009 `WIRE8`): `verb: Request`,
+    /// `cap: PROMPT_CAP`, carrying a `PromptSpec` payload. The hub reverse-delivers it to the parked
+    /// caller of `corr` without releasing the correlation; the caller answers with [`Envelope::prompt_answer`].
+    pub fn prompt(corr: u64, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("cli"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Request,
+            cap: PROMPT_CAP.to_string(),
+            payload,
+        }
+    }
+
+    /// The caller's **answer** to a `WIRE8` prompt on the live invocation `corr`: `verb: Reply`,
+    /// `cap: PROMPT_CAP`, carrying a `PromptAnswer` payload. The hub forwards it to `corr`'s owning
+    /// provider without releasing the correlation (the `cap: PROMPT_CAP` marker keeps it off the terminal
+    /// path).
+    pub fn prompt_answer(corr: u64, payload: Value) -> Self {
+        Self {
+            v: WIRE_V,
+            to: Address::new("provider"),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Reply,
+            cap: PROMPT_CAP.to_string(),
+            payload,
+        }
+    }
+
+    /// **Cancel** an in-flight request/stream by its `corr` (VERB3/`WIRE7`). The hub forwards it to the
+    /// owning provider and resolves the caller terminally; routing no further frames for that `corr`.
+    pub fn cancel(corr: u64, cap: impl Into<String>) -> Self {
+        let cap = cap.into();
+        Self {
+            v: WIRE_V,
+            to: Address::new(cap.clone()),
+            reply_to: None,
+            corr: Some(corr),
+            verb: Verb::Cancel,
+            cap,
+            payload: Value::Null,
+        }
     }
 }
 
