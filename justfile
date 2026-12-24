@@ -109,6 +109,14 @@ test-sniff:
     . scripts/sccache-env.sh
     cargo test -p tractor --features sniff
 
+# thepiad-client's `cli-transitional` overlay (WORK-0096), off by default.
+test-cli-transitional:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo clippy -p thepiad-client --features cli-transitional --all-targets -- -D warnings
+    cargo test -p thepiad-client --features cli-transitional
+
 # Lints, warnings as errors.
 clippy:
     #!/usr/bin/env bash
@@ -161,7 +169,7 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff test-vscode test-version-bump
+gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:

@@ -55,9 +55,12 @@ jobs:
       # step proves the embed-macro + sniff on real ELF *and* real Mach-O (the cross-OS validation).
       - run: cargo clippy -p tractor --features sniff --all-targets -- -D warnings
       - run: cargo test -p tractor --features sniff
+      # thepiad-client's `cli-transitional` overlay is off by default, so it needs its own run.
+      - run: cargo clippy -p thepiad-client --features cli-transitional --all-targets -- -D warnings
+      - run: cargo test -p thepiad-client --features cli-transitional
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version: 26
       - run: node --test test/*.test.ts
         working-directory: editors/vscode
       # The static gate (channel discipline + crate-boundary layering + unused deps). These live in

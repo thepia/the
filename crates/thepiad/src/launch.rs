@@ -200,6 +200,21 @@ impl Default for RestartPolicy {
     }
 }
 
+/// How often an adopted daemon is checked for having exited.
+const ADOPTED_CHECK: Duration = Duration::from_secs(1);
+
+/// The pid in `record`, if that process is alive and was started from `program` (a reused pid is not).
+fn running_instance(record: &Path, program: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(record).ok()?.trim().parse().ok()?;
+    let out = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let args = String::from_utf8_lossy(&out.stdout);
+    let rest = args.trim().strip_prefix(program.to_str()?)?;
+    (out.status.success() && (rest.is_empty() || rest.starts_with(' '))).then_some(pid)
+}
+
 /// Supervise one configured daemon for thepiad's lifetime (SPEC-0009 SUP10): spawn it, and on an
 /// **unexpected exit** relaunch it with the bounded `policy` backoff, until thepiad shuts down. Detection
 /// is **event-driven** (`tokio::process::Child::wait`, a `SIGCHLD`/pidfd-backed exit future, not a poll).
@@ -207,6 +222,9 @@ impl Default for RestartPolicy {
 /// thepiad's shutdown (the `shutdown` watch flips true): an **owned** Child/Fork is SIGTERM-reaped; a
 /// **Sibling** is left running (it outlives a hub restart). The daemon is registered in `registry` by
 /// name on each (re)launch so the `children`/`daemons` ops see the current pid.
+///
+/// A **Sibling** outlives thepiad, so its pid is kept in `record`; a restarted thepiad adopts that
+/// process while it is still running the same program, instead of starting a second copy.
 ///
 /// This covers the `died` signal (and reaping). The `alive-but-wedged` periodic liveness ping (SUP10 (c))
 /// needs a per-daemon health probe and is a tracked follow-up; the `connected-but-gone` signal is the
@@ -220,7 +238,27 @@ pub async fn supervise(
     registry: Arc<Mutex<LaunchManager>>,
     mut shutdown: watch::Receiver<bool>,
     policy: RestartPolicy,
+    record: Option<PathBuf>,
 ) {
+    let record = record.filter(|_| rel == Relationship::Sibling);
+    if let Some(record) = &record
+        && let Some(pid) = running_instance(record, &program)
+    {
+        registry.lock().await.register(&name, pid, rel);
+        eprintln!("thepiad: adopted running {name} (pid {pid})");
+        // Not our child, so there is no exit event to await.
+        while pid_alive(pid) {
+            tokio::select! {
+                _ = tokio::time::sleep(ADOPTED_CHECK) => {}
+                _ = shutdown.changed() => {
+                    registry.lock().await.remove(&name);
+                    return;
+                }
+            }
+        }
+        registry.lock().await.remove(&name);
+        eprintln!("thepiad: {name} exited; relaunching");
+    }
     let mut backoff = policy.initial;
     let mut recent: VecDeque<Instant> = VecDeque::new();
     loop {
@@ -247,6 +285,11 @@ pub async fn supervise(
         let pid = child.id().unwrap_or(0);
         registry.lock().await.register(&name, pid, rel);
         eprintln!("thepiad: launched {name} (pid {pid})");
+        if let Some(record) = &record
+            && let Err(e) = std::fs::write(record, pid.to_string())
+        {
+            eprintln!("thepiad: cannot record {name}'s pid, a restart would start it again: {e}");
+        }
 
         tokio::select! {
             _ = child.wait() => {
@@ -388,6 +431,7 @@ mod tests {
             reg.clone(),
             sd_rx,
             policy,
+            None,
         ));
         // It must GIVE UP on its own (not loop): the task completes without us signalling shutdown.
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -413,6 +457,7 @@ mod tests {
             reg.clone(),
             sd_rx,
             RestartPolicy::default(),
+            None,
         ));
         let pid = await_pid(&reg, "sib").await;
         sd_tx.send(true).unwrap(); // thepiad shutting down
@@ -441,6 +486,7 @@ mod tests {
             reg.clone(),
             sd_rx,
             RestartPolicy::default(),
+            None,
         ));
         let pid = await_pid(&reg, "chld").await;
         sd_tx.send(true).unwrap();
@@ -457,5 +503,59 @@ mod tests {
             reg.lock().await.launched().is_empty(),
             "entry cleared on shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn a_restart_adopts_a_running_sibling_instead_of_starting_another() {
+        let record = std::env::temp_dir().join(format!("thepiad-adopt-{}.pid", std::process::id()));
+        let mut earlier = Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(&record, earlier.id().to_string()).unwrap();
+        let reg = registry();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            "adopted".into(),
+            "sleep".into(),
+            vec!["30".into()],
+            Relationship::Sibling,
+            reg.clone(),
+            sd_rx,
+            RestartPolicy::default(),
+            Some(record.clone()),
+        ));
+        let first = await_pid(&reg, "adopted").await;
+        assert_eq!(first, earlier.id(), "the running instance is adopted");
+
+        // Once it exits, the daemon is launched again and the record follows.
+        earlier.kill().unwrap();
+        earlier.wait().unwrap();
+        let mut next = first;
+        for _ in 0..300 {
+            if let Some(l) = reg.lock().await.launched().first()
+                && l.pid != first
+            {
+                next = l.pid;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(next, first, "relaunched after the adopted process exited");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), next.to_string());
+
+        sd_tx.send(true).unwrap();
+        task.await.unwrap();
+        let _ = Command::new("kill").arg(next.to_string()).status();
+        let _ = std::fs::remove_file(&record);
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_mistaken_for_the_daemon() {
+        let record =
+            std::env::temp_dir().join(format!("thepiad-reused-{}.pid", std::process::id()));
+        std::fs::write(&record, std::process::id().to_string()).unwrap();
+        assert_eq!(
+            running_instance(&record, Path::new("/no/such/daemon")),
+            None
+        );
+        let _ = std::fs::remove_file(&record);
     }
 }

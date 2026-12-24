@@ -35,6 +35,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 
 CFG_FEATURE = re.compile(r'#\[cfg\(feature\s*=\s*"([^"]+)"\)\]')
 MOD_DECL = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;")
+INLINE_MOD = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*\{")
 # A line that keeps a pending feature attribute attached to the mod below it: another attribute, a
 # doc/line comment, or a blank line. Anything else clears the pending feature.
 SKIP = re.compile(r"^\s*(?:#\[|//|$)")
@@ -97,6 +98,26 @@ def on_by_default(crate_dir: Path) -> set[str]:
     return on
 
 
+def inline_test_features(source: Path):
+    """Yield (feature, module) for each inline `mod M {` whose `#[cfg(...)]` names both a feature and
+    `test`, e.g. `#[cfg(all(test, unix, feature = "F"))]`."""
+    pending: str | None = None
+    for line in source.read_text(encoding="utf-8").splitlines():
+        attr = line.strip()
+        if attr.startswith("#[cfg("):
+            m = re.search(r'feature\s*=\s*"([^"]+)"', attr)
+            if m and re.search(r"\btest\b", attr) and "not(" not in attr:
+                pending = m.group(1)
+                continue
+        if pending is not None:
+            mod = INLINE_MOD.match(line)
+            if mod:
+                yield pending, mod.group(1)
+                pending = None
+            elif not SKIP.match(line):
+                pending = None
+
+
 def main() -> int:
     covered = covered_features()
     problems: list[str] = []
@@ -121,6 +142,15 @@ def main() -> int:
                     f'{rel} has tests behind `#[cfg(feature = "{feat}")]` (mod {module}), '
                     f"but no `cargo test ... --features {feat}` runs in justfile or CI.\n"
                     f"    -> add a `test-{feat}` recipe + CI step, or those tests silently never run."
+                )
+
+    for source in sorted(ROOT.glob("crates/*/src/**/*.rs")):
+        crate_dir = ROOT / "crates" / source.relative_to(ROOT / "crates").parts[0]
+        for feat, module in inline_test_features(source):
+            if feat not in covered and feat not in on_by_default(crate_dir):
+                problems.append(
+                    f'{source.relative_to(ROOT)} has tests behind feature "{feat}" (inline mod '
+                    f"{module}), but no `cargo test ... --features {feat}` runs in justfile or CI."
                 )
 
     if problems:

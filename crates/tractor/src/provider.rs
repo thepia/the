@@ -160,6 +160,24 @@ pub trait PromptingCapability: Send + Sync + 'static {
         payload: Value,
         prompter: &mut Prompter<'_, UnixStream>,
     ) -> impl std::future::Future<Output = Value> + Send;
+
+    /// The health report this capability contributes to `doctor` (`CAP12`); `None` contributes nothing.
+    fn doctor(&self) -> Option<Value> {
+        None
+    }
+}
+
+/// Answer a stream request with a terminal reply: these capabilities do not stream (VERB7).
+async fn refuse_stream(stream: &mut UnixStream, env: &Envelope) -> io::Result<()> {
+    let Some(corr) = env.corr else {
+        return Ok(());
+    };
+    let reply = Envelope::reply(
+        corr,
+        &env.cap,
+        serde_json::json!({ "err": "streaming not supported" }),
+    );
+    write_frame(stream, &serde_json::to_value(&reply).unwrap_or(Value::Null)).await
 }
 
 async fn write_frame(s: &mut (impl AsyncWriteExt + Unpin), v: &Value) -> io::Result<()> {
@@ -330,9 +348,14 @@ async fn serve_once(
                     let Ok(env) = serde_json::from_value::<Envelope>(req) else {
                         continue; // not an envelope we can route; ignore (VERB7: never wedge)
                     };
-                    // Only a request is served by a one-shot Capability. A forwarded Cancel (WIRE7) must
-                    // never be handed to the capability as a request, and provider-side stream emit
-                    // (a Stream request producing N frames) is P6 — ignore both for now, never reply.
+                    // A Capability is one-shot: a stream request is refused with a terminal reply, so the
+                    // caller is never left waiting. A forwarded Cancel (WIRE7) is never handed to it.
+                    if env.verb == crate::Verb::Stream {
+                        if refuse_stream(&mut stream, &env).await.is_err() {
+                            return ServeEnd::Disconnected;
+                        }
+                        continue;
+                    }
                     if env.verb != crate::Verb::Request {
                         continue;
                     }
@@ -434,6 +457,12 @@ async fn serve_prompting_once<C: PromptingCapability>(
                     let Ok(env) = serde_json::from_value::<Envelope>(req) else {
                         continue; // not an envelope we can route; ignore (VERB7: never wedge)
                     };
+                    if env.verb == crate::Verb::Stream {
+                        if refuse_stream(&mut stream, &env).await.is_err() {
+                            return ServeEnd::Disconnected;
+                        }
+                        continue;
+                    }
                     if env.verb != crate::Verb::Request {
                         continue;
                     }
@@ -442,7 +471,10 @@ async fn serve_prompting_once<C: PromptingCapability>(
                     };
                     // Run the capability inline, lending it the connection to prompt on (WIRE8). The
                     // Prompter's borrow of `stream` ends with the handle, so the stream is free below.
-                    let answer = {
+                    // A doctor request (CAP12) is a health report, never a run of the operation.
+                    let answer = if env.cap == crate::DOCTOR_CAP {
+                        capability.doctor().unwrap_or(Value::Null)
+                    } else {
                         let mut prompter = Prompter {
                             stream: &mut stream,
                             corr,
@@ -645,6 +677,34 @@ mod tests {
             .await
             .expect("ack");
         (conn, provider, path)
+    }
+
+    /// A doctor request must not run the operation, and a stream request must end.
+    #[tokio::test]
+    async fn prompting_provider_answers_doctor_and_refuses_a_stream_without_running() {
+        let (mut conn, provider, path) = spawn_prompting_provider("doctor").await;
+        let doctor = Envelope::request(crate::DOCTOR_CAP, json!(null)).with_corr(3);
+        let mut stream = Envelope::request("flash", json!(null)).with_corr(4);
+        stream.verb = crate::Verb::Stream;
+        for (req, expected) in [
+            (doctor, Value::Null),
+            (stream, json!({ "err": "streaming not supported" })),
+        ] {
+            write_frame(&mut conn, &serde_json::to_value(&req).unwrap())
+                .await
+                .expect("send");
+            let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut conn))
+                .await
+                .expect("answered")
+                .expect("io")
+                .expect("frame");
+            let reply: Envelope = serde_json::from_value(frame).unwrap();
+            // The first frame back is the terminal reply: no prompt, so `handle` did not run.
+            assert_eq!((reply.verb, reply.corr), (crate::Verb::Reply, req.corr));
+            assert_eq!(reply.payload, expected);
+        }
+        provider.abort();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// WIRE8 end to end on the provider side: a request triggers a prompt on the live corr; the hub

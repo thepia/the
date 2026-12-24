@@ -581,6 +581,10 @@ impl Op for InvokeOp {
                 Ok(Err(InvokeError::Cancelled)) => {
                     json!({ "err": "cancelled", "command": command })
                 }
+                // Overflow is a stream-only terminal, not reachable on this unary op either.
+                Ok(Err(InvokeError::Overflow)) => {
+                    json!({ "err": "overflow", "command": command })
+                }
                 // call_t! timed out (or the router is gone): the provider never answered in time.
                 Err(_) => json!({ "err": "timeout", "command": command }),
             };
