@@ -311,19 +311,21 @@ fn apply_frontmatter_fixes(defs: &[&AgentDef]) -> (Vec<Fixed>, Vec<Diagnostic>) 
                 continue;
             }
         };
-        let Some((new_text, line)) = the_skills::fix::fix_frontmatter(&text) else {
+        let Some((new_text, lines)) = the_skills::fix::fix_frontmatter(&text) else {
             continue;
         };
         if let Err(e) = std::fs::write(&d.path, &new_text) {
             warnings.push(fix_skip_note(&d.path, &format!("cannot write: {e}")));
             continue;
         }
-        applied.push(Fixed {
-            name: d.name.clone(),
-            path: d.path.clone(),
-            line,
-            what: "quoted the frontmatter value (invalid YAML)",
-        });
+        for line in lines {
+            applied.push(Fixed {
+                name: d.name.clone(),
+                path: d.path.clone(),
+                line,
+                what: "quoted the frontmatter value (invalid YAML)",
+            });
+        }
     }
     (applied, warnings)
 }

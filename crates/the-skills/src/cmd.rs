@@ -1421,26 +1421,33 @@ fn apply_frontmatter_fixes(skills: &[&Skill]) -> (Vec<Fixed>, Vec<Diagnostic>) {
         if !seen.insert(s.path.clone()) {
             continue;
         }
-        let text = match std::fs::read_to_string(&s.path) {
+        let mut text = match std::fs::read_to_string(&s.path) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(fix_skip_note(&s.path, &format!("cannot read: {e}")));
                 continue;
             }
         };
-        let Some((new_text, line)) = fix::fix_frontmatter(&text) else {
+        let mut edits = Vec::new();
+        for fixer in fix::SKILL_FIXERS {
+            if let Some((new_text, lines)) = (fixer.apply)(&text) {
+                text = new_text;
+                edits.extend(lines.into_iter().map(|line| (line, fixer.what)));
+            }
+        }
+        if edits.is_empty() {
             continue;
-        };
-        if let Err(e) = std::fs::write(&s.path, &new_text) {
+        }
+        if let Err(e) = std::fs::write(&s.path, &text) {
             warnings.push(fix_skip_note(&s.path, &format!("cannot write: {e}")));
             continue;
         }
-        applied.push(Fixed {
+        applied.extend(edits.into_iter().map(|(line, what)| Fixed {
             name: s.name.clone(),
             path: s.path.clone(),
             line,
-            what: "quoted the frontmatter value (invalid YAML)",
-        });
+            what,
+        }));
     }
     (applied, warnings)
 }
