@@ -161,7 +161,11 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff
+gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff test-vscode
+
+# The VS Code extension's own tests (plain Node, no install needed; Node 22.18 or later).
+test-vscode:
+    cd editors/vscode && node --test test/*.test.ts
 
 # Nix: build the package and run the flake checks (fmt, clippy, tests).
 nix-check:

@@ -55,6 +55,11 @@ jobs:
       # step proves the embed-macro + sniff on real ELF *and* real Mach-O (the cross-OS validation).
       - run: cargo clippy -p tractor --features sniff --all-targets -- -D warnings
       - run: cargo test -p tractor --features sniff
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: node --test test/*.test.ts
+        working-directory: editors/vscode
       # The static gate (channel discipline + crate-boundary layering + unused deps). These live in
       # `just gate` and were CI-absent, so a kept spike once landed with a check silently red. Run them
       # here so a red check blocks the PR, not just a local `just gate` nobody re-ran.
