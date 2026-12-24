@@ -58,12 +58,14 @@ conformance-report:
     cargo run --quiet --features conformance --bin thepiad -- --emit-conformance target/daemon-conformance-report.json
 
 # Measure thepiad latency (WORK-0047): in-process actor-call overhead + control-socket ping
-# round-trip (p50/p99/max), behind the `conformance` dev feature. Prints numbers; not a gate.
+# round-trip (p50/p99/max), behind the `conformance` dev feature. Then the throughput (msg/s) of requests
+# routed through the hub to a provider. Prints numbers; not a gate.
 perf:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
     cargo run --quiet --release --features conformance --bin thepiad -- --perf
+    cargo test --release -p thepiad --test throughput -- --nocapture
 
 # Unit tests only (the pre-commit hook gate).
 test-unit:
