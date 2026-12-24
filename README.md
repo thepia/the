@@ -51,7 +51,6 @@ Install it in a terminal
 - `npm install -g thepia@latest`
 - `uv tool install thepia`
 - `nix profile install github:Thepia/thepia`
-- `curl --proto '=https' --tlsv1.2 -fsSL https://cdn.thepia.com/cli/install.sh | sh`
 - `cargo install --git https://github.com/Thepia/the thepia`
 
 From a GitHub release tarball (no package manager): download the bundle for your OS/CPU from the
