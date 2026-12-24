@@ -522,6 +522,13 @@ mod tests {
         let record = std::env::temp_dir().join(format!("thepiad-adopt-{}.pid", std::process::id()));
         let mut earlier = Command::new("sleep").arg("30").spawn().unwrap();
         std::fs::write(&record, earlier.id().to_string()).unwrap();
+        // Linux can return from `spawn` before the new process's arguments are readable.
+        for _ in 0..300 {
+            if running_instance(&record, Path::new("sleep")).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let reg = registry();
         let (sd_tx, sd_rx) = watch::channel(false);
         let task = tokio::spawn(supervise(
