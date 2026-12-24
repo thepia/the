@@ -103,7 +103,7 @@ pub struct Registration {
 /// write the unit, reload, or enable is a hard error (returned as a string the caller renders as a
 /// warning). Idempotent: `enable --now` on an already-enabled unit is a no-op.
 #[cfg(target_os = "linux")]
-pub fn apply(home: &Path, exec: &Path) -> Result<Registration, String> {
+pub fn apply(home: &Path, exec: &Path, attention: bool) -> Result<Registration, String> {
     use std::fs;
 
     let p = plan(home, exec);
@@ -118,7 +118,12 @@ pub fn apply(home: &Path, exec: &Path) -> Result<Registration, String> {
     }
     // Lingering may require elevated privileges; its absence only means "no service without a login
     // session", not a failed registration, so it never fails the whole operation.
-    let lingering = run(&p.linger.0, &p.linger.1).is_ok();
+    let mut linger = p.linger.1.clone();
+    if !attention {
+        // Never raise a password prompt from a bare `use`.
+        linger.insert(0, "--no-ask-password".to_string());
+    }
+    let lingering = run(&p.linger.0, &linger).is_ok();
 
     Ok(Registration {
         unit_path: p.unit_path,

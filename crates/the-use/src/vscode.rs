@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use command::diag::{Diagnostic, Exit};
 
 use crate::install::{self, Outcome};
-use crate::{Subject, SubjectOutcome, SubjectProbe, UseEnv, which};
+use crate::{Subject, SubjectOutcome, SubjectProbe, UseContext, UseEnv, which};
 
 /// The Thepia VS Code extension id (publisher.name from editors/vscode/package.json).
 const VSCODE_EXT_ID: &str = "thepia.agent-flows";
@@ -100,7 +100,18 @@ impl Subject for VscodeExtension {
         }
     }
 
-    fn activate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
+    /// Nothing to set up on a machine without VS Code.
+    fn applies(&self, _env: &UseEnv) -> bool {
+        which("code").is_some()
+    }
+
+    /// The extension itself is installed by hand.
+    fn pending(&self, env: &UseEnv) -> Option<String> {
+        (self.applies(env) && !self.probe(env).installed)
+            .then(|| "the VS Code extension is not installed".to_string())
+    }
+
+    fn activate(&self, env: &UseEnv, cx: &UseContext) -> Result<SubjectOutcome, Diagnostic> {
         let dest = Self::dest(env);
 
         // 1. Install the binary to ~/.thepia/bin, version-aware: install if absent, upgrade only when
@@ -121,7 +132,7 @@ impl Subject for VscodeExtension {
             // No external source. If a thepiad is already installed, that is fine (nothing to
             // upgrade from); otherwise there is nothing to install.
             None if dest.is_file() => Diagnostic::note(
-                "vsc-installed",
+                "vsc-kept",
                 format!("thepiad already installed at {}", dest.display()),
             ),
             None => {
@@ -154,7 +165,10 @@ impl Subject for VscodeExtension {
             .exit(Exit::Generic)
         })?;
 
-        let mut outcome = SubjectOutcome::new().note(installed_note);
+        let mut outcome = SubjectOutcome::new();
+        if cx.attention || installed_note.code != "vsc-kept" {
+            outcome = outcome.note(installed_note);
+        }
         for note in cli_notes {
             outcome = outcome.note(note);
         }
@@ -180,7 +194,7 @@ impl Subject for VscodeExtension {
         // 3b. On Linux, register thepiad as a managed systemd --user service so it is resident and
         // always-available (WORK-0055), the launchd equivalent (that path lives in cli). No-op on
         // macOS/Windows. Best-effort: a systemd that refuses downgrades to a warning, never a failure.
-        outcome = register_service(env, &dest, outcome);
+        outcome = register_service(env, &dest, cx.attention, outcome);
 
         // 4. The editor extension (the piece that actually spawns the server per session). Point at
         // the right next step; tailor it to whether the `code` CLI is present.
@@ -192,9 +206,12 @@ impl Subject for VscodeExtension {
             "in VS Code, install the Thepia Personal Flows extension (editors/vscode); it spawns \
              `thepiad --lsp` for SKILL.md and .claude/agents/*.md files"
         };
-        outcome = outcome.note(
-            Diagnostic::note("vsc-editor", "enable live diagnostics in your editor").help(ext_help),
-        );
+        if cx.attention {
+            outcome = outcome.note(
+                Diagnostic::note("vsc-editor", "enable live diagnostics in your editor")
+                    .help(ext_help),
+            );
+        }
 
         Ok(outcome)
     }
@@ -222,11 +239,16 @@ impl Subject for VscodeExtension {
 /// Register `thepiad` as a systemd `--user` service on Linux (WORK-0055), appending a note describing
 /// what happened. Gated on [`UseEnv::manage_services`] so unit tests never touch the real session.
 #[cfg(target_os = "linux")]
-fn register_service(env: &UseEnv, dest: &Path, outcome: SubjectOutcome) -> SubjectOutcome {
+fn register_service(
+    env: &UseEnv,
+    dest: &Path,
+    attention: bool,
+    outcome: SubjectOutcome,
+) -> SubjectOutcome {
     if !env.manage_services() {
         return outcome;
     }
-    match crate::service::apply(env.home(), dest) {
+    match crate::service::apply(env.home(), dest, attention) {
         Ok(reg) => {
             let linger = if reg.lingering {
                 " and lingering (runs without an active login session)"
@@ -258,7 +280,12 @@ fn register_service(env: &UseEnv, dest: &Path, outcome: SubjectOutcome) -> Subje
 /// Non-Linux: `thepiad` service management is launchd on macOS (that path lives in `cli`); nothing to
 /// do here. Kept as a same-signature no-op so the call site is platform-agnostic.
 #[cfg(not(target_os = "linux"))]
-fn register_service(_env: &UseEnv, _dest: &Path, outcome: SubjectOutcome) -> SubjectOutcome {
+fn register_service(
+    _env: &UseEnv,
+    _dest: &Path,
+    _attention: bool,
+    outcome: SubjectOutcome,
+) -> SubjectOutcome {
     outcome
 }
 
@@ -308,6 +335,7 @@ fn install_cli(env: &UseEnv) -> Vec<Diagnostic> {
     // 1. The canonical re-exec target, version-aware. (Skip if we are already running it.)
     if exe != canonical.as_path() {
         match install::ensure(exe, &canonical) {
+            Ok(Outcome::Kept { .. }) => {}
             Ok(_) => notes.push(Diagnostic::note(
                 "vsc-cli",
                 format!("installed `thepia` to {}", canonical.display()),
@@ -393,6 +421,13 @@ fn dir_on_path(dir: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn asked() -> UseContext {
+        UseContext {
+            attention: true,
+            ..UseContext::default()
+        }
+    }
+
     fn temp_home(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("the-use-ls-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -420,7 +455,7 @@ mod tests {
         std::fs::set_permissions(&fake_the, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = UseEnv::at(&home).with_exe(&fake_the);
 
-        let out = VscodeExtension.activate(&env).unwrap();
+        let out = VscodeExtension.activate(&env, &asked()).unwrap();
         assert!(VscodeExtension::dest(&env).is_file(), "backing installed");
         assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
         assert!(out.notes.iter().any(|n| n.code == "vsc-installed"));
@@ -437,7 +472,7 @@ mod tests {
         }
 
         // Idempotent: re-activate keeps the equal-version binary, stays enabled.
-        let out2 = VscodeExtension.activate(&env).unwrap();
+        let out2 = VscodeExtension.activate(&env, &asked()).unwrap();
         assert!(
             out2.notes
                 .iter()
@@ -480,7 +515,7 @@ mod tests {
         std::fs::set_permissions(&old_app, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&old_app, bin.join("thepia")).unwrap();
 
-        VscodeExtension.activate(&env).unwrap();
+        VscodeExtension.activate(&env, &asked()).unwrap();
 
         let installed = bin.join("thepia");
         assert!(
@@ -514,7 +549,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
             return;
         }
-        let err = VscodeExtension.activate(&env).unwrap_err();
+        let err = VscodeExtension.activate(&env, &asked()).unwrap_err();
         assert_eq!(err.code, "thepiad-not-found");
         assert_eq!(err.exit, Exit::NotFound);
         let _ = std::fs::remove_dir_all(&home);

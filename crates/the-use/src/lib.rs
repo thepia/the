@@ -6,7 +6,7 @@
 //! of per-feature match arms (see the rust-metadata-tables norm; this mirrors the daemon's
 //! `OpRegistry` and the command catalog).
 //!
-//! - `thepia use` — list the subjects and their state.
+//! - `thepia use` — set up every subject that needs no attention from the user, then list them.
 //! - `thepia use +<subject>` — install the feature and configure it to run from then on (enable).
 //! - `thepia use -<subject>` — disable it (stop configuring it to run; the install is left in place).
 //!
@@ -30,7 +30,7 @@ pub mod install;
 pub mod service;
 pub mod vscode;
 
-pub use cmd::Use;
+pub use cmd::{Flag, Use};
 
 /// What a subject probe found on this machine (the subject-specific half of status). The generic
 /// `enabled` half is read from `~/.thepia/config.toml` by the command, not here.
@@ -48,6 +48,21 @@ pub struct SubjectProbe {
 #[derive(Debug, Default)]
 pub struct SubjectOutcome {
     pub notes: Vec<Diagnostic>,
+    /// Facts about the result (an account id, a node id), shown on stdout and, under `--format json`,
+    /// as top-level keys beside `subjects`.
+    pub details: Vec<(&'static str, serde_json::Value)>,
+}
+
+/// How a subject is being activated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UseContext {
+    /// The user asked for this subject, so it may prompt (a permission dialog, biometric, a password).
+    /// False for a bare `use`, where only work that needs no attention may run.
+    pub attention: bool,
+    /// `--force`: set up again even when already complete. Offered only by a host that asks for it.
+    pub force: bool,
+    /// `--update`: replace an existing install with the latest. Offered only by a host that asks for it.
+    pub update: bool,
 }
 
 impl SubjectOutcome {
@@ -57,6 +72,11 @@ impl SubjectOutcome {
     #[must_use]
     pub fn note(mut self, d: Diagnostic) -> Self {
         self.notes.push(d);
+        self
+    }
+    #[must_use]
+    pub fn detail(mut self, key: &'static str, value: impl Into<serde_json::Value>) -> Self {
+        self.details.push((key, value.into()));
         self
     }
 }
@@ -79,8 +99,24 @@ pub trait Subject {
     fn probe(&self, env: &UseEnv) -> SubjectProbe;
 
     /// Install the feature and configure it to run from then on. Idempotent: re-running on an
-    /// already-active subject re-verifies and reports, it does not error.
-    fn activate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic>;
+    /// already-active subject re-verifies and reports, it does not error. With `cx.attention` false it
+    /// MUST NOT prompt: it does the silent part and leaves the rest for [`pending`](Subject::pending).
+    fn activate(&self, env: &UseEnv, cx: &UseContext) -> Result<SubjectOutcome, Diagnostic>;
+
+    /// Whether there is anything on this machine for a bare `use` to set up.
+    fn applies(&self, _env: &UseEnv) -> bool {
+        true
+    }
+
+    /// What still needs the user, if anything; the listing points at `use +<id>` for it.
+    fn pending(&self, _env: &UseEnv) -> Option<String> {
+        None
+    }
+
+    /// Why this subject cannot be disabled, for one that cannot.
+    fn refuses_disable(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Stop configuring the feature to run (disable). The install is left in place.
     fn deactivate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic>;
@@ -108,14 +144,17 @@ impl SubjectRegistry {
         }
     }
 
-    /// Register an additional subject: the **public extension seam** (WORK-0071) so a consumer (e.g. `cli`)
+    /// Register a subject: the **public extension seam** (WORK-0071) so a consumer (e.g. `cli`)
     /// composes its own subjects (identity / iCloud / mesh) **onto** the built-ins instead of forking the
     /// registry. Chainable, mirroring `command::Registry::register`; registration order is listing order.
-    /// Ids MUST be unique across the composed set; on a collision [`get`](SubjectRegistry::get) resolves to
-    /// the **first** registered (built-ins precede later registrations).
+    /// A subject with an id already registered **replaces** it in place, so a host can put its more
+    /// capable version of a built-in in the same row.
     #[must_use]
     pub fn register(mut self, subject: Box<dyn Subject>) -> Self {
-        self.subjects.push(subject);
+        match self.subjects.iter_mut().find(|s| s.id() == subject.id()) {
+            Some(existing) => *existing = subject,
+            None => self.subjects.push(subject),
+        }
         self
     }
 
@@ -216,26 +255,25 @@ impl UseEnv {
     /// A missing or malformed file reads as "none enabled" rather than an error, so the listing and
     /// status always work; a write is what surfaces a real config problem.
     pub fn enabled_subjects(&self) -> Vec<String> {
-        let Ok(text) = std::fs::read_to_string(self.config_path()) else {
-            return Vec::new();
-        };
-        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-            return Vec::new();
-        };
-        doc.get("use")
-            .and_then(|u| u.get("enabled"))
-            .and_then(|e| e.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
+        self.read_list("enabled")
+    }
+
+    /// The subject ids the user has disabled (`[use] disabled = [...]`), which a bare `use` leaves alone.
+    pub fn disabled_subjects(&self) -> Vec<String> {
+        self.read_list("disabled")
+    }
+
+    fn read_list(&self, key: &str) -> Vec<String> {
+        std::fs::read_to_string(self.config_path())
+            .ok()
+            .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
+            .map(|doc| list(&doc, key))
             .unwrap_or_default()
     }
 
-    /// Record `id` as enabled (`on = true`) or not (`on = false`) in `~/.thepia/config.toml`,
+    /// Record `id` as enabled (`on = true`) or disabled (`on = false`) in `~/.thepia/config.toml`,
     /// editing the file in place so any other config and the user's comments are preserved. Creates
-    /// `~/.thepia` and the file if absent. The `[use] enabled` array is kept sorted and deduplicated.
+    /// `~/.thepia` and the file if absent. Both arrays are kept sorted and deduplicated.
     pub fn set_enabled(&self, id: &str, on: bool) -> std::io::Result<()> {
         use toml_edit::{Array, DocumentMut, Item, Value, value};
 
@@ -246,36 +284,40 @@ impl UseEnv {
             .and_then(|t| t.parse::<DocumentMut>().ok())
             .unwrap_or_default();
 
-        // Gather the current set, apply the change, re-sort/dedup.
-        let mut set: Vec<String> = doc
-            .get("use")
-            .and_then(|u| u.get("enabled"))
-            .and_then(|e| e.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        set.retain(|s| s != id);
-        if on {
-            set.push(id.to_string());
-        }
-        set.sort();
-        set.dedup();
-
-        let mut arr = Array::new();
-        for s in set {
-            arr.push(Value::from(s));
-        }
-        // Ensure a `[use]` table exists, then set its `enabled` array.
+        // Ensure a `[use]` table exists, then move `id` between its two arrays.
         if !doc.contains_key("use") {
             doc["use"] = Item::Table(toml_edit::Table::new());
         }
-        doc["use"]["enabled"] = value(arr);
+        for (key, member) in [("enabled", on), ("disabled", !on)] {
+            let mut set = list(&doc, key);
+            set.retain(|s| s != id);
+            if member {
+                set.push(id.to_string());
+            }
+            set.sort();
+            set.dedup();
+            let mut arr = Array::new();
+            for s in set {
+                arr.push(Value::from(s));
+            }
+            doc["use"][key] = value(arr);
+        }
 
         std::fs::write(&path, doc.to_string())
     }
+}
+
+/// The strings of `[use] <key>`.
+fn list(doc: &toml_edit::DocumentMut, key: &str) -> Vec<String> {
+    doc.get("use")
+        .and_then(|u| u.get(key))
+        .and_then(|e| e.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Locate an executable named `name` on `$PATH`, returning the first match. A small built-in `which`
@@ -306,7 +348,7 @@ mod registry_tests {
         fn probe(&self, _env: &UseEnv) -> SubjectProbe {
             SubjectProbe::default()
         }
-        fn activate(&self, _env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
+        fn activate(&self, _: &UseEnv, _: &UseContext) -> Result<SubjectOutcome, Diagnostic> {
             Ok(SubjectOutcome::default())
         }
         fn deactivate(&self, _env: &UseEnv) -> Result<SubjectOutcome, Diagnostic> {
@@ -330,6 +372,9 @@ mod registry_tests {
             vec!["vscode", "identity"],
             "registration order is listing order (built-ins precede)"
         );
+        // A second registration of an id replaces it where it stood.
+        let reg = reg.register(Box::new(FakeSubject));
+        assert_eq!(reg.ids(), vec!["vscode", "identity"]);
         // An empty registry starts with nothing; composition builds it up.
         assert!(SubjectRegistry::new().ids().is_empty());
     }
@@ -374,6 +419,11 @@ mod config_tests {
         // Disabling removes it, leaving an empty array.
         env.set_enabled("vscode", false).unwrap();
         assert!(env.enabled_subjects().is_empty());
+        assert_eq!(env.disabled_subjects(), vec!["vscode".to_string()]);
+
+        // Enabling again takes it back out of the disabled list.
+        env.set_enabled("vscode", true).unwrap();
+        assert!(env.disabled_subjects().is_empty());
 
         let _ = std::fs::remove_dir_all(&home);
     }
