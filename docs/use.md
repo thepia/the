@@ -1,20 +1,25 @@
 # `the use`
 
 `the use` is the one place you turn Thepia features on and off. A feature is a *use subject*: an editor
-extension, a plugin, or a provider daemon that adds commands to `the`. Bare `the use` lists every subject
-and its state; `+<subject>` installs and enables one; `-<subject>` disables it.
+extension, a plugin, or a provider daemon that adds commands to `the`. Bare `the use` sets up what needs
+nothing from you and lists every subject; `+<subject>` installs and enables one; `-<subject>` disables it.
 
 Running `the use` also brings the base directory (`~/.thepia`) and the `thepiad` daemon up if they are
 not already (unless autostart is disabled), so the first thing you run is also the thing that sets
 Thepia up.
 
-## Listing what you can enable
+## Bare `the use`
 
 ```
 the use
 ```
 
-prints a single catalog table across every kind of thing you can enable:
+installs and repairs every subject that can be done without your attention (no permission dialog,
+password or prompt), then lists them. Anything that does need you is named in a note on stderr with the
+command that does it, e.g. `the use +vscode`. A subject you have disabled is left alone, and `vscode` is
+only set up on a machine that has VS Code (the `code` command).
+
+The list is a single catalog table across every kind of thing you can enable:
 
 | column | meaning |
 |---|---|
@@ -34,6 +39,7 @@ the daemon is not reachable they simply do not appear (the listing never fails o
 
 ```
 the use +vscode      # install the backing binary and configure it to run from then on
+the use vscode       # the same
 the use -vscode      # stop configuring it to run (the install is left in place)
 ```
 
@@ -49,12 +55,14 @@ and [SECURITY.md](SECURITY.md) for the trust boundary.
 
 ## Enabled state lives in your config
 
-Enabled subjects are recorded in `~/.thepia/config.toml` under `[use] enabled = [...]`, edited in place
-so your own keys and comments survive:
+Your choices are recorded in `~/.thepia/config.toml` under `[use]`, edited in place so your own keys and
+comments survive. `enabled` holds what is configured to run, `disabled` what a bare `the use` must not set
+up again:
 
 ```toml
 [use]
 enabled = ["vscode"]
+disabled = []
 ```
 
 A missing or malformed file reads as "nothing enabled" rather than an error, so the listing always
