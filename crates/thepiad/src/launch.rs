@@ -203,16 +203,28 @@ impl Default for RestartPolicy {
 /// How often an adopted daemon is checked for having exited.
 const ADOPTED_CHECK: Duration = Duration::from_secs(1);
 
-/// The pid in `record`, if that process is alive and was started from `program` (a reused pid is not).
-fn running_instance(record: &Path, program: &Path) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(record).ok()?.trim().parse().ok()?;
-    let out = Command::new("ps")
+/// The command line of a live process, arguments joined by spaces. Read from `/proc` where there is one,
+/// which needs no tool on the machine; else from `ps`, by path because a restricted `PATH` can omit it.
+fn command_line(pid: u32) -> Option<String> {
+    if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let args = String::from_utf8_lossy(&raw).replace('\0', " ");
+        return Some(args.trim_end().to_string());
+    }
+    let out = Command::new("/bin/ps")
         .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    let args = String::from_utf8_lossy(&out.stdout);
-    let rest = args.trim().strip_prefix(program.to_str()?)?;
-    (out.status.success() && (rest.is_empty() || rest.starts_with(' '))).then_some(pid)
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The pid in `record`, if that process is alive and was started from `program` (a reused pid is not).
+fn running_instance(record: &Path, program: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(record).ok()?.trim().parse().ok()?;
+    let args = command_line(pid)?;
+    let rest = args.strip_prefix(program.to_str()?)?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(pid)
 }
 
 /// Supervise one configured daemon for thepiad's lifetime (SPEC-0009 SUP10): spawn it, and on an
