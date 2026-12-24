@@ -542,7 +542,15 @@ mod tests {
             Some(record.clone()),
         ));
         let first = await_pid(&reg, "adopted").await;
-        assert_eq!(first, earlier.id(), "the running instance is adopted");
+        assert_eq!(
+            first,
+            earlier.id(),
+            "the running instance is adopted; its arguments read as {:?}, ps says {:?}",
+            command_line(earlier.id()),
+            Command::new("/bin/ps")
+                .args(["-ww", "-o", "args=", "-p", &earlier.id().to_string()])
+                .output()
+        );
 
         // Once it exits, the daemon is launched again and the record follows.
         earlier.kill().unwrap();
