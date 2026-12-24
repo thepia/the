@@ -1012,6 +1012,7 @@ name = "thepiad"
 version = "0.8.0"
 dependencies = [
  "futures-util",
+ "libc",
  "notify",
  "ractor",
  "serde_json",

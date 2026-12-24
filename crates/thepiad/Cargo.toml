@@ -41,6 +41,10 @@ the-config = { path = "../the-config", version = "0.8.0" }
 # local configuration is flagged, not just open buffers, without a workspace-root file-event storm.
 notify = { workspace = true }
 
+# Reading another process's arguments (`sysctl`), to adopt a running daemon. Linux reads `/proc`.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [features]
 # A debug/dev compile flag: compiles in the conformance self-report (`thepiad --emit-conformance
 # <path>`), which exercises the core actors and writes the WORK-0047 claim report the spec repo

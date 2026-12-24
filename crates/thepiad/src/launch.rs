@@ -203,20 +203,73 @@ impl Default for RestartPolicy {
 /// How often an adopted daemon is checked for having exited.
 const ADOPTED_CHECK: Duration = Duration::from_secs(1);
 
-/// The command line of a live process, arguments joined by spaces. Read from `/proc` where there is one,
-/// which needs no tool on the machine; else from `ps`, by path because a restricted `PATH` can omit it.
+/// The command line of a live process, arguments joined by spaces, read from `/proc`.
+#[cfg(not(target_os = "macos"))]
 fn command_line(pid: u32) -> Option<String> {
-    if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-        let args = String::from_utf8_lossy(&raw).replace('\0', " ");
-        return Some(args.trim_end().to_string());
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args = String::from_utf8_lossy(&raw).replace('\0', " ");
+    Some(args.trim_end().to_string())
+}
+
+/// The command line of a live process, arguments joined by spaces, asked of the kernel. Running `ps`
+/// instead fails inside a sandbox, which refuses to start a setuid program.
+#[cfg(target_os = "macos")]
+fn command_line(pid: u32) -> Option<String> {
+    let mut size: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&size);
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `size` is a live `c_int` and `len` is its size in bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&raw mut size).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
     }
-    let out = Command::new("/bin/ps")
-        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let mut buf = vec![0u8; usize::try_from(size).ok()?];
+    let mut len = buf.len();
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        libc::c_int::try_from(pid).ok()?,
+    ];
+    // SAFETY: `buf` is writable for the `len` bytes passed, and the kernel writes no more than that.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    parse_procargs(buf.get(..len)?)
+}
+
+/// `KERN_PROCARGS2` gives the argument count, the executable path padded with NULs, then each argument
+/// ending in a NUL, then the environment.
+#[cfg(target_os = "macos")]
+fn parse_procargs(raw: &[u8]) -> Option<String> {
+    let (count, rest) = raw.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
+    let rest = &rest[rest.iter().position(|&b| b != 0)?..];
+    let args: Vec<_> = rest
+        .split(|&b| b == 0)
+        .take(count)
+        .map(String::from_utf8_lossy)
+        .collect();
+    Some(args.join(" "))
 }
 
 /// The pid in `record`, if that process is alive and was started from `program` (a reused pid is not).
@@ -517,6 +570,15 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_arguments_are_parsed_without_the_path_or_environment() {
+        let mut raw = 2i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/bin/sleep\0\0\0sleep\x0030\0HOME=/x\0");
+        assert_eq!(parse_procargs(&raw).as_deref(), Some("sleep 30"));
+        assert_eq!(parse_procargs(&raw[..3]), None);
+    }
+
     #[tokio::test]
     async fn a_restart_adopts_a_running_sibling_instead_of_starting_another() {
         let record = std::env::temp_dir().join(format!("thepiad-adopt-{}.pid", std::process::id()));
@@ -545,11 +607,8 @@ mod tests {
         assert_eq!(
             first,
             earlier.id(),
-            "the running instance is adopted; its arguments read as {:?}, ps says {:?}",
-            command_line(earlier.id()),
-            Command::new("/bin/ps")
-                .args(["-ww", "-o", "args=", "-p", &earlier.id().to_string()])
-                .output()
+            "the running instance is adopted; its arguments read as {:?}",
+            command_line(earlier.id())
         );
 
         // Once it exits, the daemon is launched again and the record follows.
