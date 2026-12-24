@@ -149,6 +149,10 @@ jobs:
         run: bash scripts/test-version-bump.sh
       - name: Version higher than main and not yet released
         run: bash scripts/check-version-bump.sh origin/main
+      - name: Test the changelog check
+        run: bash scripts/test-changelog.sh
+      - name: Changelog has this version, with a bump to match
+        run: bash scripts/check-changelog.sh origin/main
 
   nix:
     name: Nix flake

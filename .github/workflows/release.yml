@@ -450,6 +450,17 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: ./scripts/deploy-cdn.sh "${VERSION}" dist
 
+      - name: Write release notes from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          previous="$(gh release view --json tagName --jq .tagName)"
+          {
+            ./scripts/check-changelog.sh --notes "${previous#v}"
+            printf '\n**Full changelog**: %s/compare/%s...%s\n' "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "${previous}" "${TAG}"
+          } >"${RUNNER_TEMP}/notes.md"
+
       - name: Tag commit with version (${{ needs.check.outputs.tag }})
         env:
           TAG: ${{ needs.check.outputs.tag }}
@@ -461,13 +472,13 @@ jobs:
           git push origin "refs/tags/${TAG}"
 
       - name: Publish GitHub Release
-        # Deliberate: the action handles multi-file upload + generated notes; kept over a gh-release script.
+        # Deliberate: the action handles multi-file upload; kept over a gh-release script.
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2 # zizmor: ignore[superfluous-actions]
         with:
           tag_name: ${{ needs.check.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: "thepia ${{ needs.check.outputs.tag }}"
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/notes.md
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256

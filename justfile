@@ -173,11 +173,16 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries codeowners unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump
+gate: fmt-check clippy command-channels crate-boundaries codeowners unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump changelog
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:
     bash scripts/test-version-bump.sh
+
+# CHANGELOG.md has a section for this version, and the bump is large enough for it.
+changelog:
+    bash scripts/test-changelog.sh
+    bash scripts/check-changelog.sh
 
 # The VS Code extension's own tests (plain Node, no install needed; Node 22.18 or later).
 test-vscode:
