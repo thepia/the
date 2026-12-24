@@ -130,8 +130,8 @@ jobs:
 
   version:
     name: Version bump (PR)
-    # Authoritative per-PR gate: the version must exceed main once a version has been released
-    # (the first, untagged, release is allowed). Pairs with the local pre-push hook.
+    # Authoritative per-PR gate: the version must not be released already, and must exceed
+    # main once main's version has been released (the first, untagged, release is allowed). Pairs with the local pre-push hook.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
@@ -141,7 +141,9 @@ jobs:
           fetch-depth: 0
       - name: Ensure base ref is present
         run: git fetch --no-tags origin main:refs/remotes/origin/main || true
-      - name: Version higher than main
+      - name: Test the version check
+        run: bash scripts/test-version-bump.sh
+      - name: Version higher than main and not yet released
         run: bash scripts/check-version-bump.sh origin/main
 
   nix:

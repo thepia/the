@@ -7,6 +7,8 @@
 #   - the pre-push git hook (local, fast feedback before a push leaves)
 #   - the PR CI workflow (authoritative gate on the pull request)
 #
+# The branch's own version must also be unreleased: a `v<new>` tag can exist without the base carrying it.
+#
 # Usage: check-version-bump.sh [base-ref]      e.g. check-version-bump.sh origin/main
 #
 # Safe by design: if the repo has no recognized manifest, or the manifest is
@@ -28,11 +30,16 @@ toml_ver()      { grep -m1 -E '^[[:space:]]*version[[:space:]]*=' "$1" 2>/dev/nu
 toml_ver_ref()  { git show "$BASE_REF:$1" 2>/dev/null | grep -m1 -E '^[[:space:]]*version[[:space:]]*=' | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/' || true; }
 
 version_released() {
-  # True if a release tag `v<version>` exists locally or on origin.
-  local v="$1"
+  # True if a release tag `v<version>` exists locally or on origin. Stops the check when origin cannot
+  # be asked, rather than passing a version it could not verify.
+  local v="$1" rc=0
   git rev-parse -q --verify "refs/tags/v${v}" >/dev/null 2>&1 && return 0
-  git ls-remote --exit-code --tags origin "refs/tags/v${v}" >/dev/null 2>&1 && return 0
-  return 1
+  git ls-remote --exit-code --tags origin "refs/tags/v${v}" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) return 1 ;; # --exit-code: origin answered, no such tag
+    *) echo "version-check: cannot list the tags on origin to verify v${v}." >&2; exit 1 ;;
+  esac
 }
 
 if [ -f package.json ]; then
@@ -46,12 +53,18 @@ fi
 [ -z "$new" ]  && { echo "version-check: could not read version from $manifest — skipping."; exit 0; }
 [ -z "$base" ] && { echo "version-check: no $manifest on $BASE_REF (new package?) — OK."; exit 0; }
 
-if [ "$new" = "$base" ] && ! version_released "$base"; then
+if version_released "$new"; then
+  echo "version-check: $manifest version '$new' is already released (tag v$new exists)." >&2
+  echo "Bump to a version that has not been released." >&2
+  exit 1
+fi
+
+if [ "$new" = "$base" ]; then
   echo "version-check: $new not yet released (no tag v$base) — OK (bootstrap / first release)."; exit 0
 fi
 
 highest=$(printf '%s\n%s\n' "$base" "$new" | sort -V | tail -1)
-if [ "$new" = "$base" ] || [ "$highest" != "$new" ]; then
+if [ "$highest" != "$new" ]; then
   echo "version-check: $manifest version '$new' is NOT higher than $BASE_REF ('$base')." >&2
   echo "Bump the version (at least a patch) before pushing or merging." >&2
   exit 1
