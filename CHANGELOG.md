@@ -35,6 +35,7 @@ daemon restarts more reliably.
 - Command arguments are read at the level that declares them.
 - I/O errors from a provider are no longer reported as a missing daemon.
 - A restarted `thepiad` adopts a sibling daemon that is already running.
+- Requests that overlap no longer make `thepiad` drop the provider or time out.
 
 ### Internal
 

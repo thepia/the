@@ -504,30 +504,35 @@ impl Op for RegisterOp {
 
             // The held connection is now bidirectional: push request envelopes out, read reply
             // envelopes in and hand them to the router, until the provider disconnects or we shut down.
+            // Each direction runs as its own future for the life of the connection. Choosing between
+            // them per message would drop a half-read frame whenever a request arrived, and would stop
+            // reading while a write waits for the provider to read.
             let (mut rd, mut wr) = stream.split();
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    out = out_rx.recv() => match out {
-                        Some(env) => {
-                            let Ok(frame) = serde_json::to_value(&env) else { continue };
-                            if write_json(&mut wr, &frame).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break, // the router dropped the route
-                    },
-                    inbound = read_frame(&mut rd, MAX_FRAME) => match inbound {
-                        Ok(Some(body)) => {
-                            // A reply envelope carries the correlation token in `corr` (VERB6); hand it
-                            // to the router to complete the parked caller.
-                            if let Ok(env) = serde_json::from_slice::<Envelope>(&body) {
-                                let _ = core.router.send_message(RouterMsg::Reply { env });
-                            }
-                        }
-                        _ => break, // clean EOF or a read error: the provider is gone
-                    },
+            let requests = async {
+                // `None` means the router dropped the route.
+                while let Some(env) = out_rx.recv().await {
+                    let Ok(frame) = serde_json::to_value(&env) else {
+                        continue;
+                    };
+                    if write_json(&mut wr, &frame).await.is_err() {
+                        break;
+                    }
                 }
+            };
+            let replies = async {
+                // Ends on a clean EOF or a read error: the provider is gone.
+                while let Ok(Some(body)) = read_frame(&mut rd, MAX_FRAME).await {
+                    // A reply envelope carries the correlation token in `corr` (VERB6); hand it to the
+                    // router to complete the parked caller.
+                    if let Ok(env) = serde_json::from_slice::<Envelope>(&body) {
+                        let _ = core.router.send_message(RouterMsg::Reply { env });
+                    }
+                }
+            };
+            tokio::select! {
+                _ = shutdown.changed() => {}
+                _ = requests => {}
+                _ = replies => {}
             }
             // The route is gone: unregister so `invoke` reports it honestly (and SUP9 fails pendings).
             let _ = core.router.send_message(RouterMsg::Unregister { command });
