@@ -200,6 +200,86 @@ impl Default for RestartPolicy {
     }
 }
 
+/// How often an adopted daemon is checked for having exited.
+const ADOPTED_CHECK: Duration = Duration::from_secs(1);
+
+/// The command line of a live process, arguments joined by spaces, read from `/proc`.
+#[cfg(not(target_os = "macos"))]
+fn command_line(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args = String::from_utf8_lossy(&raw).replace('\0', " ");
+    Some(args.trim_end().to_string())
+}
+
+/// The command line of a live process, arguments joined by spaces, asked of the kernel. Running `ps`
+/// instead fails inside a sandbox, which refuses to start a setuid program.
+#[cfg(target_os = "macos")]
+fn command_line(pid: u32) -> Option<String> {
+    let mut size: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&size);
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `size` is a live `c_int` and `len` is its size in bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&raw mut size).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; usize::try_from(size).ok()?];
+    let mut len = buf.len();
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        libc::c_int::try_from(pid).ok()?,
+    ];
+    // SAFETY: `buf` is writable for the `len` bytes passed, and the kernel writes no more than that.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    parse_procargs(buf.get(..len)?)
+}
+
+/// `KERN_PROCARGS2` gives the argument count, the executable path padded with NULs, then each argument
+/// ending in a NUL, then the environment.
+#[cfg(target_os = "macos")]
+fn parse_procargs(raw: &[u8]) -> Option<String> {
+    let (count, rest) = raw.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
+    let rest = &rest[rest.iter().position(|&b| b != 0)?..];
+    let args: Vec<_> = rest
+        .split(|&b| b == 0)
+        .take(count)
+        .map(String::from_utf8_lossy)
+        .collect();
+    Some(args.join(" "))
+}
+
+/// The pid in `record`, if that process is alive and was started from `program` (a reused pid is not).
+fn running_instance(record: &Path, program: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(record).ok()?.trim().parse().ok()?;
+    let args = command_line(pid)?;
+    let rest = args.strip_prefix(program.to_str()?)?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(pid)
+}
+
 /// Supervise one configured daemon for thepiad's lifetime (SPEC-0009 SUP10): spawn it, and on an
 /// **unexpected exit** relaunch it with the bounded `policy` backoff, until thepiad shuts down. Detection
 /// is **event-driven** (`tokio::process::Child::wait`, a `SIGCHLD`/pidfd-backed exit future, not a poll).
@@ -207,6 +287,9 @@ impl Default for RestartPolicy {
 /// thepiad's shutdown (the `shutdown` watch flips true): an **owned** Child/Fork is SIGTERM-reaped; a
 /// **Sibling** is left running (it outlives a hub restart). The daemon is registered in `registry` by
 /// name on each (re)launch so the `children`/`daemons` ops see the current pid.
+///
+/// A **Sibling** outlives thepiad, so its pid is kept in `record`; a restarted thepiad adopts that
+/// process while it is still running the same program, instead of starting a second copy.
 ///
 /// This covers the `died` signal (and reaping). The `alive-but-wedged` periodic liveness ping (SUP10 (c))
 /// needs a per-daemon health probe and is a tracked follow-up; the `connected-but-gone` signal is the
@@ -220,7 +303,27 @@ pub async fn supervise(
     registry: Arc<Mutex<LaunchManager>>,
     mut shutdown: watch::Receiver<bool>,
     policy: RestartPolicy,
+    record: Option<PathBuf>,
 ) {
+    let record = record.filter(|_| rel == Relationship::Sibling);
+    if let Some(record) = &record
+        && let Some(pid) = running_instance(record, &program)
+    {
+        registry.lock().await.register(&name, pid, rel);
+        eprintln!("thepiad: adopted running {name} (pid {pid})");
+        // Not our child, so there is no exit event to await.
+        while pid_alive(pid) {
+            tokio::select! {
+                _ = tokio::time::sleep(ADOPTED_CHECK) => {}
+                _ = shutdown.changed() => {
+                    registry.lock().await.remove(&name);
+                    return;
+                }
+            }
+        }
+        registry.lock().await.remove(&name);
+        eprintln!("thepiad: {name} exited; relaunching");
+    }
     let mut backoff = policy.initial;
     let mut recent: VecDeque<Instant> = VecDeque::new();
     loop {
@@ -247,6 +350,11 @@ pub async fn supervise(
         let pid = child.id().unwrap_or(0);
         registry.lock().await.register(&name, pid, rel);
         eprintln!("thepiad: launched {name} (pid {pid})");
+        if let Some(record) = &record
+            && let Err(e) = std::fs::write(record, pid.to_string())
+        {
+            eprintln!("thepiad: cannot record {name}'s pid, a restart would start it again: {e}");
+        }
 
         tokio::select! {
             _ = child.wait() => {
@@ -388,6 +496,7 @@ mod tests {
             reg.clone(),
             sd_rx,
             policy,
+            None,
         ));
         // It must GIVE UP on its own (not loop): the task completes without us signalling shutdown.
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -413,6 +522,7 @@ mod tests {
             reg.clone(),
             sd_rx,
             RestartPolicy::default(),
+            None,
         ));
         let pid = await_pid(&reg, "sib").await;
         sd_tx.send(true).unwrap(); // thepiad shutting down
@@ -441,6 +551,7 @@ mod tests {
             reg.clone(),
             sd_rx,
             RestartPolicy::default(),
+            None,
         ));
         let pid = await_pid(&reg, "chld").await;
         sd_tx.send(true).unwrap();
@@ -457,5 +568,80 @@ mod tests {
             reg.lock().await.launched().is_empty(),
             "entry cleared on shutdown"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_arguments_are_parsed_without_the_path_or_environment() {
+        let mut raw = 2i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/bin/sleep\0\0\0sleep\x0030\0HOME=/x\0");
+        assert_eq!(parse_procargs(&raw).as_deref(), Some("sleep 30"));
+        assert_eq!(parse_procargs(&raw[..3]), None);
+    }
+
+    #[tokio::test]
+    async fn a_restart_adopts_a_running_sibling_instead_of_starting_another() {
+        let record = std::env::temp_dir().join(format!("thepiad-adopt-{}.pid", std::process::id()));
+        let mut earlier = Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(&record, earlier.id().to_string()).unwrap();
+        // Linux can return from `spawn` before the new process's arguments are readable.
+        for _ in 0..300 {
+            if running_instance(&record, Path::new("sleep")).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let reg = registry();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            "adopted".into(),
+            "sleep".into(),
+            vec!["30".into()],
+            Relationship::Sibling,
+            reg.clone(),
+            sd_rx,
+            RestartPolicy::default(),
+            Some(record.clone()),
+        ));
+        let first = await_pid(&reg, "adopted").await;
+        assert_eq!(
+            first,
+            earlier.id(),
+            "the running instance is adopted; its arguments read as {:?}",
+            command_line(earlier.id())
+        );
+
+        // Once it exits, the daemon is launched again and the record follows.
+        earlier.kill().unwrap();
+        earlier.wait().unwrap();
+        let mut next = first;
+        for _ in 0..300 {
+            if let Some(l) = reg.lock().await.launched().first()
+                && l.pid != first
+            {
+                next = l.pid;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(next, first, "relaunched after the adopted process exited");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), next.to_string());
+
+        sd_tx.send(true).unwrap();
+        task.await.unwrap();
+        let _ = Command::new("kill").arg(next.to_string()).status();
+        let _ = std::fs::remove_file(&record);
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_mistaken_for_the_daemon() {
+        let record =
+            std::env::temp_dir().join(format!("thepiad-reused-{}.pid", std::process::id()));
+        std::fs::write(&record, std::process::id().to_string()).unwrap();
+        assert_eq!(
+            running_instance(&record, Path::new("/no/such/daemon")),
+            None
+        );
+        let _ = std::fs::remove_file(&record);
     }
 }

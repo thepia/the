@@ -58,12 +58,14 @@ conformance-report:
     cargo run --quiet --features conformance --bin thepiad -- --emit-conformance target/daemon-conformance-report.json
 
 # Measure thepiad latency (WORK-0047): in-process actor-call overhead + control-socket ping
-# round-trip (p50/p99/max), behind the `conformance` dev feature. Prints numbers; not a gate.
+# round-trip (p50/p99/max), behind the `conformance` dev feature. Then the throughput (msg/s) of requests
+# routed through the hub to a provider (and MB/s for large payloads). Prints numbers; not a gate.
 perf:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
     cargo run --quiet --release --features conformance --bin thepiad -- --perf
+    cargo test --release -p thepiad --test throughput -- --nocapture
 
 # Unit tests only (the pre-commit hook gate).
 test-unit:
@@ -109,6 +111,14 @@ test-sniff:
     . scripts/sccache-env.sh
     cargo test -p tractor --features sniff
 
+# thepiad-client's `cli-transitional` overlay (WORK-0096), off by default.
+test-cli-transitional:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . scripts/sccache-env.sh
+    cargo clippy -p thepiad-client --features cli-transitional --all-targets -- -D warnings
+    cargo test -p thepiad-client --features cli-transitional
+
 # Lints, warnings as errors.
 clippy:
     #!/usr/bin/env bash
@@ -137,6 +147,10 @@ command-channels:
 crate-boundaries:
     ./scripts/check-crate-boundaries.sh
 
+# Every file has a reviewer in .github/CODEOWNERS.
+codeowners:
+    ./scripts/check-codeowners.sh
+
 # Unused dependencies (catches a dep left dead after moving code between crates). Install once with
 # `cargo install cargo-machete --locked`. False positives (macro-only deps) go in a crate's
 # `[package.metadata.cargo-machete] ignored = [...]`.
@@ -161,11 +175,16 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries unused-deps feature-test-coverage test test-runtime test-sniff test-vscode test-version-bump
+gate: fmt-check clippy command-channels crate-boundaries codeowners unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump changelog
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:
     bash scripts/test-version-bump.sh
+
+# CHANGELOG.md has a section for this version, and the bump is large enough for it.
+changelog:
+    bash scripts/test-changelog.sh
+    bash scripts/check-changelog.sh
 
 # The VS Code extension's own tests (plain Node, no install needed; Node 22.18 or later).
 test-vscode:

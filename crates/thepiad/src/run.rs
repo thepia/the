@@ -52,6 +52,12 @@ fn socket_path() -> PathBuf {
     tractor::hub_socket_path()
 }
 
+/// Where a supervised daemon's pid is kept, beside the control socket (so it is per track):
+/// `thepiad.sock` + `agentd` -> `thepiad.agentd.pid`.
+fn child_record(socket: &std::path::Path, name: &str) -> PathBuf {
+    socket.with_extension(format!("{name}.pid"))
+}
+
 /// The single-instance pidfile, beside the control socket (`thepiad.sock` -> `thepiad.pid`). Robust to a
 /// moved socket path: the pidfile is the independent guard against an orphaned daemon.
 fn pid_path() -> PathBuf {
@@ -129,6 +135,7 @@ async fn run_daemon(config: StartupConfig) {
             launches.clone(),
             sd_tx.subscribe(),
             crate::launch::RestartPolicy::default(),
+            Some(child_record(&path, &c.name)),
         )));
     }
 

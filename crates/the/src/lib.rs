@@ -21,7 +21,7 @@ fn registry() -> Registry {
     Registry::new()
         .register(Box::new(the_skills::Skills))
         .register(Box::new(the_agents::Agents))
-        .register(Box::new(the_use::Use))
+        .register(Box::new(the_use::Use::default()))
         .register(Box::new(the_proxy::Proxy))
         .register(Box::new(the_doctor::Doctor))
 }

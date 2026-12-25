@@ -55,9 +55,12 @@ jobs:
       # step proves the embed-macro + sniff on real ELF *and* real Mach-O (the cross-OS validation).
       - run: cargo clippy -p tractor --features sniff --all-targets -- -D warnings
       - run: cargo test -p tractor --features sniff
+      # thepiad-client's `cli-transitional` overlay is off by default, so it needs its own run.
+      - run: cargo clippy -p thepiad-client --features cli-transitional --all-targets -- -D warnings
+      - run: cargo test -p thepiad-client --features cli-transitional
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version: 26
       - run: node --test test/*.test.ts
         working-directory: editors/vscode
       # The static gate (channel discipline + crate-boundary layering + unused deps). These live in
@@ -65,6 +68,7 @@ jobs:
       # here so a red check blocks the PR, not just a local `just gate` nobody re-ran.
       - run: ./scripts/check-command-channels.sh
       - run: ./scripts/check-crate-boundaries.sh
+      - run: ./scripts/check-codeowners.sh
       # Feature-gated test modules must have a --features run, or they silently never run (the
       # kept-spike lesson). uv provides the pinned Python (python-uv-shebang rule).
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -145,6 +149,10 @@ jobs:
         run: bash scripts/test-version-bump.sh
       - name: Version higher than main and not yet released
         run: bash scripts/check-version-bump.sh origin/main
+      - name: Test the changelog check
+        run: bash scripts/test-changelog.sh
+      - name: Changelog has this version, with a bump to match
+        run: bash scripts/check-changelog.sh origin/main
 
   nix:
     name: Nix flake

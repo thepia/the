@@ -304,15 +304,17 @@ impl ConfigStore {
         }
     }
 
-    /// Atomic write: render to a sibling temp file, then rename over the target (`CFG4`).
+    /// Atomic write: render to a sibling temp file, then rename over the target (`CFG4`). A link is
+    /// followed first (SPEC-0001 `USE8`), so the rename replaces the file it points at, not the link.
     fn save(&self, doc: &DocumentMut) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
+        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut tmp = self.path.clone();
+        let mut tmp = path.clone();
         tmp.set_extension("toml.tmp");
         std::fs::write(&tmp, doc.to_string())?;
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(&tmp, &path)
     }
 }
 
@@ -462,6 +464,23 @@ mod tests {
             ConfigStore::at(s.path()).get("track").unwrap(),
             Some("work".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_linked_config_linked() {
+        let real = temp_store();
+        real.set("kept", "yes").unwrap();
+        let link = real.path().with_extension("link.toml");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+
+        ConfigStore::at(&link).set("added", "yes").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(real.get("added").unwrap().as_deref(), Some("yes"));
+        assert_eq!(real.get("kept").unwrap().as_deref(), Some("yes"));
+        let _ = std::fs::remove_file(&link);
     }
 
     #[test]

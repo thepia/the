@@ -1,20 +1,39 @@
 # `the use`
 
 `the use` is the one place you turn Thepia features on and off. A feature is a *use subject*: an editor
-extension, a plugin, or a provider daemon that adds commands to `the`. Bare `the use` lists every subject
-and its state; `+<subject>` installs and enables one; `-<subject>` disables it.
+extension, a plugin, or a provider daemon that adds commands to `the`. Bare `the use` registers Thepia on
+your machine and lists every subject; `+<subject>` installs and enables one; `-<subject>` disables it.
 
 Running `the use` also brings the base directory (`~/.thepia`) and the `thepiad` daemon up if they are
 not already (unless autostart is disabled), so the first thing you run is also the thing that sets
 Thepia up.
 
-## Listing what you can enable
+## Bare `the use`
 
 ```
 the use
 ```
 
-prints a single catalog table across every kind of thing you can enable:
+registers Thepia on your machine, repairs the subjects you have enabled, then lists them all. It asks
+nothing of you (no permission dialog, password or prompt) and it adds no feature. Anything that needs you
+is named in a note on stderr with the command that does it, e.g. `the use +vscode`.
+
+## Registration
+
+Bare `the use` and `the use +<subject>` first make sure that:
+
+| task | what happens |
+|---|---|
+| config | the file lives in `~/Library/Application Support/com.thepia/` (macOS) or `$XDG_CONFIG_HOME/thepia/` (Linux, default `~/.config`), and `~/.thepia/config.toml` is a link to it. An existing file is moved there. |
+| binaries | `thepia`, `the`, `th` and, when there is one to install, `thepiad` are in `~/.thepia/bin`. A newer install is never replaced by an older one. |
+| `PATH` | if `~/.thepia/bin` is not on it, one line ending `# added by thepia use` goes in your shell's profile (zsh, bash or fish). |
+| service | on Linux, `thepiad` runs as a systemd `--user` service. On macOS the public build does not set one up. |
+
+Registration is not a subject, so there is nothing to disable. A task says something only when it
+changed something. With `THEPIA_CONFIG_FILE` set, the config is left where you put it; with
+`THEPIA_NO_AUTOSTART` set, no service is registered.
+
+The list is a single catalog table across every kind of thing you can enable:
 
 | column | meaning |
 |---|---|
@@ -34,6 +53,7 @@ the daemon is not reachable they simply do not appear (the listing never fails o
 
 ```
 the use +vscode      # install the backing binary and configure it to run from then on
+the use vscode       # the same
 the use -vscode      # stop configuring it to run (the install is left in place)
 ```
 
@@ -43,18 +63,20 @@ notes (what was installed, PATH guidance, any manual next step) go to **stderr**
 `the use +vscode > state` captures clean data while you still see the narration.
 
 The current built-in subject is **`vscode`**, the Thepia agent-flows VS Code extension. Enabling it
-installs the version-coherent `thepia` / `the` / `th` / `thepiad` binaries into `~/.thepia/bin` so the
-editor's language server runs the current build. See [docs/doctor.md](doctor.md) for checking that state
+makes sure `thepiad` is in `~/.thepia/bin`, so the editor's language server runs the current build.
+Disabling it leaves the daemon running. See [docs/doctor.md](doctor.md) for checking that state
 and [SECURITY.md](SECURITY.md) for the trust boundary.
 
 ## Enabled state lives in your config
 
-Enabled subjects are recorded in `~/.thepia/config.toml` under `[use] enabled = [...]`, edited in place
-so your own keys and comments survive:
+Your choices are recorded in `~/.thepia/config.toml` under `[use]`, edited in place so your own keys and
+comments survive. `enabled` holds what is configured to run, `disabled` what a bare `the use` must not set
+up again:
 
 ```toml
 [use]
 enabled = ["vscode"]
+disabled = []
 ```
 
 A missing or malformed file reads as "nothing enabled" rather than an error, so the listing always
