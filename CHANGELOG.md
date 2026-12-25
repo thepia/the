@@ -27,6 +27,7 @@ daemon restarts more reliably.
 - Bare `the use` repairs the subjects you have enabled and adds no feature.
 - `the use vscode` is the same as `the use +vscode`.
 - Disabling `vscode` leaves `thepiad` running.
+- Large messages pass through `thepiad` about 1.5 to 2 times as fast on macOS.
 
 ### Fixed
 

@@ -1,8 +1,9 @@
 //! Message throughput through the hub: client, `thepiad`, a registered provider and back, with one
 //! connection per request as a CLI command makes it.
 //!
-//! `just perf` prints the rates from an optimised build. The floor is far below them: it catches a
-//! collapse (a sleep or a lock in the path), not a slow machine.
+//! `just perf` prints messages and payload bytes per second from an optimised build, for each payload
+//! size in [`LOADS`]. The floors are far below them: they catch a collapse (a sleep or a lock in the
+//! path), not a slow machine.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -18,9 +19,31 @@ use tokio::task::JoinHandle;
 use tractor::provider::{Capability, serve_provider};
 use tractor::{Envelope, ReconnectPolicy};
 
-const MESSAGES: usize = 2_000;
 const CLIENTS: usize = 8;
-const FLOOR_PER_SECOND: f64 = 200.0;
+
+/// One payload size to measure.
+struct Load {
+    label: &'static str,
+    /// Bytes of payload carried each way.
+    bytes: usize,
+    messages: usize,
+    floor_per_second: f64,
+}
+
+const fn load(label: &'static str, bytes: usize, messages: usize, floor_per_second: f64) -> Load {
+    Load {
+        label,
+        bytes,
+        messages,
+        floor_per_second,
+    }
+}
+
+const LOADS: &[Load] = &[
+    load("small", 0, 2_000, 200.0),
+    load("64 KB", 64 * 1024, 400, 20.0),
+    load("256 KB", 256 * 1024, 200, 5.0),
+];
 
 struct Echoes;
 
@@ -31,8 +54,8 @@ impl Capability for Echoes {
 }
 
 /// One routed request on its own connection, as a CLI command makes it.
-async fn round_trip(hub: &Path) -> Value {
-    let envelope = Envelope::request("perf", json!({ "op": "lease_list" }));
+async fn round_trip(hub: &Path, data: &str) -> Value {
+    let envelope = Envelope::request("perf", json!({ "op": "lease_list", "data": data }));
     let mut frame = serde_json::to_value(&envelope).expect("envelope");
     frame["op"] = Value::String("invoke".into());
     let mut conn = Conn::connect(hub).await.expect("connect");
@@ -40,14 +63,16 @@ async fn round_trip(hub: &Path) -> Value {
     conn.recv().await.expect("receive").expect("a reply")
 }
 
-async fn rate(label: &str, hub: &Arc<PathBuf>, clients: usize, total: usize) -> f64 {
+async fn rate(load: &Load, hub: &Arc<PathBuf>, clients: usize) -> f64 {
+    let data = Arc::new("x".repeat(load.bytes));
+    let each = load.messages / clients;
     let started = Instant::now();
     let tasks: Vec<_> = (0..clients)
         .map(|_| {
-            let hub = hub.clone();
+            let (hub, data) = (hub.clone(), data.clone());
             tokio::spawn(async move {
-                for _ in 0..total / clients {
-                    let reply = round_trip(&hub).await;
+                for _ in 0..each {
+                    let reply = round_trip(&hub, &data).await;
                     assert!(reply.get("err").is_none(), "{reply}");
                 }
             })
@@ -56,8 +81,17 @@ async fn rate(label: &str, hub: &Arc<PathBuf>, clients: usize, total: usize) -> 
     for task in tasks {
         task.await.expect("client");
     }
-    let per_second = (total / clients * clients) as f64 / started.elapsed().as_secs_f64();
-    println!("thepiad routed, {label}: {per_second:.0} msg/s");
+    let per_second = (each * clients) as f64 / started.elapsed().as_secs_f64();
+    let megabytes = per_second * load.bytes as f64 / 1e6;
+    let throughput = if load.bytes > 0 {
+        format!(", {megabytes:.0} MB/s")
+    } else {
+        String::new()
+    };
+    println!(
+        "thepiad routed, {}, {clients} client(s): {per_second:.0} msg/s{throughput}",
+        load.label
+    );
     per_second
 }
 
@@ -103,7 +137,7 @@ impl Hub {
         });
         let mut registered = false;
         for _ in 0..500 {
-            if round_trip(&hub).await.get("err").is_none() {
+            if round_trip(&hub, "").await.get("err").is_none() {
                 registered = true;
                 break;
             }
@@ -126,18 +160,25 @@ impl Hub {
     }
 }
 
+async fn measure(tag: &str, clients: usize) {
+    let hub = Hub::start(tag).await;
+    for load in LOADS {
+        let per_second = rate(load, &hub.socket, clients).await;
+        assert!(
+            per_second > load.floor_per_second,
+            "{}, {clients} client(s): {per_second:.0} msg/s",
+            load.label
+        );
+    }
+    hub.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_routed_through_the_hub() {
-    let hub = Hub::start("one").await;
-    let one = rate("1 client", &hub.socket, 1, MESSAGES).await;
-    hub.close().await;
-    assert!(one > FLOOR_PER_SECOND, "1 client: {one:.0} msg/s");
+    measure("one", 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_requests_routed_through_the_hub() {
-    let hub = Hub::start("many").await;
-    let many = rate("8 clients", &hub.socket, CLIENTS, MESSAGES).await;
-    hub.close().await;
-    assert!(many > FLOOR_PER_SECOND, "8 clients: {many:.0} msg/s");
+    measure("many", CLIENTS).await;
 }

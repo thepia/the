@@ -31,6 +31,11 @@ ractor = { workspace = true, optional = true }
 # runtime; optional + behind `sniff` so the base lean CLI does not link it.
 object = { version = "0.41", optional = true, default-features = false, features = ["read", "std"] }
 
+# Setting the buffer sizes of a hub socket (`buffers`): a safe wrapper over `setsockopt`, already in the
+# tree through tokio.
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6"
+
 [features]
 # The daemon-side actor runtime + routing hub: the router actor (IMPL3), the capability-actor contract
 # + provider serve loop, and the provider registry. (The generic edge registry, supervision, launch,

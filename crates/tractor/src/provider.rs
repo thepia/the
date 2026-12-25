@@ -292,6 +292,7 @@ pub async fn serve_provider<C: Capability>(
         // A failed connect (the hub is not listening yet, or has gone away) just falls through to the
         // backoff below and retries (SUP7); a successful one serves until it drops or we are signalled.
         if let Ok(stream) = UnixStream::connect(socket).await {
+            crate::buffers::widen(&stream);
             attempt = 0; // a successful connect resets the backoff
             if let ServeEnd::Signalled = serve_once(stream, command, about, &grammar, &actor).await
             {
@@ -405,6 +406,7 @@ pub async fn serve_prompting_provider<C: PromptingCapability>(
     let mut attempt: u32 = 0;
     loop {
         if let Ok(stream) = UnixStream::connect(socket).await {
+            crate::buffers::widen(&stream);
             attempt = 0;
             if let ServeEnd::Signalled =
                 serve_prompting_once(stream, command, about, &grammar, &capability).await

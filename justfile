@@ -59,7 +59,7 @@ conformance-report:
 
 # Measure thepiad latency (WORK-0047): in-process actor-call overhead + control-socket ping
 # round-trip (p50/p99/max), behind the `conformance` dev feature. Then the throughput (msg/s) of requests
-# routed through the hub to a provider. Prints numbers; not a gate.
+# routed through the hub to a provider (and MB/s for large payloads). Prints numbers; not a gate.
 perf:
     #!/usr/bin/env bash
     set -euo pipefail

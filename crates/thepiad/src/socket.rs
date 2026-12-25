@@ -833,6 +833,7 @@ pub async fn serve(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        tractor::buffers::widen(&stream);
                         let core = core.clone();
                         let reg = registry.clone();
                         let sd = shutdown.clone();
@@ -885,9 +886,9 @@ pub struct Conn {
 
 impl Conn {
     pub async fn connect(path: &Path) -> io::Result<Self> {
-        Ok(Self {
-            stream: UnixStream::connect(path).await?,
-        })
+        let stream = UnixStream::connect(path).await?;
+        tractor::buffers::widen(&stream);
+        Ok(Self { stream })
     }
 
     pub async fn send(&mut self, v: &Value) -> io::Result<()> {

@@ -21,7 +21,7 @@ Run `just` (or `just --list`) for all tasks in [`justfile`](../justfile):
 | `just fmt` / `just fmt-check` | Format or verify formatting with `rustfmt` |
 | `just links` | Offline markdown link check via `lychee` |
 | `just gate` | Everything CI checks on Rust: `fmt-check` + `clippy` + `test` |
-| `just perf` | `thepiad` latency, and messages per second routed through it (optimised build) |
+| `just perf` | `thepiad` latency, and messages and MB per second routed through it (optimised build) |
 | `just nix-check` | Build the Nix package and run flake checks |
 | `just install-hooks` | Point `git config core.hooksPath` to `.githooks` |
 
