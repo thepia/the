@@ -33,15 +33,41 @@ build-nocache *args="--workspace":
     echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
     cargo build {{args}}
 
-# Run `the` with arguments, e.g. `just run skills list`. The whole `thepia` package is built so the
-# sibling `thepia` binary `the` re-execs into (ensure_process_name) is current too. Built with the `dev`
-# feature so `--version` reports a `-dev` suffix (an ad-hoc local build, not a release).
+# `just the ...` is `the ...` from current source, run in your directory. `thepia` and `th` are the
+# same program.
+alias the := run
+alias thepia := run
+alias th := run
+
+# The whole `thepia` package is built so the sibling `thepia` binary `the` re-execs into
+# (ensure_process_name) is current too. The `dev` feature makes `--version` report a `-dev` suffix.
+# Build `the` and run it here, e.g. `just the skills list`.
+[no-cd]
+[positional-arguments]
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    caller="$PWD"
+    cd "{{justfile_directory()}}"
     . scripts/sccache-env.sh
     cargo build --quiet -p thepia --features dev
-    exec target/debug/the {{args}}
+    root="$PWD"
+    cd "$caller"
+    exec "$root/target/debug/the" "$@"
+
+# Run a dev-channel `thepiad` in the foreground, on the dev track (`thepiad-dev.sock`).
+[no-cd]
+[positional-arguments]
+thepiad *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    caller="$PWD"
+    cd "{{justfile_directory()}}"
+    . scripts/sccache-env.sh
+    cargo build --quiet -p thepiad --features dev --bin thepiad
+    root="$PWD"
+    cd "$caller"
+    exec "$root/target/debug/thepiad" "$@"
 
 # Codebase KPIs (lines, types, tests, public surface, domain counts). Deterministic, via uv.
 stats:
