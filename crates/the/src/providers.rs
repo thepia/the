@@ -28,9 +28,19 @@ impl ProviderRoute for ThepiadRoute {
             Ok(thepiad_client::Reply::Timeout) => RouteOutcome::Timeout,
             Ok(thepiad_client::Reply::ProviderGone) => RouteOutcome::Gone,
             Ok(thepiad_client::Reply::Err(msg)) => RouteOutcome::Err(msg),
-            // Any failure to reach the control socket is "no daemon": the actionable fix is to start it.
-            Err(e) => RouteOutcome::NoDaemon(format!("cannot reach the control socket: {e}")),
+            Err(e) => route_error(&e),
         }
+    }
+}
+
+/// Only a failure to connect means there is no daemon; any other I/O error happened while talking to one.
+fn route_error(e: &std::io::Error) -> RouteOutcome {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    match e.kind() {
+        ConnectionRefused | NotFound => {
+            RouteOutcome::NoDaemon(format!("cannot reach the control socket: {e}"))
+        }
+        _ => RouteOutcome::Io(e.to_string()),
     }
 }
 
@@ -46,5 +56,31 @@ pub fn live_commands() -> Vec<ProviderCommand> {
     match thepiad_client::request("commands", json!({})) {
         Ok(reply) => parse_commands(&reply),
         Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn only_a_failed_connect_reads_as_no_daemon() {
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::NotFound] {
+            assert!(matches!(
+                route_error(&Error::from(kind)),
+                RouteOutcome::NoDaemon(_)
+            ));
+        }
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::InvalidData,
+        ] {
+            assert!(matches!(
+                route_error(&Error::from(kind)),
+                RouteOutcome::Io(_)
+            ));
+        }
     }
 }

@@ -877,3 +877,71 @@ async fn oversized_frame_is_rejected_and_server_survives() {
 
     srv.stop().await;
 }
+
+/// Requests that overlap, each larger than a socket buffer, so the hub is part-way through reading one
+/// reply when the next request arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_large_requests_keep_the_provider() {
+    struct Echoes;
+    impl tractor::provider::Capability for Echoes {
+        fn handle(&self, payload: serde_json::Value) -> serde_json::Value {
+            payload
+        }
+    }
+    async fn ask(path: &std::path::Path, text: &str) -> serde_json::Value {
+        let envelope = tractor::Envelope::request("overlap", json!({ "text": text }));
+        let mut frame = serde_json::to_value(&envelope).expect("envelope");
+        frame["op"] = json!("invoke");
+        let mut c = Conn::connect(path).await.expect("connect");
+        c.send(&frame).await.expect("send");
+        c.recv().await.expect("recv").expect("a reply")
+    }
+
+    let srv = Server::start("overlap").await;
+    let at = srv.path.clone();
+    let provider = tokio::spawn(async move {
+        tractor::provider::serve_provider(
+            &at,
+            "overlap",
+            "echo",
+            None,
+            Echoes,
+            tractor::ReconnectPolicy::default(),
+        )
+        .await
+    });
+    let mut registered = false;
+    for _ in 0..500 {
+        if ask(&srv.path, "ready?").await.get("err").is_none() {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(registered, "the provider registered");
+
+    let clients: Vec<_> = (0..8)
+        .map(|n| {
+            let path = srv.path.clone();
+            tokio::spawn(async move {
+                let text = n.to_string().repeat(200_000);
+                for _ in 0..20 {
+                    let reply = ask(&path, &text).await;
+                    assert_eq!(reply.get("err"), None, "client {n}");
+                    assert_eq!(reply["payload"]["text"].as_str(), Some(text.as_str()));
+                }
+            })
+        })
+        .collect();
+    let all = async {
+        for client in clients {
+            client.await.expect("client");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .expect("no request hangs");
+
+    provider.abort();
+    srv.stop().await;
+}

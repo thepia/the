@@ -48,6 +48,13 @@ for f in crates/*/Cargo.toml; do
   sed -i '' -E "/path = \"\.\.\// s/version = \"$old\"/version = \"$new\"/" "$f"
 done
 
+# A section for the new version; `just changelog` fails until it has entries.
+if ! grep -qx "## \[$new\]" CHANGELOG.md; then
+  awk -v head="## [$new]" '/^## / && !done { print head "\n"; done = 1 } { print }' CHANGELOG.md >CHANGELOG.md.tmp
+  mv CHANGELOG.md.tmp CHANGELOG.md
+fi
+
 echo "bumped workspace version $old -> $new"
+echo "describe the change in CHANGELOG.md"
 echo "remaining pins of the old version (should be none):"
 grep -rn "\"$old\"" Cargo.toml crates/*/Cargo.toml || echo "  none"

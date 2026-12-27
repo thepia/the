@@ -22,6 +22,8 @@ fn run(args: &[&str]) -> Output {
         .env("THEPIA_DAEMON_SOCKET", dir.join("absent.sock"))
         .env("THEPIA_NO_AUTOSTART", "1")
         .env("HOME", &dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ZDOTDIR")
         .output()
         .expect("run thepia")
 }

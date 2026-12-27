@@ -56,7 +56,9 @@ impl Run {
         cmd.args(args)
             .env("THEPIA_DAEMON_SOCKET", &self.socket)
             .env("THEPIA_CONFIG_FILE", &self.config)
-            .env("HOME", &self.home);
+            .env("HOME", &self.home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZDOTDIR");
         for (k, v) in extra {
             cmd.env(k, v);
         }

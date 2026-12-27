@@ -439,6 +439,7 @@ fn send_frame(frame: &Value) -> io::Result<Value> {
     use tractor::hub_socket_path;
 
     let mut s = UnixStream::connect(hub_socket_path())?;
+    tractor::buffers::widen(&s);
     s.set_read_timeout(Some(Duration::from_secs(15)))?;
     s.set_write_timeout(Some(Duration::from_secs(15)))?;
     let body = serde_json::to_vec(frame)?;

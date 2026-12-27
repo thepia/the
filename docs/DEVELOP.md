@@ -21,6 +21,7 @@ Run `just` (or `just --list`) for all tasks in [`justfile`](../justfile):
 | `just fmt` / `just fmt-check` | Format or verify formatting with `rustfmt` |
 | `just links` | Offline markdown link check via `lychee` |
 | `just gate` | Everything CI checks on Rust: `fmt-check` + `clippy` + `test` |
+| `just perf` | `thepiad` latency, and messages and MB per second routed through it (optimised build) |
 | `just nix-check` | Build the Nix package and run flake checks |
 | `just install-hooks` | Point `git config core.hooksPath` to `.githooks` |
 
@@ -133,6 +134,8 @@ new commands consistent with the existing ones.
   `[workspace.package]` version must be strictly higher than `main` once a version has been released
   (the first, untagged release is allowed). Enforced authoritatively in PR CI and, for fast local
   feedback, by the `.githooks/pre-push` hook. Bump at least a patch before merging.
+- **A changelog section for every version** ([CHANGELOG.md](../CHANGELOG.md)): it is what the release is
+  described with, so write it for users. `just changelog` checks it, locally and in CI.
 - **Release dry-run on every PR** ([release.yml](../.github/workflows/release.yml)): PRs run the whole
   release pipeline as a forced dry-run (cross-build all 4 targets, binary smoke tests, Nix build, and
   `npm publish --dry-run` for the launcher + every platform package), so a clean release is proven

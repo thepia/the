@@ -9,7 +9,7 @@ use clap::Args;
 #[derive(Args, Debug)]
 pub struct UseArgs {
     /// A use subject, optionally prefixed `+` to enable or `-` to disable (e.g. `+vscode`).
-    /// Omit to list the subjects and their state. A bare name (no prefix) enables.
+    /// Omit to set up what needs no attention and list the subjects. A bare name (no prefix) enables.
     #[arg(value_name = "SUBJECT", allow_hyphen_values = true)]
     pub subject: Option<String>,
 
@@ -24,7 +24,7 @@ pub struct UseArgs {
 /// What the parsed `SUBJECT` token asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    /// `the use` — list all subjects.
+    /// `the use` — set up what needs no attention, then list all subjects.
     List,
     /// `the use +X` / `the use X` — install and enable X.
     Enable(String),
@@ -53,6 +53,9 @@ impl Action {
 fn non_empty(s: &str) -> Result<String, String> {
     if s.is_empty() {
         Err("<empty>".to_string())
+    } else if s.starts_with('-') {
+        // An option this command does not have, taken as the subject; not a subject to disable.
+        Err(format!("-{s}"))
     } else {
         Ok(s.to_string())
     }
@@ -79,5 +82,6 @@ mod tests {
         );
         assert!(Action::parse(Some("+")).is_err());
         assert!(Action::parse(Some("")).is_err());
+        assert_eq!(Action::parse(Some("--force")), Err("--force".to_string()));
     }
 }

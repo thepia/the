@@ -33,11 +33,14 @@
 use std::collections::HashMap;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use serde_json::Value;
 
 use crate::{Envelope, PROMPT_CAP, Verb};
+
+/// Stream frames the router holds for a caller that is not reading yet, beyond the caller's own channel.
+const STREAM_BACKLOG: usize = 256;
 
 /// Why an [`RouterMsg::Invoke`] could not be answered. The success case is the provider's reply
 /// [`Envelope`]; these are the terminal errors a caller renders as a call-to-action (`VERB7`).
@@ -49,6 +52,8 @@ pub enum InvokeError {
     ProviderGone,
     /// The caller cancelled the in-flight request/stream (VERB3/`WIRE7`).
     Cancelled,
+    /// The stream caller fell too far behind and the router dropped the stream (it never blocks on one).
+    Overflow,
 }
 
 /// The outcome of routing one command to its provider: the reply envelope, or a terminal error.
@@ -69,7 +74,32 @@ pub enum StreamFrame {
 /// (request/reply, completed once), or a stream frame sink held open across items (`WIRE7`).
 enum Waiter {
     Unary(RpcReplyPort<InvokeResult>),
-    Stream(mpsc::Sender<StreamFrame>),
+    Stream(StreamSink),
+}
+
+/// The router's end of a stream: a bounded item backlog and the one terminal. A forwarder task moves both
+/// to the caller's channel, so a slow caller never blocks the router mailbox.
+struct StreamSink {
+    items: mpsc::Sender<StreamFrame>,
+    end: oneshot::Sender<InvokeResult>,
+}
+
+impl StreamSink {
+    fn forward_to(caller: mpsc::Sender<StreamFrame>) -> Self {
+        let (items, mut backlog) = mpsc::channel(STREAM_BACKLOG);
+        let (end, ended) = oneshot::channel();
+        tokio::spawn(async move {
+            while let Some(frame) = backlog.recv().await {
+                if caller.send(frame).await.is_err() {
+                    return; // the caller dropped the stream
+                }
+            }
+            if let Ok(result) = ended.await {
+                let _ = caller.send(StreamFrame::End(result)).await;
+            }
+        });
+        Self { items, end }
+    }
 }
 
 /// One parked caller in the correlation table: the command it is awaiting, its terminal [`Waiter`], and
@@ -84,13 +114,14 @@ struct Parked {
 
 /// Resolve a parked caller **terminally** (release the correlation): send a unary reply port its result,
 /// or a stream sink its one [`StreamFrame::End`].
-async fn resolve(waiter: Waiter, result: InvokeResult) {
+fn resolve(waiter: Waiter, result: InvokeResult) {
     match waiter {
         Waiter::Unary(port) => {
             let _ = port.send(result);
         }
-        Waiter::Stream(tx) => {
-            let _ = tx.send(StreamFrame::End(result)).await;
+        Waiter::Stream(sink) => {
+            // Dropping `items` lets the forwarder drain the backlog and then deliver this terminal.
+            let _ = sink.end.send(result);
         }
     }
 }
@@ -193,7 +224,7 @@ impl RouterState {
     fn reap_abandoned(&mut self) {
         self.pending.retain(|_, parked| match &parked.waiter {
             Waiter::Unary(port) => !port.is_closed(),
-            Waiter::Stream(tx) => !tx.is_closed(),
+            Waiter::Stream(sink) => !sink.items.is_closed(),
         });
     }
 }
@@ -251,7 +282,7 @@ impl Actor for Router {
                     .collect();
                 for corr in orphaned {
                     if let Some(parked) = state.pending.remove(&corr) {
-                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone));
                     }
                 }
             }
@@ -281,7 +312,7 @@ impl Actor for Router {
                 // provider's I/O task is gone: fail the parked caller now (SUP9/VERB7).
                 if outbound.send(env.with_corr(corr)).await.is_err() {
                     if let Some(parked) = state.pending.remove(&corr) {
-                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone));
                     }
                     state.by_command.remove(&command);
                 }
@@ -312,7 +343,7 @@ impl Actor for Router {
                 // Forward the envelope (its `cap` preserved, e.g. DOCTOR_CAP) stamped with the token.
                 if outbound.send(env.with_corr(corr)).await.is_err() {
                     if let Some(parked) = state.pending.remove(&corr) {
-                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone));
                     }
                     state.by_command.remove(&command);
                 }
@@ -344,7 +375,7 @@ impl Actor for Router {
                 );
                 if outbound.send(env.with_corr(corr)).await.is_err() {
                     if let Some(parked) = state.pending.remove(&corr) {
-                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone));
                     }
                     state.by_command.remove(&command);
                 }
@@ -365,12 +396,11 @@ impl Actor for Router {
 
             RouterMsg::InvokeStream { env, frames } => {
                 state.reap_abandoned();
+                let sink = StreamSink::forward_to(frames);
                 let command = env.cap.clone();
                 let Some(route) = state.by_command.get(&command) else {
                     // No provider: the one terminal End now, never a hang (VERB7/WIRE7).
-                    let _ = frames
-                        .send(StreamFrame::End(Err(InvokeError::NoProvider)))
-                        .await;
+                    resolve(Waiter::Stream(sink), Err(InvokeError::NoProvider));
                     return Ok(());
                 };
                 // Mint + park the correlation like a unary invoke, but as a Stream waiter: it stays open
@@ -382,14 +412,14 @@ impl Actor for Router {
                     corr,
                     Parked {
                         command: command.clone(),
-                        waiter: Waiter::Stream(frames),
+                        waiter: Waiter::Stream(sink),
                         prompts: None,
                     },
                 );
                 // Forward the Stream request (verb preserved) stamped with the token.
                 if outbound.send(env.with_corr(corr)).await.is_err() {
                     if let Some(parked) = state.pending.remove(&corr) {
-                        resolve(parked.waiter, Err(InvokeError::ProviderGone)).await;
+                        resolve(parked.waiter, Err(InvokeError::ProviderGone));
                     }
                     state.by_command.remove(&command);
                 }
@@ -409,7 +439,7 @@ impl Actor for Router {
                         .send(Envelope::cancel(corr, parked.command.as_str()))
                         .await;
                 }
-                resolve(parked.waiter, Err(InvokeError::Cancelled)).await;
+                resolve(parked.waiter, Err(InvokeError::Cancelled));
             }
 
             RouterMsg::Reply { env } => {
@@ -422,9 +452,19 @@ impl Actor for Router {
                 // so no borrow of `state` is held across the await. A prompt for an unknown corr, or a
                 // caller with no prompt sink, is discarded (VERB7).
                 if env.verb == Verb::Request && env.cap == PROMPT_CAP {
-                    let sink = state.pending.get(&corr).and_then(|p| p.prompts.clone());
-                    if let Some(tx) = sink {
-                        let _ = tx.send(env).await;
+                    let Some(parked) = state.pending.get(&corr) else {
+                        return Ok(());
+                    };
+                    let delivered = parked
+                        .prompts
+                        .as_ref()
+                        .is_some_and(|sink| sink.try_send(env).is_ok());
+                    // Nobody can answer: cancel the prompt so the provider is not left waiting for one.
+                    // The correlation stays open for the provider's terminal reply.
+                    if !delivered && let Some(route) = state.by_command.get(&parked.command) {
+                        let _ = route
+                            .outbound
+                            .try_send(Envelope::cancel(corr, parked.command.as_str()));
                     }
                     return Ok(());
                 }
@@ -433,22 +473,32 @@ impl Actor for Router {
                     // sender out so no borrow of `state` is held across the await. A Stream frame for a
                     // unary or unknown corr is discarded (VERB7).
                     Verb::Stream => {
-                        let tx = match state.pending.get(&corr) {
+                        let sent = match state.pending.get(&corr) {
                             Some(Parked {
-                                waiter: Waiter::Stream(tx),
+                                waiter: Waiter::Stream(sink),
                                 ..
-                            }) => Some(tx.clone()),
-                            _ => None,
+                            }) => sink.items.try_send(StreamFrame::Item(env)),
+                            _ => return Ok(()),
                         };
-                        if let Some(tx) = tx {
-                            let _ = tx.send(StreamFrame::Item(env)).await;
+                        // A full backlog (or a dropped caller) ends this one stream, never the router.
+                        if let Err(e) = sent
+                            && let Some(parked) = state.pending.remove(&corr)
+                        {
+                            if let Some(route) = state.by_command.get(&parked.command) {
+                                let _ = route
+                                    .outbound
+                                    .try_send(Envelope::cancel(corr, parked.command.as_str()));
+                            }
+                            if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                                resolve(parked.waiter, Err(InvokeError::Overflow));
+                            }
                         }
                     }
                     // The terminal (VERB6): complete and release the correlation. An unmatched terminal
                     // (the caller already timed out) is discarded (VERB7).
                     _ => {
                         if let Some(parked) = state.pending.remove(&corr) {
-                            resolve(parked.waiter, Ok(env)).await;
+                            resolve(parked.waiter, Ok(env));
                         }
                     }
                 }
@@ -504,6 +554,74 @@ mod tests {
         })
         .expect("register ack");
         rx
+    }
+
+    /// A prompt on an invoke that cannot answer one is cancelled back to the provider, and the same
+    /// correlation still completes.
+    #[tokio::test]
+    async fn a_prompt_with_no_sink_is_cancelled_to_the_provider() {
+        let router = spawn_router().await;
+        let mut provider = register(&router, "flash", "flash").await;
+        let router2 = router.clone();
+        let call = tokio::spawn(async move {
+            ractor::call!(router2, |reply| RouterMsg::Invoke {
+                env: Envelope::request("flash", json!({})),
+                reply,
+            })
+            .expect("call")
+        });
+        let corr = provider.recv().await.expect("request").corr.expect("corr");
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::prompt(corr, json!({ "ask": "sure?" })),
+            })
+            .expect("send prompt");
+        let told = provider.recv().await.expect("cancel");
+        assert_eq!((told.verb, told.corr), (Verb::Cancel, Some(corr)));
+        router
+            .send_message(RouterMsg::Reply {
+                env: Envelope::reply(corr, "flash", json!("declined")),
+            })
+            .expect("send reply");
+        let got = call.await.expect("join").expect("terminal reply");
+        assert_eq!(got.payload, json!("declined"));
+    }
+
+    /// A stream caller that stops reading loses its own stream; the router keeps routing.
+    #[tokio::test]
+    async fn a_stalled_stream_caller_does_not_stall_the_router() {
+        let router = spawn_router().await;
+        let mut provider = register(&router, "tail", "tail").await;
+        let (tx, mut frames) = mpsc::channel(1);
+        router
+            .send_message(RouterMsg::InvokeStream {
+                env: Envelope::request("tail", json!({})),
+                frames: tx,
+            })
+            .expect("send");
+        let corr = provider.recv().await.expect("request").corr.expect("corr");
+        for n in 0..STREAM_BACKLOG + 10 {
+            router
+                .send_message(RouterMsg::Reply {
+                    env: Envelope::stream_frame(corr, "tail", json!(n)),
+                })
+                .expect("send frame");
+        }
+        let told = tokio::time::timeout(std::time::Duration::from_secs(5), provider.recv())
+            .await
+            .expect("router still routing")
+            .expect("cancel");
+        assert_eq!(told.verb, Verb::Cancel);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(StreamFrame::End(end)) = frames.recv().await {
+                    break end;
+                }
+            }
+        })
+        .await
+        .expect("terminal delivered");
+        assert_eq!(end, Err(InvokeError::Overflow));
     }
 
     #[tokio::test]

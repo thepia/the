@@ -66,6 +66,10 @@ impl Run {
             .env("THEPIA_DAEMON_SOCKET", &self.socket)
             .env("THEPIA_CONFIG_FILE", &self.config)
             .env("HOME", &self.home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZDOTDIR")
+            // A bare `use` installs for the editors it finds; give it none.
+            .env("PATH", "/usr/bin:/bin")
             .output()
             .expect("run thepia")
     }

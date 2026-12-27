@@ -1,11 +1,11 @@
-//! `the use [+SUBJECT | -SUBJECT]` as a routable [`Target`]. A bare `use` lists the subjects and
-//! their state; `+SUBJECT` installs and enables a feature, `-SUBJECT` disables it. The result (the
+//! `the use [+SUBJECT | -SUBJECT]` as a routable [`Target`]. A bare `use` registers the app on the
+//! machine, repairs the enabled subjects and lists them all; `+SUBJECT` installs and enables a feature, `-SUBJECT` disables it. The result (the
 //! resulting state, as a table) goes to stdout; the operational notes (what was installed, PATH and
 //! editor next steps) go to stderr, per the channel-discipline rule.
 
 use std::io::{self, Write};
 
-use clap::{Args, Command, FromArgMatches};
+use clap::{Arg, ArgAction, Args, Command, FromArgMatches};
 use command::diag::{Diagnostic, Exit};
 use command::output::Format;
 use command::style::Term;
@@ -13,10 +13,109 @@ use command::table::{Cell, Column, Human, Report, Table, Tone};
 use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
 
 use crate::cli::{Action, UseArgs};
-use crate::{Subject, SubjectRegistry, UseEnv};
+use crate::{Subject, SubjectOutcome, SubjectRegistry, UseContext, UseEnv};
 
-/// The `use` command group as a routable [`Target`].
-pub struct Use;
+/// How the app is registered on the machine: [`crate::register::register`], or a host's extension of it.
+pub type Registration = fn(&UseEnv, &UseContext) -> SubjectOutcome;
+
+/// An option a host's subjects act on. It is in the grammar only when the host offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    Force,
+    Update,
+}
+
+impl Flag {
+    fn id(self) -> &'static str {
+        match self {
+            Flag::Force => "force",
+            Flag::Update => "update",
+        }
+    }
+    fn help(self) -> &'static str {
+        match self {
+            Flag::Force => "Set up again even when already complete",
+            Flag::Update => "Replace an existing install with the latest",
+        }
+    }
+}
+
+/// The `use` command group as a routable [`Target`]. [`Use::default`] is the public command; a host
+/// builds on it with its own subjects, setup step, options and aliases.
+pub struct Use {
+    program: &'static str,
+    subjects: fn() -> SubjectRegistry,
+    setup: fn(),
+    registration: Registration,
+    env: fn() -> UseEnv,
+    flags: &'static [Flag],
+    aliases: &'static [&'static str],
+}
+
+impl Default for Use {
+    fn default() -> Self {
+        Self {
+            program: "the",
+            subjects: SubjectRegistry::with_builtins,
+            // `use` is an auto-setup trigger (SPEC-0009 CAP10): base dir + hub (CFG6 autostart),
+            // idempotent and gated (THEPIA_NO_AUTOSTART / autostart=false leaves the hub down).
+            setup: || {
+                let _ = thepiad_client::ensure_setup();
+            },
+            registration: crate::register::register,
+            env: UseEnv::detect,
+            flags: &[],
+            aliases: &[],
+        }
+    }
+}
+
+impl Use {
+    /// The name the host's commands are suggested under.
+    #[must_use]
+    pub fn program(mut self, program: &'static str) -> Self {
+        self.program = program;
+        self
+    }
+    /// The subjects, built-ins included if the host wants them.
+    #[must_use]
+    pub fn subjects(mut self, subjects: fn() -> SubjectRegistry) -> Self {
+        self.subjects = subjects;
+        self
+    }
+    /// What runs before anything else, in place of the public setup.
+    #[must_use]
+    pub fn setup(mut self, setup: fn()) -> Self {
+        self.setup = setup;
+        self
+    }
+    /// What registers the app, in place of the public tasks. A host that registers more calls
+    /// [`crate::register::register`] and adds to its outcome.
+    #[must_use]
+    pub fn registration(mut self, registration: Registration) -> Self {
+        self.registration = registration;
+        self
+    }
+    /// The environment the command works in. A host with release tracks returns
+    /// `UseEnv::detect().with_track(..)`, and replaces [`setup`](Use::setup) too, since the public one
+    /// prepares the release's folders.
+    #[must_use]
+    pub fn env(mut self, env: fn() -> UseEnv) -> Self {
+        self.env = env;
+        self
+    }
+    #[must_use]
+    pub fn offering(mut self, flags: &'static [Flag]) -> Self {
+        self.flags = flags;
+        self
+    }
+    /// Other names for the command itself.
+    #[must_use]
+    pub fn aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+}
 
 const DESCRIPTORS: &[CommandDescriptor] = &[CommandDescriptor {
     path: "use",
@@ -35,10 +134,20 @@ impl Target for Use {
     }
 
     fn augment(&self, root: Command) -> Command {
-        root.subcommand(
-            UseArgs::augment_args(Command::new("use"))
-                .about("Install and enable Thepia features (use subjects), e.g. `+vscode`."),
-        )
+        let mut cmd = UseArgs::augment_args(Command::new("use"))
+            .about("Install and enable Thepia features (use subjects), e.g. `+vscode`.");
+        for alias in self.aliases {
+            cmd = cmd.alias(*alias);
+        }
+        for flag in self.flags {
+            cmd = cmd.arg(
+                Arg::new(flag.id())
+                    .long(flag.id())
+                    .action(ArgAction::SetTrue)
+                    .help(flag.help()),
+            );
+        }
+        root.subcommand(cmd)
     }
 
     fn execute(&self, inv: &Invocation, ctx: &Ctx) -> Result<Box<dyn Results>, Diagnostic> {
@@ -53,19 +162,14 @@ impl Target for Use {
         if let Some(path) = args.inspect {
             return inspect(&path);
         }
-        // `the use` is an auto-setup trigger (SPEC-0009 CAP10 onboarding): ensure the base dir + the hub
-        // (CFG6 autostart) before the run tier / catalog, so `the use ./chatd` brings thepiad up instead
-        // of dead-ending on "not running", and the bare list can show provider state. Idempotent and
-        // gated (THEPIA_NO_AUTOSTART / autostart=false leaves the hub down); the host build layers its
-        // richer onboarding on the same step.
-        let _ = thepiad_client::ensure_setup();
+        (self.setup)();
         // A path-shaped positional (`the use ./chatd`) is the "run" tier: sniff it, then ask the running
         // thepiad to spawn it as a supervised child (the-side run, vs the cli managed install; IMPL4).
         // A bare name stays a use-subject.
         if let Some(sub) = args.subject.as_deref()
             && looks_like_path(sub)
         {
-            return run_daemon(std::path::Path::new(sub));
+            return run_daemon(std::path::Path::new(sub), self.program);
         }
         let action = Action::parse(args.subject.as_deref()).map_err(|bad| {
             Diagnostic::error(
@@ -73,7 +177,10 @@ impl Target for Use {
                 format!("not a usable subject token: `{bad}`"),
             )
             .cause("a subject is a name, optionally prefixed `+` (enable) or `-` (disable)")
-            .help("e.g. `the use +vscode`; run `the use` to list subjects")
+            .help(format!(
+                "e.g. `{0} use +vscode`; run `{0} use` to list subjects",
+                self.program
+            ))
             .exit(Exit::Usage)
         })?;
 
@@ -90,8 +197,14 @@ impl Target for Use {
             tty: ctx.stderr().tty,
         };
 
-        let reg = SubjectRegistry::with_builtins();
-        let env = UseEnv::detect();
+        let set = |flag: Flag| self.flags.contains(&flag) && inv.matches.get_flag(flag.id());
+        let cx = UseContext {
+            attention: !matches!(action, Action::List),
+            force: set(Flag::Force),
+            update: set(Flag::Update),
+        };
+        let reg = (self.subjects)();
+        let env = (self.env)().with_program(self.program);
         // `the use` renders exactly ONE catalog table across kinds. The bare list view also folds in the
         // provider daemons thepiad has configured (live detection via the `daemons` op; empty when the
         // hub is down). thepiad the *hub* itself is not a catalog row — its health lives in `doctor`.
@@ -100,9 +213,10 @@ impl Target for Use {
         } else {
             Vec::new()
         };
-        let built = run_action(&reg, &env, action, &providers, h)?;
+        let built = run_action(&reg, &env, self.registration, action, cx, &providers)?;
         Ok(Box::new(UseResults {
             report: built.report,
+            details: built.details,
             notes: built.notes,
             exit: built.exit,
             h,
@@ -183,7 +297,10 @@ fn looks_like_path(s: &str) -> bool {
 /// running thepiad to spawn it as a supervised child (SUP3/SUP4) so it connects + registers. Ephemeral
 /// (lives with the hub); the persistent managed-service **install** is the `cli` tier (IMPL4). Refuses
 /// a binary that carries no thepia manifest (nothing to run).
-fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
+fn run_daemon(
+    path: &std::path::Path,
+    program: &'static str,
+) -> Result<Box<dyn Results>, Diagnostic> {
     let manifest = match tractor::sniff::read_manifest(path) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -192,7 +309,9 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
                 format!("{} is not a thepia daemon", path.display()),
             )
             .cause("the binary carries no embedded thepia manifest (CAP8)")
-            .help("inspect it first: `the use --inspect <path>`; only a thepia daemon can be run")
+            .help(format!(
+                "inspect it first: `{program} use --inspect <path>`; only a thepia daemon can be run"
+            ))
             .exit(Exit::Usage));
         }
         Err(e) => {
@@ -225,7 +344,9 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
             ) {
                 Diagnostic::error("use-run-no-daemon", "thepiad is not running")
                     .cause(format!("cannot reach the control socket: {e}"))
-                    .help("start it: `the doctor daemon start`, then retry")
+                    .help(format!(
+                        "start it: `{program} doctor daemon start`, then retry"
+                    ))
                     .exit(Exit::NotFound)
             } else {
                 Diagnostic::error("use-run-io", "could not ask thepiad to run the daemon")
@@ -244,6 +365,7 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
     }
     let pid = reply.get("pid").and_then(|p| p.as_u64()).unwrap_or(0);
     Ok(Box::new(RunResults {
+        program,
         name,
         path: abs,
         pid,
@@ -252,6 +374,7 @@ fn run_daemon(path: &std::path::Path) -> Result<Box<dyn Results>, Diagnostic> {
 
 /// The result of `the use <path>` (run): the provider now running as a thepiad child.
 struct RunResults {
+    program: &'static str,
     name: String,
     path: String,
     pid: u64,
@@ -267,8 +390,8 @@ impl Results for RunResults {
             ),
             _ => writeln!(
                 out,
-                "running `{}` from {} (pid {}); `the {}` is now available",
-                self.name, self.path, self.pid, self.name
+                "running `{}` from {} (pid {}); `{} {}` is now available",
+                self.name, self.path, self.pid, self.program, self.name
             ),
         }
     }
@@ -277,47 +400,98 @@ impl Results for RunResults {
 /// A built-but-unrendered `use` result.
 pub(crate) struct Built {
     report: Report,
+    details: Vec<(&'static str, serde_json::Value)>,
     notes: Vec<Diagnostic>,
     exit: u8,
 }
 
 /// Run a parsed [`Action`] against the subject registry and environment, producing the report (the
-/// resulting state as a table) and the stderr notes. Split out so the action -> result mapping is
-/// unit-testable against a temp environment, without the real `~/.thepia` or process detection.
+/// resulting state as a table), the subjects' details and the stderr notes. Split out so the action ->
+/// result mapping is unit-testable against a temp environment, without the real `~/.thepia`.
 pub(crate) fn run_action(
     reg: &SubjectRegistry,
     env: &UseEnv,
+    register: Registration,
     action: Action,
+    cx: UseContext,
     providers: &[(String, String)],
-    _h: Human,
 ) -> Result<Built, Diagnostic> {
-    match action {
-        Action::List => Ok(Built {
-            report: Report::new().table("subjects", catalog_table(reg, env, None, providers)),
-            notes: Vec::new(),
-            exit: 0,
-        }),
+    let program = env.program();
+    let mut details = Vec::new();
+    let mut notes = Vec::new();
+    let only = match action {
+        // Bare `use`: register the app, then repair what is enabled, without attention. It adds no
+        // feature. One subject failing is reported and does not stop the others.
+        Action::List => {
+            let registered = register(env, &cx);
+            details.extend(registered.details);
+            notes.extend(registered.notes);
+            let enabled = env.enabled_subjects();
+            for s in reg.iter() {
+                if !enabled.iter().any(|e| e == s.id()) || !s.applies(env) {
+                    continue;
+                }
+                match s.activate(env, &cx) {
+                    Ok(outcome) => {
+                        details.extend(outcome.details);
+                        notes.extend(outcome.notes);
+                    }
+                    Err(e) => notes.push(
+                        Diagnostic::warning(
+                            "use-incomplete",
+                            format!("`{}` is not set up", s.id()),
+                        )
+                        .cause(e.title.clone())
+                        .help(format!("run `{program} use +{}` to see why", s.id())),
+                    ),
+                }
+            }
+            None
+        }
         Action::Enable(id) => {
             let subject = lookup(reg, &id)?;
-            let outcome = subject.activate(env)?;
-            Ok(Built {
-                report: Report::new()
-                    .table("subjects", catalog_table(reg, env, Some(subject.id()), &[])),
-                notes: outcome.notes,
-                exit: 0,
-            })
+            let registered = register(env, &cx);
+            let outcome = subject.activate(env, &cx)?;
+            details.extend(registered.details);
+            details.extend(outcome.details);
+            notes.extend(registered.notes);
+            notes.extend(outcome.notes);
+            Some(subject.id())
         }
         Action::Disable(id) => {
             let subject = lookup(reg, &id)?;
+            if let Some(reason) = subject.refuses_disable() {
+                return Err(Diagnostic::error(
+                    "use-required",
+                    format!("`{}` cannot be disabled", subject.id()),
+                )
+                .cause(reason)
+                .exit(Exit::Usage));
+            }
             let outcome = subject.deactivate(env)?;
-            Ok(Built {
-                report: Report::new()
-                    .table("subjects", catalog_table(reg, env, Some(subject.id()), &[])),
-                notes: outcome.notes,
-                exit: 0,
-            })
+            details = outcome.details;
+            notes = outcome.notes;
+            Some(subject.id())
+        }
+    };
+    let disabled = env.disabled_subjects();
+    for s in reg.iter().filter(|s| only.is_none_or(|id| s.id() == id)) {
+        if !disabled.iter().any(|d| d == s.id())
+            && let Some(what) = s.pending(env)
+        {
+            notes.push(
+                Diagnostic::note("use-pending", format!("{}: {what}", s.id()))
+                    .help(format!("{program} use +{}", s.id())),
+            );
         }
     }
+    let providers = if only.is_none() { providers } else { &[] };
+    Ok(Built {
+        report: Report::new().table("subjects", catalog_table(reg, env, only, providers)),
+        details,
+        notes,
+        exit: 0,
+    })
 }
 
 /// Resolve a subject id, or a `NotFound` diagnostic that lists the valid ones.
@@ -427,6 +601,7 @@ fn yes_no(b: bool) -> Cell {
 /// The `use` command result: the state table (stdout) and the action notes (stderr).
 pub struct UseResults {
     report: Report,
+    details: Vec<(&'static str, serde_json::Value)>,
     notes: Vec<Diagnostic>,
     exit: u8,
     h: Human,
@@ -435,7 +610,27 @@ pub struct UseResults {
 
 impl Results for UseResults {
     fn render(&self, out: &mut dyn Write, form: Form) -> io::Result<()> {
-        out.write_all(self.report.render(form.format(), self.h).as_bytes())
+        let report = self.report.render(form.format(), self.h);
+        if self.details.is_empty() {
+            return out.write_all(report.as_bytes());
+        }
+        if matches!(form, Form::Json) {
+            let mut all: serde_json::Value = serde_json::from_str(&report)?;
+            for (key, value) in &self.details {
+                all[*key] = value.clone();
+            }
+            return writeln!(out, "{all}");
+        }
+        out.write_all(report.as_bytes())?;
+        writeln!(out)?;
+        for (key, value) in &self.details {
+            match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::String(s) => writeln!(out, "{key}: {s}")?,
+                other => writeln!(out, "{key}: {other}")?,
+            }
+        }
+        Ok(())
     }
 
     fn render_diagnostics(&self, err: &mut dyn Write, format: Format) -> io::Result<()> {
@@ -517,7 +712,7 @@ mod tests {
 
     #[test]
     fn descriptors_match_the_clap_tree() {
-        let root = Use.augment(Command::new("the"));
+        let root = Use::default().augment(Command::new("the"));
         let use_cmd = root
             .get_subcommands()
             .find(|c| c.get_name() == "use")
@@ -563,10 +758,19 @@ mod tests {
             ("chat".to_string(), "running".to_string()),
             ("weather".to_string(), "stopped".to_string()),
         ];
-        let built = run_action(&reg, &env, Action::List, &providers, plain_human()).unwrap();
+        let built = run_action(
+            &reg,
+            &env,
+            unregistered,
+            Action::List,
+            UseContext::default(),
+            &providers,
+        )
+        .unwrap();
         let mut buf = Vec::new();
         UseResults {
             report: built.report,
+            details: built.details,
             notes: built.notes,
             exit: built.exit,
             h: plain_human(),
@@ -631,9 +835,10 @@ mod tests {
         let built = run_action(
             &reg,
             &env,
+            unregistered,
             Action::Enable("vscode".to_string()),
+            asked(),
             &[],
-            plain_human(),
         )
         .unwrap();
         assert_eq!(built.exit, 0);
@@ -651,9 +856,10 @@ mod tests {
         let err = run_action(
             &reg,
             &env,
+            unregistered,
             Action::Enable("nope".to_string()),
+            asked(),
             &[],
-            plain_human(),
         )
         .err()
         .expect("unknown subject is an error");
@@ -661,5 +867,235 @@ mod tests {
         assert_eq!(err.exit, Exit::NotFound);
         assert!(err.help.unwrap().contains("vscode"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// No registration: these tests are about the subjects.
+    fn unregistered(_: &UseEnv, _: &UseContext) -> SubjectOutcome {
+        SubjectOutcome::new()
+    }
+
+    fn asked() -> UseContext {
+        UseContext {
+            attention: true,
+            ..UseContext::default()
+        }
+    }
+
+    /// Records how it was activated in `~/.thepia/probe.log`, as a host's subject would act on it.
+    struct Probe;
+    impl Subject for Probe {
+        fn id(&self) -> &'static str {
+            "identity"
+        }
+        fn kind(&self) -> &'static str {
+            "overlay"
+        }
+        fn summary(&self) -> &'static str {
+            "a host subject"
+        }
+        fn probe(&self, _: &UseEnv) -> crate::SubjectProbe {
+            crate::SubjectProbe::default()
+        }
+        fn activate(
+            &self,
+            env: &UseEnv,
+            cx: &UseContext,
+        ) -> Result<crate::SubjectOutcome, Diagnostic> {
+            std::fs::write(env.home().join("probe.log"), format!("{}", cx.attention)).unwrap();
+            Ok(crate::SubjectOutcome::new().detail("node_id", "abc"))
+        }
+        fn pending(&self, _: &UseEnv) -> Option<String> {
+            Some("needs Touch ID".to_string())
+        }
+        fn refuses_disable(&self) -> Option<&'static str> {
+            Some("there is no logout")
+        }
+        fn deactivate(&self, _: &UseEnv) -> Result<crate::SubjectOutcome, Diagnostic> {
+            unreachable!("refused before this")
+        }
+    }
+
+    /// Fails to activate.
+    struct Broken;
+    impl Subject for Broken {
+        fn id(&self) -> &'static str {
+            "broken"
+        }
+        fn kind(&self) -> &'static str {
+            "overlay"
+        }
+        fn summary(&self) -> &'static str {
+            "a subject that fails"
+        }
+        fn probe(&self, _: &UseEnv) -> crate::SubjectProbe {
+            crate::SubjectProbe::default()
+        }
+        fn activate(
+            &self,
+            _: &UseEnv,
+            _: &UseContext,
+        ) -> Result<crate::SubjectOutcome, Diagnostic> {
+            Err(Diagnostic::error("broke", "it broke"))
+        }
+        fn deactivate(&self, _: &UseEnv) -> Result<crate::SubjectOutcome, Diagnostic> {
+            Ok(crate::SubjectOutcome::new())
+        }
+    }
+
+    fn host() -> SubjectRegistry {
+        SubjectRegistry::new()
+            .register(Box::new(Broken))
+            .register(Box::new(Probe))
+    }
+
+    fn run(env: &UseEnv, action: Action, cx: UseContext) -> Result<Built, Diagnostic> {
+        run_action(
+            &host(),
+            &env.clone().with_program("thepia"),
+            unregistered,
+            action,
+            cx,
+            &[],
+        )
+    }
+
+    fn rendered(built: Built, form: Form) -> String {
+        let mut buf = Vec::new();
+        UseResults {
+            report: built.report,
+            details: built.details,
+            notes: built.notes,
+            exit: built.exit,
+            h: plain_human(),
+            err_term: Term {
+                color: false,
+                tty: false,
+            },
+        }
+        .render(&mut buf, form)
+        .unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn bare_use_repairs_what_is_enabled_past_a_failure_and_says_what_is_left() {
+        let home = temp_home("repair");
+        let env = UseEnv::at(&home);
+        env.set_enabled("broken", true).unwrap();
+        env.set_enabled("identity", true).unwrap();
+        let built = run(&env, Action::List, UseContext::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("probe.log")).unwrap(),
+            "false",
+            "the subject after the failing one ran, without attention"
+        );
+        let codes: Vec<&str> = built.notes.iter().map(|n| n.code).collect();
+        assert_eq!(codes, vec!["use-incomplete", "use-pending"]);
+        assert_eq!(built.notes[1].help.as_deref(), Some("thepia use +identity"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bare_use_adds_no_feature() {
+        let home = temp_home("adds-nothing");
+        let env = UseEnv::at(&home);
+        let built = run(&env, Action::List, UseContext::default()).unwrap();
+        assert!(!home.join("probe.log").exists(), "nothing was activated");
+        assert!(env.enabled_subjects().is_empty());
+        let codes: Vec<&str> = built.notes.iter().map(|n| n.code).collect();
+        assert_eq!(codes, vec!["use-pending"], "it says how to add one");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn registration_runs_for_a_bare_use_and_an_enable_but_not_a_disable() {
+        fn marked(_: &UseEnv, _: &UseContext) -> SubjectOutcome {
+            SubjectOutcome::new().detail("registered", true)
+        }
+        let home = temp_home("registers");
+        let env = UseEnv::at(&home);
+        let registered = |action| {
+            run_action(&host(), &env, marked, action, asked(), &[])
+                .map(|built| !built.details.is_empty() && built.details[0].0 == "registered")
+                .unwrap()
+        };
+        assert!(registered(Action::List));
+        assert!(registered(Action::Enable("identity".to_string())));
+        assert!(!registered(Action::Disable("broken".to_string())));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bare_use_leaves_a_disabled_subject_alone() {
+        let home = temp_home("disabled");
+        let env = UseEnv::at(&home);
+        env.set_enabled("identity", false).unwrap();
+        let built = run(&env, Action::List, UseContext::default()).unwrap();
+        assert!(!home.join("probe.log").exists());
+        assert!(
+            !built.notes.iter().any(|n| n.code == "use-pending"),
+            "nothing is asked of the user for what they turned off"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn details_reach_both_text_and_json() {
+        let home = temp_home("details");
+        let env = UseEnv::at(&home);
+        let enable = || Action::Enable("identity".to_string());
+        let text = rendered(run(&env, enable(), asked()).unwrap(), Form::Plain);
+        assert!(text.contains("node_id: abc"), "{text}");
+        let json = rendered(run(&env, enable(), asked()).unwrap(), Form::Json);
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["node_id"], "abc");
+        assert!(json["subjects"].is_array(), "{json}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_subject_can_refuse_to_be_disabled() {
+        let home = temp_home("refuse");
+        let env = UseEnv::at(&home);
+        let err = run(&env, Action::Disable("identity".to_string()), asked())
+            .err()
+            .expect("refused");
+        assert_eq!(err.code, "use-required");
+        assert_eq!(err.cause.as_deref(), Some("there is no logout"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn messages_name_the_host_program() {
+        // The test binary is a program that exists everywhere and is not a daemon. A build sandbox
+        // may have no `/bin/echo`.
+        let other = std::env::current_exe().unwrap();
+        let err = run_daemon(&other, "thepia").err().expect("not a daemon");
+        assert!(err.help.unwrap().contains("`thepia use --inspect"));
+    }
+
+    #[test]
+    fn a_host_offers_its_own_flags_and_aliases() {
+        let parse = |target: Use, line: &str| {
+            target
+                .augment(Command::new("the"))
+                .try_get_matches_from(line.split(' '))
+        };
+        let host = || {
+            Use::default()
+                .offering(&[Flag::Force, Flag::Update])
+                .aliases(&["login"])
+        };
+        let m = parse(host(), "the login +vscode --force").unwrap();
+        let (name, sub) = m.subcommand().unwrap();
+        assert_eq!(name, "use");
+        assert!(sub.get_flag("force") && !sub.get_flag("update"));
+        // The public command has none of them, so the word is left as a subject, which is refused.
+        let public = parse(Use::default(), "the use --force").unwrap();
+        let (_, sub) = public.subcommand().unwrap();
+        let subject = sub.get_one::<String>("subject").map(String::as_str);
+        assert!(Action::parse(subject).is_err());
+        assert!(parse(Use::default(), "the login").is_err());
     }
 }

@@ -41,6 +41,8 @@ pub enum RouteOutcome {
     Err(String),
     /// The hub itself is unreachable (no daemon); carries the cause for the diagnostic.
     NoDaemon(String),
+    /// The hub was reached but the exchange failed (timeout, oversized or malformed reply).
+    Io(String),
 }
 
 /// The host-provided **dial** to a daemon-provided command (the injected routing seam, SPEC-0009
@@ -85,7 +87,13 @@ pub fn parse_commands(reply: &Value) -> Vec<ProviderCommand> {
             let about = e.get("about").and_then(|v| v.as_str()).unwrap_or("");
             let grammar = e
                 .get("grammar")
-                .and_then(|g| serde_json::from_value::<CommandSpec>(g.clone()).ok());
+                .and_then(|g| serde_json::from_value::<CommandSpec>(g.clone()).ok())
+                // The registered name is the command's identity (collision checks, routing); a grammar
+                // cannot rename it.
+                .map(|mut spec| {
+                    spec.name = name.to_string();
+                    spec
+                });
             Some(ProviderCommand {
                 name: name.to_string(),
                 about: about.to_string(),
@@ -191,34 +199,38 @@ struct GrammarCommand {
 
 impl GrammarCommand {
     /// Walk the parsed matches alongside the grammar to the selected leaf, returning the leaf path and the
-    /// typed args collected from the leaf matches (globals declared on ancestors propagate to the leaf).
+    /// typed args. Each arg is read from the matches of the command that declares it; a `global` one is
+    /// read from the leaf, where clap propagates it.
     fn resolve_leaf(&self, matches: &ArgMatches) -> (Vec<String>, Map<String, Value>) {
         let mut path = Vec::new();
-        let mut declared: Vec<&crate::grammar::ArgSpec> = self.spec.args.iter().collect();
+        let mut levels = vec![(&self.spec, matches)];
         let mut node = &self.spec;
         let mut cur = matches;
         while let Some((name, sub)) = cur.subcommand() {
             path.push(name.to_string());
+            cur = sub;
             match node.subcommands.iter().find(|s| s.name == name) {
                 Some(child) => {
-                    declared.extend(child.args.iter());
                     node = child;
+                    levels.push((child, sub));
                 }
                 None => break,
             }
-            cur = sub;
         }
         let mut args = Map::new();
-        for a in declared {
-            match a.kind {
-                ArgKind::Str => {
-                    if let Some(v) = cur.get_one::<String>(&a.name) {
-                        args.insert(a.name.clone(), json!(v));
+        for (node, declared_in) in levels {
+            for a in &node.args {
+                let from = if a.global { cur } else { declared_in };
+                match a.kind {
+                    ArgKind::Str => {
+                        if let Some(v) = from.get_one::<String>(&a.name) {
+                            args.insert(a.name.clone(), json!(v));
+                        }
                     }
-                }
-                ArgKind::Flag => {
-                    if cur.get_flag(&a.name) {
-                        args.insert(a.name.clone(), json!(true));
+                    ArgKind::Flag => {
+                        if from.get_flag(&a.name) {
+                            args.insert(a.name.clone(), json!(true));
+                        }
                     }
                 }
             }
@@ -284,6 +296,9 @@ pub fn render_outcome(name: &str, outcome: RouteOutcome) -> Result<Box<dyn Resul
             "provider-error",
             format!("the hub reported: {msg}"),
         )),
+        RouteOutcome::Io(cause) => {
+            Err(Diagnostic::error("provider-io", "could not talk to thepiad").cause(cause))
+        }
         RouteOutcome::NoDaemon(cause) => {
             Err(Diagnostic::error("no-daemon", "thepiad is not running")
                 .cause(cause)
@@ -350,6 +365,49 @@ mod tests {
 
     fn down() -> Arc<dyn ProviderRoute> {
         Arc::new(DownRoute)
+    }
+
+    #[test]
+    fn a_grammar_cannot_rename_the_registered_command() {
+        let got = parse_commands(&json!({ "commands": [
+            { "command": "board", "grammar": { "name": "doctor" } }
+        ]}));
+        assert_eq!(got[0].grammar.as_ref().expect("grammar").name, "board");
+    }
+
+    /// A non-global arg on a parent command is read where it was declared, not from the leaf.
+    #[test]
+    fn a_parents_own_args_are_read_at_the_parent() {
+        let spec: CommandSpec = serde_json::from_value(json!({
+            "name": "hwd",
+            "args": [
+                { "name": "verbose", "kind": "flag", "long": "verbose" },
+                { "name": "profile", "kind": "str", "long": "profile" },
+                { "name": "board", "kind": "str", "long": "board", "global": true }
+            ],
+            "subcommands": [ { "name": "flash" } ]
+        }))
+        .expect("spec");
+        let matches = spec.to_clap().get_matches_from([
+            "hwd",
+            "--verbose",
+            "--profile",
+            "p1",
+            "flash",
+            "--board",
+            "b1",
+        ]);
+        let cmd = GrammarCommand {
+            name: "hwd",
+            spec,
+            route: down(),
+        };
+        let (path, args) = cmd.resolve_leaf(&matches);
+        assert_eq!(path, ["flash"]);
+        assert_eq!(
+            Value::Object(args),
+            json!({ "verbose": true, "profile": "p1", "board": "b1" })
+        );
     }
 
     #[test]

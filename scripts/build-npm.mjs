@@ -112,10 +112,8 @@ function buildPlatform(target, binaryPath, version, registry) {
   const readme = `# ${target.pkg}\n\nPrebuilt \`thepia\` CLI binary for ${target.os}/${target.cpu}. Installed automatically as an optional\ndependency of the [\`thepia\`](https://www.npmjs.com/package/thepia) package; do not depend on it directly.\n`;
   writeFileSync(join(outDir, "README.md"), readme);
   for (const license of ["LICENSE-MIT", "LICENSE-APACHE"]) {
-    const src = join(repoRoot, "docs", license);
-    if (existsSync(src)) {
-      copyFileSync(src, join(outDir, license));
-    }
+    // Throws if the file is missing: a package must not ship without its license.
+    copyFileSync(join(repoRoot, license), join(outDir, license));
   }
   console.error(`built ${target.pkg}@${version} from ${binaryPath}`);
   return outDir;
