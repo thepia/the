@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# Pre-push gate: fast local feedback that the version is bumped before a push leaves, matching the
-# authoritative PR CI check (ci.yml `version` job). Enable with `just install-hooks`.
+# Pre-push gate: the version is bumped and the changelog says what changed, matching the PR checks in CI. Enable with `just setup`.
 set -euo pipefail
 
 # GUI git clients start with a minimal PATH; make common tool locations reachable.
 export PATH="$HOME/.cargo/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# Only a branch being pushed has a version to check: not a tag, a deletion or the default branch.
+branches=0
+while read -r _local local_sha ref _remote; do
+  case "$ref" in refs/heads/main) continue ;; refs/heads/*) ;; *) continue ;; esac
+  [[ "$local_sha" =~ ^0+$ ]] || branches=1
+done
+[ "$branches" = 1 ] || exit 0
+
 root="$(git rev-parse --show-toplevel)"
 # Refresh the base ref so the comparison sees the real main (best-effort; offline is non-fatal).
 git fetch -q --no-tags origin main:refs/remotes/origin/main 2>/dev/null || true
 bash "$root/scripts/check-version-bump.sh" origin/main
+bash "$root/scripts/check-changelog.sh" origin/main

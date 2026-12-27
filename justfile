@@ -33,15 +33,41 @@ build-nocache *args="--workspace":
     echo "building WITHOUT sccache into target-nocache/ (shared sccache + target/ untouched)"
     cargo build {{args}}
 
-# Run `the` with arguments, e.g. `just run skills list`. The whole `thepia` package is built so the
-# sibling `thepia` binary `the` re-execs into (ensure_process_name) is current too. Built with the `dev`
-# feature so `--version` reports a `-dev` suffix (an ad-hoc local build, not a release).
+# `just the ...` is `the ...` from current source, run in your directory. `thepia` and `th` are the
+# same program.
+alias the := run
+alias thepia := run
+alias th := run
+
+# The whole `thepia` package is built so the sibling `thepia` binary `the` re-execs into
+# (ensure_process_name) is current too. The `dev` feature makes `--version` report a `-dev` suffix.
+# Build `the` and run it here, e.g. `just the skills list`.
+[no-cd]
+[positional-arguments]
 run *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    caller="$PWD"
+    cd "{{justfile_directory()}}"
     . scripts/sccache-env.sh
     cargo build --quiet -p thepia --features dev
-    exec target/debug/the {{args}}
+    root="$PWD"
+    cd "$caller"
+    exec "$root/target/debug/the" "$@"
+
+# Run a dev-channel `thepiad` in the foreground, on the dev track (`thepiad-dev.sock`).
+[no-cd]
+[positional-arguments]
+thepiad *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    caller="$PWD"
+    cd "{{justfile_directory()}}"
+    . scripts/sccache-env.sh
+    cargo build --quiet -p thepiad --features dev --bin thepiad
+    root="$PWD"
+    cd "$caller"
+    exec "$root/target/debug/thepiad" "$@"
 
 # Codebase KPIs (lines, types, tests, public surface, domain counts). Deterministic, via uv.
 stats:
@@ -72,14 +98,14 @@ test-unit:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo test --workspace --lib --bins
+    bash scripts/tested.sh run tests -- sh -c 'cargo test --workspace --all-targets --no-run --quiet && cargo test --workspace --lib --bins'
 
 # Full test suite (unit + integration).
 test:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo test --workspace
+    bash scripts/tested.sh run tests -- cargo test --workspace
 
 # End-to-end provider test (opt-in; `#[ignore]`d out of the default gate). Builds `chatd` WITH its
 # `daemon` feature so its embedded manifest is present, then runs the one `cli_provider` e2e that spawns
@@ -124,7 +150,7 @@ clippy:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo clippy --workspace --all-targets -- -D warnings
+    bash scripts/tested.sh run clippy -- cargo clippy --workspace --all-targets -- -D warnings
 
 # Format the code.
 fmt:
@@ -179,11 +205,16 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump changelog
+gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump test-hooks changelog
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:
     bash scripts/test-version-bump.sh
+
+# The hooks' own cases: the commit message check, and the fingerprint that skips what already passed.
+test-hooks:
+    bash scripts/test-commit-msg.sh
+    bash scripts/test-tested.sh
 
 # CHANGELOG.md has a section for this version, and the bump is large enough for it.
 changelog:
@@ -292,6 +323,10 @@ openssf mode="remote":
         [ -n "${GITHUB_AUTH_TOKEN}" ] || { echo "no token — set GITHUB_AUTH_TOKEN or run 'gh auth login' (the API-backed checks need one); or use 'just openssf local'" >&2; exit 1; }
         scorecard --repo=github.com/thepia/the --show-details
     fi
+
+# Everything a new clone needs: the pinned toolchain and the git hooks.
+setup: install-hooks
+    rustup toolchain install
 
 # Use the repo's git hooks (.githooks/).
 install-hooks:

@@ -26,7 +26,7 @@ pointing at the `cargo` / Nix install paths.
 
 ```sh
 cargo install --git https://github.com/Thepia/the thepia
-nix run github:Thepia/thepia -- --help
+nix run github:Thepia/the -- --help
 ```
 
 ## License

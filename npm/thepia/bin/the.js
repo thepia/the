@@ -54,7 +54,7 @@ function buildFromSourceMessage(target) {
     "",
     "Install the CLI another way:",
     "  cargo install --git https://github.com/Thepia/the thepia",
-    "  nix run github:Thepia/thepia -- --help",
+    "  nix run github:Thepia/the -- --help",
     "  # or build from source: https://github.com/Thepia/the",
   ].join("\n");
 }

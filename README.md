@@ -44,13 +44,13 @@ Run it in a terminal
 
 - `uvx thepia <subcommand>`
 - `npx thepia <subcommand>`
-- `nix run github:Thepia/thepia -- --help`
+- `nix run github:Thepia/the -- --help`
 
 Install it in a terminal
 
 - `npm install -g thepia@latest`
 - `uv tool install thepia`
-- `nix profile install github:Thepia/thepia`
+- `nix profile install github:Thepia/the`
 - `cargo install --git https://github.com/Thepia/the thepia`
 
 From a GitHub release tarball (no package manager): download the bundle for your OS/CPU from the
