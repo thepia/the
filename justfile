@@ -205,14 +205,15 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump test-fingerprint changelog
+gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump test-hooks changelog
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:
     bash scripts/test-version-bump.sh
 
-# The cases of the fingerprint that lets the pre-commit hook skip what already passed.
-test-fingerprint:
+# The hooks' own cases: the commit message check, and the fingerprint that skips what already passed.
+test-hooks:
+    bash scripts/test-commit-msg.sh
     bash scripts/test-tested.sh
 
 # CHANGELOG.md has a section for this version, and the bump is large enough for it.
@@ -322,6 +323,10 @@ openssf mode="remote":
         [ -n "${GITHUB_AUTH_TOKEN}" ] || { echo "no token — set GITHUB_AUTH_TOKEN or run 'gh auth login' (the API-backed checks need one); or use 'just openssf local'" >&2; exit 1; }
         scorecard --repo=github.com/thepia/the --show-details
     fi
+
+# Everything a new clone needs: the pinned toolchain and the git hooks.
+setup: install-hooks
+    rustup toolchain install
 
 # Use the repo's git hooks (.githooks/).
 install-hooks:

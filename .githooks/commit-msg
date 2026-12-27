@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# The subject is a Conventional Commit, and the message credits no co-author or tool.
+set -euo pipefail
+
+# What git will keep: no comments, nothing below the scissors line of `commit -v`.
+message="$(sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1")"
+subject="$(printf '%s\n' "$message" | sed -n '/[^[:space:]]/{p;q;}')"
+
+fail() {
+  echo "commit-msg: $*" >&2
+  exit 1
+}
+
+case "$subject" in
+  "Merge "* | "Revert "* | "fixup! "* | "squash! "* | "amend! "*) ;;
+  *)
+    types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+    printf '%s\n' "$subject" | grep -qE "^($types)(\([^)]*\))?!?: [^[:space:]]" ||
+      fail "not a Conventional Commit subject: '$subject' (e.g. 'fix: ...' or 'feat(scope): ...')"
+    ;;
+esac
+
+if printf '%s\n' "$message" | grep -qiE '^(co-authored-by:|(🤖 )?generated (with|by) )'; then
+  fail "remove the co-author or generated-with line"
+fi

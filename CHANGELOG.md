@@ -23,6 +23,7 @@ The Nix install commands point at the right repository.
 
 - `just the` and `just thepiad` run from source.
 - The pre-commit hook skips tests that already passed on the staged code.
+- The hooks scan for secrets, check doc links, commit messages, the version and the changelog.
 
 ## [0.8.0]
 
