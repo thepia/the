@@ -98,14 +98,14 @@ test-unit:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo test --workspace --lib --bins
+    bash scripts/tested.sh run tests -- sh -c 'cargo test --workspace --all-targets --no-run --quiet && cargo test --workspace --lib --bins'
 
 # Full test suite (unit + integration).
 test:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo test --workspace
+    bash scripts/tested.sh run tests -- cargo test --workspace
 
 # End-to-end provider test (opt-in; `#[ignore]`d out of the default gate). Builds `chatd` WITH its
 # `daemon` feature so its embedded manifest is present, then runs the one `cli_provider` e2e that spawns
@@ -150,7 +150,7 @@ clippy:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    cargo clippy --workspace --all-targets -- -D warnings
+    bash scripts/tested.sh run clippy -- cargo clippy --workspace --all-targets -- -D warnings
 
 # Format the code.
 fmt:
@@ -205,11 +205,15 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump changelog
+gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump test-fingerprint changelog
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:
     bash scripts/test-version-bump.sh
+
+# The cases of the fingerprint that lets the pre-commit hook skip what already passed.
+test-fingerprint:
+    bash scripts/test-tested.sh
 
 # CHANGELOG.md has a section for this version, and the bump is large enough for it.
 changelog:

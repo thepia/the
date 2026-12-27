@@ -148,6 +148,7 @@ jobs:
         run: git fetch --no-tags origin main:refs/remotes/origin/main || true
       - name: Test the version check
         run: bash scripts/test-version-bump.sh
+      - run: bash scripts/test-tested.sh
       - name: Version higher than main and not yet released
         run: bash scripts/check-version-bump.sh origin/main
       - name: Test the changelog check

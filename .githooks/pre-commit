@@ -16,6 +16,13 @@ export PATH="$HOME/.cargo/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/defau
 
 cargo fmt --all -- --check
 # Compile everything, including the integration test binaries, so a broken test file fails the commit.
-cargo test --workspace --all-targets --no-run --quiet
-# Run the unit tests (lib + bins); integration tests run in CI.
-cargo test --workspace --lib --bins --quiet
+# Skipped when the tests already passed on exactly what is staged (scripts/tested.sh).
+if bash scripts/tested.sh seen tests; then
+  echo "pre-commit: tests already passed on this code"
+else
+  before="$(bash scripts/tested.sh fingerprint)"
+  cargo test --workspace --all-targets --no-run --quiet
+  # Run the unit tests (lib + bins); integration tests run in CI.
+  cargo test --workspace --lib --bins --quiet
+  bash scripts/tested.sh record tests "$before"
+fi

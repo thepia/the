@@ -19,6 +19,11 @@ The Nix install commands point at the right repository.
 - `nix run` and `nix profile install`, as shown in the READMEs and by the npm wrapper, used
   `github:Thepia/thepia`, which does not exist. They now use `github:Thepia/the`.
 
+### Internal
+
+- `just the` and `just thepiad` run from source.
+- The pre-commit hook skips tests that already passed on the staged code.
+
 ## [0.8.0]
 
 `the use` now registers Thepia on your machine, providers can declare their own typed commands, and the
