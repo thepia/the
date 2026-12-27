@@ -10,6 +10,15 @@ release). `Added`, `Changed` and `Removed` need at least a minor bump. `just cha
 
 Releases up to 0.6.0 are described on [GitHub](https://github.com/thepia/the/releases).
 
+## [0.8.1]
+
+The Nix install commands point at the right repository.
+
+### Fixed
+
+- `nix run` and `nix profile install`, as shown in the READMEs and by the npm wrapper, used
+  `github:Thepia/thepia`, which does not exist. They now use `github:Thepia/the`.
+
 ## [0.8.0]
 
 `the use` now registers Thepia on your machine, providers can declare their own typed commands, and the
