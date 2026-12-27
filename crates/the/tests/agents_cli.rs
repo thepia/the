@@ -108,6 +108,30 @@ fn induct_dry_run_changes_nothing_then_apply_moves_and_links() {
 }
 
 #[test]
+fn bare_agents_shows_a_known_assistants_install_state_table() {
+    let sb = Sandbox::new();
+    // The sandbox home has ~/.claude (installed) but no ~/.goose.
+    let o = sb.run(&["agents"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let text = out(&o);
+    assert!(
+        text.contains("INSTALLED"),
+        "second table header present: {text}"
+    );
+    // claude's config dir exists -> installed; goose's does not.
+    let claude = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("claude"))
+        .unwrap_or("");
+    assert!(claude.contains("yes"), "claude installed: {claude:?}");
+    let goose = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("goose"))
+        .unwrap_or("");
+    assert!(goose.contains("no"), "goose not installed: {goose:?}");
+}
+
+#[test]
 fn audit_reports_claude_unavailable_and_exits_clean() {
     let sb = Sandbox::new();
     // The audit always runs; Claude has no list command, so it is reported unavailable regardless of

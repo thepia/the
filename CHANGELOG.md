@@ -29,6 +29,8 @@ stray content back in, grant assistants access to it, and check what they actual
   reported as unavailable (use `the agents lint` for the map-derived view).
 - `the use claude` and `the use gemini` grant the assistant read access to the shared source repo, so the
   skills and agents linked from it are readable; `the use -claude` / `-gemini` revoke it.
+- `the agents` now prints a second table of the known assistants and their install state (config dir
+  present, how many definitions were found, and whether its loaded set can be audited).
 
 ### Internal
 
