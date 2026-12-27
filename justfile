@@ -151,6 +151,10 @@ crate-boundaries:
 codeowners:
     ./scripts/check-codeowners.sh
 
+# The license files are at the repository root.
+licenses:
+    ./scripts/check-licenses.sh
+
 # Unused dependencies (catches a dep left dead after moving code between crates). Install once with
 # `cargo install cargo-machete --locked`. False positives (macro-only deps) go in a crate's
 # `[package.metadata.cargo-machete] ignored = [...]`.
@@ -175,7 +179,7 @@ bump level:
 
 # Everything CI checks on Rust: fmt-check + clippy + the static checks (channel discipline, crate
 # boundaries, unused deps, feature-gated test coverage) + full tests + the runtime-feature tests.
-gate: fmt-check clippy command-channels crate-boundaries codeowners unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump changelog
+gate: fmt-check clippy command-channels crate-boundaries codeowners licenses unused-deps feature-test-coverage test test-runtime test-sniff test-cli-transitional test-vscode test-version-bump changelog
 
 # The version check's own cases: released, lower, and unreachable origin.
 test-version-bump:

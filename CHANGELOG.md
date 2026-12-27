@@ -41,6 +41,7 @@ daemon restarts more reliably.
 ### Internal
 
 - Release descriptions come from this file, and a check requires a section for each version.
+- The license files are at the repository root, where GitHub and scanners find them.
 
 ## [0.7.0]
 
