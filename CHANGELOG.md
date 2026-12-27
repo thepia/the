@@ -10,6 +10,32 @@ release). `Added`, `Changed` and `Removed` need at least a minor bump. `just cha
 
 Releases up to 0.6.0 are described on [GitHub](https://github.com/thepia/the/releases).
 
+## [0.9.0]
+
+Sync skills and agents with a shared source repo (`~/.agents`): see what each assistant shares, pull
+stray content back in, grant assistants access to it, and check what they actually load.
+
+### Added
+
+- `the skills` shows, per skill, whether it is `managed` (shared from the source repo), `local`, or
+  `foreign` (linked from elsewhere); `the skills show` reports it per location. With no source repo
+  configured, the output is unchanged.
+- `the agents lint` reports stranded (assistant-only) and foreign agent definitions when a source repo is
+  configured, each with the command that resolves it.
+- `the agents induct <name>` promotes a stranded definition into the source repo and links it back
+  (dry-run by default; `--apply` to perform it).
+- `the agents audit` cross-checks what an assistant actually loads, via its own CLI, against the source
+  and reports the difference. Gemini is supported; Claude Code exposes no such list today, so it is
+  reported as unavailable (use `the agents lint` for the map-derived view).
+- `the use claude` and `the use gemini` grant the assistant read access to the shared source repo, so the
+  skills and agents linked from it are readable; `the use -claude` / `-gemini` revoke it.
+
+### Internal
+
+- The source-repo model (resolution, managed/local/foreign classification, induction) lives in the
+  `the-skills` `sync` module, shared by `the-agents` and `the-use`. The source defaults to `~/.agents`,
+  overridable by `$THEPIA_AGENTS_SOURCE` or the `agents.source` user-config key.
+
 ## [0.8.1]
 
 The Nix install commands point at the right repository.
