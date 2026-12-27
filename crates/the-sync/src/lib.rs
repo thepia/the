@@ -21,9 +21,11 @@
 //! is unit-testable without touching a real home directory or a live assistant.
 
 mod fs;
+mod induct;
 mod source;
 mod state;
 
 pub use fs::first_link;
+pub use induct::{PromoteError, promote};
 pub use source::Source;
 pub use state::LinkState;
