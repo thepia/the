@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use the_skills::sync::{LinkState, Source};
+use crate::sync::{LinkState, Source};
 
 /// One item an assistant reports that it loads (a skill, with where it resolves from).
 #[derive(Debug, Clone, PartialEq, Eq)]

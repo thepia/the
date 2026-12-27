@@ -42,10 +42,6 @@ pub enum AgentsCmd {
     },
     /// List the lint rules `the agents lint` can emit: code, severity, gate, and what each checks.
     Rules,
-    /// Cross-check what each installed assistant actually loads (via its own CLI) against the configured
-    /// source, and surface the differences. Assistants whose CLI exposes no list are reported as
-    /// unavailable (use `lint` for the map-derived view).
-    Audit,
     /// Promote a stranded (assistant-only) definition into the shared source repo and symlink it back,
     /// so it becomes shared and version-controlled. Dry-run by default; pass `--apply` to perform it.
     Induct {

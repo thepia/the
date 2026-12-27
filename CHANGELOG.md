@@ -24,9 +24,10 @@ stray content back in, grant assistants access to it, and check what they actual
   configured, each with the command that resolves it.
 - `the agents induct <name>` promotes a stranded definition into the source repo and links it back
   (dry-run by default; `--apply` to perform it).
-- `the agents audit` cross-checks what an assistant actually loads, via its own CLI, against the source
-  and reports the difference. Gemini is supported; Claude Code exposes no such list today, so it is
-  reported as unavailable (use `the agents lint` for the map-derived view).
+- `the skills audit` cross-checks what an assistant actually loads, via its own CLI, against the source
+  and reports the difference. Gemini is supported (`gemini skills list`); Claude Code exposes no skills
+  list today, so it is reported as unavailable. (Agent definitions are not CLI-auditable on any
+  assistant, so the audit is skills-only.)
 - `the use claude` and `the use gemini` grant the assistant read access to the shared source repo, so the
   skills and agents linked from it are readable; `the use -claude` / `-gemini` revoke it.
 - `the agents` now prints a second table of the known assistants and their install state (config dir

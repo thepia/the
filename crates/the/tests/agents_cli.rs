@@ -131,20 +131,6 @@ fn bare_agents_shows_a_known_assistants_install_state_table() {
     assert!(goose.contains("no"), "goose not installed: {goose:?}");
 }
 
-#[test]
-fn audit_reports_claude_unavailable_and_exits_clean() {
-    let sb = Sandbox::new();
-    // The audit always runs; Claude has no list command, so it is reported unavailable regardless of
-    // which assistant CLIs happen to be installed on the test machine. Exit is clean (a report, AUD3).
-    let o = sb.run(&["agents", "audit"]);
-    assert!(o.status.success(), "{}", out(&o));
-    assert!(
-        out(&o).contains("claude") && out(&o).contains("no list of loaded"),
-        "claude reported unavailable: {}",
-        out(&o)
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn induct_refuses_to_clobber_an_existing_source_item() {

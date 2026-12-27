@@ -15,7 +15,7 @@ use crate::locate::{Env, SearchRoot, plan, plan_for};
 use crate::parse::{Problem, ProblemKind};
 use crate::resolve::{Catalog, RootInfo, Skill, Status, build, build_for};
 use crate::sync::{LinkState, Source};
-use crate::{Agent, Scope, bundled_files};
+use crate::{Agent, Scope, audit, bundled_files};
 use command::diag::{Diagnostic, Exit, Level, summarize};
 use command::output::Format;
 use command::style::{self, Term};
@@ -86,6 +86,12 @@ const DESCRIPTORS: &[CommandDescriptor] = &[
         group: "skills",
         tier: Tier::Core,
         summary: "lint skills for loadability, spec, links, security",
+    },
+    CommandDescriptor {
+        path: "skills audit",
+        group: "skills",
+        tier: Tier::Aux,
+        summary: "cross-check what each assistant loads against the source",
     },
     CommandDescriptor {
         path: "skills rules",
@@ -168,6 +174,7 @@ fn build_skills(args: SkillsArgs, format: Format, h: Human) -> Result<Built, Dia
             let search = with_positional(&args.search, path);
             build_dirs(&search)
         }
+        Some(SkillsCmd::Audit) => build_audit(),
         Some(SkillsCmd::Rules) => build_rules(),
         Some(SkillsCmd::Lint {
             target,
@@ -969,6 +976,147 @@ fn build_rules() -> Result<Built, Diagnostic> {
         mode: DiagMode::Stream,
         exit: 0,
     })
+}
+
+/// `the skills audit` (SPEC-0012 AUD2): for each assistant whose CLI lists the skills it loads, invoke
+/// it, parse, and classify each reported skill against the configured source; report the inverse (source
+/// skills the assistant did not report) as a note. An assistant with no list command is reported
+/// unavailable, never faked. It reads the assistant's CLI; it never mutates (AUD3). (Agent definitions
+/// are not CLI-auditable on any assistant, so the audit is skills-only.)
+fn build_audit() -> Result<Built, Diagnostic> {
+    let source = Source::resolve(None);
+    let mut notices = Vec::new();
+    if source.is_none() {
+        notices.push(
+            Diagnostic::warning("audit-no-source", "no source repo is configured")
+                .help("configure one with `the use agents-repo`, or set `agents.source`; the audit still lists what each assistant loads, but cannot classify it against a source"),
+        );
+    }
+
+    let mut table = Table::new(vec![
+        Column::new("assistant", "ASSISTANT"),
+        Column::new("name", "NAME"),
+        Column::new("enabled", "ENABLED"),
+        Column::new("state", "STATE"),
+        Column::new("location", "LOCATION"),
+    ]);
+
+    for a in audit::AUDITORS {
+        let Some(cmd) = a.list_cmd else {
+            notices.push(Diagnostic::note(
+                "audit-unavailable",
+                format!(
+                    "{}: its CLI exposes no list of loaded skills; use `the skills lint` for the map-derived view",
+                    a.assistant_id
+                ),
+            ));
+            continue;
+        };
+        let output = std::process::Command::new(cmd[0]).args(&cmd[1..]).output();
+        let stdout = match output {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => {
+                notices.push(
+                    Diagnostic::warning(
+                        "audit-command-failed",
+                        format!("{}: `{}` failed", a.assistant_id, cmd.join(" ")),
+                    )
+                    .cause(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                );
+                continue;
+            }
+            Err(_) => {
+                notices.push(Diagnostic::note(
+                    "audit-skip",
+                    format!(
+                        "{}: `{}` not found; assistant not installed here",
+                        a.assistant_id, cmd[0]
+                    ),
+                ));
+                continue;
+            }
+        };
+
+        let audited = audit::cross_check((a.parse)(&stdout), source.as_ref());
+        let managed = audited
+            .iter()
+            .filter(|x| x.state == LinkState::Managed)
+            .count();
+        let foreign = audited
+            .iter()
+            .filter(|x| x.state == LinkState::Foreign)
+            .count();
+        let reported: std::collections::HashSet<&str> =
+            audited.iter().map(|x| x.item.name.as_str()).collect();
+        for x in &audited {
+            table.push(vec![
+                a.assistant_id.into(),
+                x.item.name.clone().into(),
+                Cell::Bool(x.item.enabled),
+                x.state.label().into(),
+                x.item.location.display().to_string().into(),
+            ]);
+        }
+        notices.push(Diagnostic::note(
+            "audit-summary",
+            format!(
+                "{}: {} loaded ({} from source, {} foreign)",
+                a.assistant_id,
+                audited.len(),
+                managed,
+                foreign
+            ),
+        ));
+        if let Some(src) = &source {
+            let missing = source_skills_not_reported(src, &reported);
+            if !missing.is_empty() {
+                notices.push(
+                    Diagnostic::note(
+                        "audit-not-loaded",
+                        format!(
+                            "{}: {} source skill(s) not reported by it: {}",
+                            a.assistant_id,
+                            missing.len(),
+                            missing.join(", ")
+                        ),
+                    )
+                    .help(format!(
+                        "it may not be reading the source; check `the use {}` granted access",
+                        a.assistant_id
+                    )),
+                );
+            }
+        }
+    }
+
+    Ok(Built {
+        report: Report::new().table("audit", table),
+        notices,
+        findings: Vec::new(),
+        mode: DiagMode::Stream,
+        exit: 0,
+    })
+}
+
+/// Source skill directory names (`<source>/skills/*`) not present in `reported`, sorted. Surfaces the
+/// inverse of the audit: skills the source projects but the assistant did not report loading.
+fn source_skills_not_reported(
+    src: &Source,
+    reported: &std::collections::HashSet<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(src.root().join("skills")) {
+        for e in entries.flatten() {
+            if e.path().is_dir()
+                && let Some(name) = e.file_name().to_str()
+                && !reported.contains(name)
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// One row per [`crate::rules::RULES`] entry. The JSON form is the machine-readable surface a
