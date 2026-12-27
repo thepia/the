@@ -2,7 +2,7 @@
 //! source's read access in the real assistant settings files, run against a throwaway HOME.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,7 +28,7 @@ fn sandbox() -> PathBuf {
     fs::canonicalize(&home).unwrap()
 }
 
-fn run(home: &PathBuf, args: &[&str]) -> Output {
+fn run(home: &Path, args: &[&str]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_the"));
     c.args(args)
         .env("HOME", home)
@@ -45,7 +45,7 @@ fn run(home: &PathBuf, args: &[&str]) -> Output {
     c.output().unwrap()
 }
 
-fn json(home: &PathBuf, rel: &str) -> serde_json::Value {
+fn json(home: &Path, rel: &str) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(home.join(rel)).unwrap()).unwrap()
 }
 
