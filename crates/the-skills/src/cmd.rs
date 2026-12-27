@@ -19,6 +19,7 @@ use command::diag::{Diagnostic, Exit, Level, summarize};
 use command::output::Format;
 use command::style::{self, Term};
 use command::table::{Block, Cell, Column, Human, Record, Report, Table, Tone};
+use the_sync::{LinkState, Source};
 
 const DESCRIPTION_WIDTH: usize = 72;
 
@@ -585,7 +586,16 @@ fn build_list(
     if skills.is_empty() {
         findings.push(no_skills_note(&cat));
     }
-    let report = present_list(&skills, &cat.agents, &cat.roots, form, h, beta);
+    let source = Source::resolve(None);
+    let report = present_list(
+        &skills,
+        &cat.agents,
+        &cat.roots,
+        source.as_ref(),
+        form,
+        h,
+        beta,
+    );
     Ok(Built {
         report,
         notices,
@@ -600,20 +610,21 @@ fn present_list(
     skills: &[&Skill],
     agents: &[Agent],
     roots: &[RootInfo],
+    source: Option<&Source>,
     form: ListForm,
     h: Human,
     beta: bool,
 ) -> Report {
     match form {
-        ListForm::Tabular => present_tabular(skills, roots),
-        ListForm::Prose => present_prose_single(skills, agents, roots, h, beta),
-        ListForm::ByScope => present_prose_by_scope(skills, roots, h, beta),
+        ListForm::Tabular => present_tabular(skills, roots, source),
+        ListForm::Prose => present_prose_single(skills, agents, roots, source, h, beta),
+        ListForm::ByScope => present_prose_by_scope(skills, roots, source, h, beta),
     }
 }
 
-fn present_tabular(skills: &[&Skill], roots: &[RootInfo]) -> Report {
+fn present_tabular(skills: &[&Skill], roots: &[RootInfo], source: Option<&Source>) -> Report {
     Report::new()
-        .table("skills", skills_table(skills))
+        .table("skills", skills_table(skills, source))
         .json_only("searched", Block::Table(roots_table(roots)))
 }
 
@@ -808,6 +819,7 @@ fn present_prose_single(
     skills: &[&Skill],
     agents: &[Agent],
     roots: &[RootInfo],
+    source: Option<&Source>,
     h: Human,
     beta: bool,
 ) -> Report {
@@ -824,11 +836,17 @@ fn present_prose_single(
         report = report.human_only("issues", Block::Text(summary));
     }
     report
-        .json_only("skills", Block::Table(skills_table(skills)))
+        .json_only("skills", Block::Table(skills_table(skills, source)))
         .json_only("searched", Block::Table(roots_table(roots)))
 }
 
-fn present_prose_by_scope(skills: &[&Skill], roots: &[RootInfo], h: Human, beta: bool) -> Report {
+fn present_prose_by_scope(
+    skills: &[&Skill],
+    roots: &[RootInfo],
+    source: Option<&Source>,
+    h: Human,
+    beta: bool,
+) -> Report {
     let mut report = Report::new();
     for scope in [Scope::Project, Scope::User, Scope::System, Scope::Dir] {
         let group: Vec<&Skill> = skills
@@ -848,32 +866,49 @@ fn present_prose_by_scope(skills: &[&Skill], roots: &[RootInfo], h: Human, beta:
         report = report.human_only("issues", Block::Text(summary));
     }
     report
-        .json_only("skills", Block::Table(skills_table(skills)))
+        .json_only("skills", Block::Table(skills_table(skills, source)))
         .json_only("searched", Block::Table(roots_table(roots)))
 }
 
-fn skills_table(skills: &[&Skill]) -> Table {
+/// The per-skill table. When a source repo is configured (SPEC-0012 CFG6), the link column reports the
+/// managed / local / foreign state (AUD1) under a `SHARED` header, and JSON carries a `state` field; with
+/// no source it falls back to the plain `LINKED` yes/no (so an unconfigured machine sees unchanged output,
+/// and a consumer can tell "foreign" from "linked, source unknown").
+fn skills_table(skills: &[&Skill], source: Option<&Source>) -> Table {
+    let link_header = if source.is_some() { "SHARED" } else { "LINKED" };
     let mut t = Table::new(vec![
         Column::new("name", "NAME"),
         Column::new("scope", "SCOPE"),
         Column::new("agents", "AGENTS"),
-        Column::new("linked", "LINKED"),
+        Column::new("linked", link_header),
         Column::new("description", "DESCRIPTION").max_width(DESCRIPTION_WIDTH),
         Column::json_only("path"),
         Column::json_only("dir"),
+        Column::json_only("state"),
         Column::json_only("status"),
         Column::json_only("locations"),
         Column::json_only("lint"),
     ]);
     for s in skills {
+        let link_cell = if source.is_some() {
+            Cell::from(s.link_state(source).label())
+        } else {
+            Cell::Bool(s.linked())
+        };
+        // JSON always exposes the classification when a source is configured; `null` otherwise.
+        let state_json = match source {
+            Some(_) => json!(s.link_state(source).label()),
+            None => Value::Null,
+        };
         t.push(vec![
             s.name.clone().into(),
             s.scope.as_str().into(),
             agent_list(&s.loaded_by()).into(),
-            Cell::Bool(s.linked()),
+            link_cell,
             Cell::opt(s.description()),
             s.path.clone().into(),
             s.dir().to_path_buf().into(),
+            Cell::Json(state_json),
             Cell::Json(status_json(s)),
             Cell::Json(locations_json(s)),
             Cell::Json(json!(s.lint)),
@@ -1028,8 +1063,9 @@ fn build_show(name: &str, search: &SearchArgs) -> Result<Built, Diagnostic> {
     };
 
     let findings = collect_diagnostics(&[skill]);
+    let source = Source::resolve(None);
     Ok(Built {
-        report: show_report(skill),
+        report: show_report(skill, source.as_ref()),
         notices,
         findings,
         mode: DiagMode::Stream,
@@ -1060,7 +1096,7 @@ fn not_found(name: &str, skills: &[&Skill]) -> Diagnostic {
     }
 }
 
-fn show_report(s: &Skill) -> Report {
+fn show_report(s: &Skill, source: Option<&Source>) -> Report {
     let mut rec = Record::new()
         .field("name", s.name.clone())
         .field("description", Cell::opt(s.description().map(str::trim)))
@@ -1068,6 +1104,10 @@ fn show_report(s: &Skill) -> Report {
         .field("path", s.path.clone());
     if s.path != s.canonical {
         rec = rec.field("resolved", s.canonical.clone());
+    }
+    // When a source repo is configured, state the managed/local/foreign standing (SPEC-0012 AUD1).
+    if source.is_some() {
+        rec = rec.field("shared", s.link_state(source).label());
     }
     for (k, v) in &s.parsed.frontmatter {
         if k != "name" && k != "description" {
@@ -1130,25 +1170,44 @@ fn show_report(s: &Skill) -> Report {
         ]);
     }
 
-    let mut locations = Table::new(vec![
+    // With a source configured, each location (and so each assistant that reaches the skill there)
+    // carries its own managed/local/foreign standing (SPEC-0012 AUD1): a link into the source is
+    // managed, a link elsewhere is foreign, a real copy is local.
+    let mut columns = vec![
         Column::new("path", "LOCATION"),
         Column::new("agents", "AGENTS"),
         Column::new("links_to", "LINKS TO"),
-        Column::json_only("scope"),
-        Column::json_only("link"),
-    ]);
+    ];
+    if source.is_some() {
+        columns.push(Column::new("state", "STATE"));
+    }
+    columns.push(Column::json_only("scope"));
+    columns.push(Column::json_only("link"));
+    let mut locations = Table::new(columns);
     for (l, by) in s.paths() {
-        locations.push(vec![
+        let mut row = vec![
             l.path.clone().into(),
             agent_list(&by).into(),
             l.link
                 .as_ref()
                 .map_or(Cell::Empty, |k| k.target.clone().into()),
-            l.scope.as_str().into(),
+        ];
+        if source.is_some() {
+            // A location's canonical path is its link target when linked, else the path as reached.
+            let canonical = l
+                .link
+                .as_ref()
+                .map_or(l.path.as_path(), |k| k.target.as_path());
+            let state = LinkState::classify(canonical, l.link.is_some(), source);
+            row.push(state.label().into());
+        }
+        row.push(l.scope.as_str().into());
+        row.push(
             l.link
                 .as_ref()
                 .map_or(Cell::Empty, |k| Cell::Json(json!(k))),
-        ]);
+        );
+        locations.push(row);
     }
 
     Report::new()

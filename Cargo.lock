@@ -941,6 +941,7 @@ dependencies = [
  "serde",
  "serde_json",
  "the-skills",
+ "the-sync",
 ]
 
 [[package]]
@@ -976,8 +977,16 @@ dependencies = [
  "command",
  "serde",
  "serde_json",
+ "the-sync",
  "unicode-normalization",
  "yaml-rust2",
+]
+
+[[package]]
+name = "the-sync"
+version = "0.8.1"
+dependencies = [
+ "toml",
 ]
 
 [[package]]

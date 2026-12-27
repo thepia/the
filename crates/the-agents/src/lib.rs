@@ -64,9 +64,27 @@ pub struct AgentDef {
     pub parsed: Parsed,
     /// The lint findings for this definition (computed once at discovery).
     pub findings: Vec<lint::Finding>,
+    /// The canonical target of the first symlink on this definition's path (its file, `agents` dir, or
+    /// `.claude` dir), or `None` for a real, non-linked file. Computed once at discovery; combined with
+    /// [`canonical`](Self::canonical) to classify against the configured source by
+    /// [`AgentDef::link_state`].
+    pub link: Option<std::path::PathBuf>,
+    /// This definition's path with every symlink resolved (where it truly lives), so a file reached
+    /// through a linked `agents` dir and the same file seen directly in the source both classify the
+    /// same (as managed). Computed once at discovery.
+    pub canonical: std::path::PathBuf,
 }
 
 impl AgentDef {
+    /// Classify this definition against the configured source (SPEC-0012 AUD1) by where it truly lives:
+    /// `Managed` if its canonical path is inside the source (whether reached directly or through a link
+    /// into it), `Foreign` if it lives elsewhere but is reached through a link, `Local` if it is a real
+    /// file living only in the assistant directory (an induction candidate, "stranded" once a source is
+    /// configured).
+    pub fn link_state(&self, source: Option<&the_sync::Source>) -> the_sync::LinkState {
+        the_sync::LinkState::classify(&self.canonical, self.link.is_some(), source)
+    }
+
     /// The `description` frontmatter value, if present and a string.
     pub fn description(&self) -> Option<&str> {
         self.parsed.str_field("description")
@@ -124,6 +142,8 @@ mod tests {
             is_plugin: false,
             parsed: parse(frontmatter_and_body),
             findings: Vec::new(),
+            link: None,
+            canonical: PathBuf::from("/tmp/x.md"),
         }
     }
 

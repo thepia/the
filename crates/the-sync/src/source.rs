@@ -1,0 +1,191 @@
+//! The configured shared source repo (SPEC-0012 CFG6): where assistant config dirs are projected from.
+
+use std::path::{Path, PathBuf};
+
+/// The configured shared source repo (e.g. `~/.agents`) that assistant config directories are projected
+/// from through symlinks. "Configured" means it resolves to an existing directory; [`Source::resolve`]
+/// returns `None` when none does, which is how a consumer tells the sync lane is inert on this machine.
+///
+/// The stored root is canonicalized so it compares correctly against a symlink's canonical target in
+/// [`Source::contains`].
+#[derive(Debug, Clone)]
+pub struct Source {
+    root: PathBuf,
+}
+
+impl Source {
+    /// The default source location, `~/.agents` (CFG6). `None` if `$HOME` is unset or empty.
+    pub fn default_root() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".agents"))
+    }
+
+    /// Resolve the configured source (CFG6), in precedence order: an explicit `override_` (a `--source`
+    /// flag), then `$THEPIA_AGENTS_SOURCE`, then the `agents.source` user-config key
+    /// (`~/.thepia/config.toml`), then the `~/.agents` default. Returns `Some` only when the chosen
+    /// path exists as a directory, so an unconfigured machine resolves to `None`.
+    pub fn resolve(override_: Option<PathBuf>) -> Option<Source> {
+        let candidate = override_
+            .or_else(|| std::env::var_os("THEPIA_AGENTS_SOURCE").map(PathBuf::from))
+            .or_else(config_source)
+            .or_else(Self::default_root)?;
+        Self::at(candidate)
+    }
+
+    /// A source rooted at an explicit path, iff it exists as a directory. The root is canonicalized
+    /// (falling back to the given path if canonicalization fails, e.g. in a sandbox).
+    pub fn at(root: impl Into<PathBuf>) -> Option<Source> {
+        let root = root.into();
+        if !root.is_dir() {
+            return None;
+        }
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        Some(Source { root })
+    }
+
+    /// The canonical source root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Does `target` (a canonical symlink target) resolve inside this source? A link whose target is in
+    /// the source is **managed**; one outside is **foreign** (see [`crate::LinkState`]).
+    pub fn contains(&self, target: &Path) -> bool {
+        target.starts_with(&self.root)
+    }
+}
+
+/// The user-home config file, `$THEPIA_CONFIG_FILE` else `~/.thepia/config.toml` (the same file the-use
+/// records `[use] enabled` in, and the same resolution the-config uses for its default path).
+fn config_file() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("THEPIA_CONFIG_FILE") {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".thepia").join("config.toml"))
+}
+
+/// Read the `agents.source` key from the user-home config (CFG6). Read-only, with the lean `toml`
+/// reader; `None` if the file is absent, unparsable, or the key is missing. A leading `~/` is expanded
+/// against `$HOME` so the stored value may be written the way a user would type it.
+fn config_source() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(config_file()?).ok()?;
+    let doc = text.parse::<toml::Value>().ok()?;
+    let raw = doc.get("agents")?.get("source")?.as_str()?;
+    Some(expand_home(raw))
+}
+
+/// Expand a leading `~/` (or a bare `~`) against `$HOME`; otherwise return the path unchanged.
+fn expand_home(raw: &str) -> PathBuf {
+    let home = std::env::var_os("HOME");
+    match (raw, raw.strip_prefix("~/"), home) {
+        ("~", _, Some(home)) => PathBuf::from(home),
+        (_, Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(raw),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh, isolated `$HOME` with `$THEPIA_AGENTS_SOURCE` / `$THEPIA_CONFIG_FILE` cleared, so the
+    /// resolution tests never read the developer's real environment. Serialized by the caller because
+    /// env vars are process-global.
+    struct Env {
+        dir: PathBuf,
+    }
+    impl Env {
+        fn new(tag: &str) -> Env {
+            let dir = std::env::temp_dir().join(format!("the-sync-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // SAFETY: tests touching process env are run single-threaded (see note below).
+            unsafe {
+                std::env::set_var("HOME", &dir);
+                std::env::remove_var("THEPIA_AGENTS_SOURCE");
+                std::env::remove_var("THEPIA_CONFIG_FILE");
+            }
+            Env { dir }
+        }
+    }
+    impl Drop for Env {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    // Env-var mutation is process-global; every case that sets `$HOME` lives in THIS one test so they
+    // never race each other (cargo runs a module's tests concurrently on threads). The `contains` test
+    // deliberately touches no env, so it is safe to run alongside.
+    #[test]
+    fn source_resolution_precedence() {
+        // --- default: ~/.agents when it exists ---
+        let env = Env::new("default");
+        let agents = env.dir.join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let src = Source::resolve(None).expect("default ~/.agents resolves");
+        assert_eq!(src.root(), std::fs::canonicalize(&agents).unwrap());
+        drop(env);
+
+        // --- no source: ~/.agents absent resolves to None ---
+        let env = Env::new("none");
+        assert!(Source::resolve(None).is_none(), "absent ~/.agents -> None");
+        drop(env);
+
+        // --- explicit override wins over the default ---
+        let env = Env::new("override");
+        std::fs::create_dir_all(env.dir.join(".agents")).unwrap();
+        let other = env.dir.join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        let src = Source::resolve(Some(other.clone())).expect("override resolves");
+        assert_eq!(src.root(), std::fs::canonicalize(&other).unwrap());
+        drop(env);
+
+        // --- env var beats config and default ---
+        let env = Env::new("envvar");
+        std::fs::create_dir_all(env.dir.join(".agents")).unwrap();
+        let env_src = env.dir.join("env-src");
+        std::fs::create_dir_all(&env_src).unwrap();
+        unsafe { std::env::set_var("THEPIA_AGENTS_SOURCE", &env_src) };
+        let src = Source::resolve(None).expect("env source resolves");
+        assert_eq!(src.root(), std::fs::canonicalize(&env_src).unwrap());
+        unsafe { std::env::remove_var("THEPIA_AGENTS_SOURCE") };
+        drop(env);
+
+        // --- agents.source config key, with ~/ expansion, beats the default ---
+        let env = Env::new("config");
+        std::fs::create_dir_all(env.dir.join(".agents")).unwrap();
+        let cfg_src = env.dir.join("cfg-src");
+        std::fs::create_dir_all(&cfg_src).unwrap();
+        let cfg = env.dir.join("config.toml");
+        std::fs::write(&cfg, "[agents]\nsource = \"~/cfg-src\"\n").unwrap();
+        unsafe { std::env::set_var("THEPIA_CONFIG_FILE", &cfg) };
+        let src = Source::resolve(None).expect("config source resolves");
+        assert_eq!(src.root(), std::fs::canonicalize(&cfg_src).unwrap());
+        unsafe { std::env::remove_var("THEPIA_CONFIG_FILE") };
+        drop(env);
+    }
+
+    // Touches no process env (uses `Source::at` directly), so it is race-free beside the precedence test.
+    #[test]
+    fn contains_discriminates_inside_from_outside() {
+        let base = std::env::temp_dir().join(format!("the-sync-contains-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let agents = base.join(".agents");
+        std::fs::create_dir_all(agents.join("skills").join("foo")).unwrap();
+        let src = Source::at(&agents).unwrap();
+        let inside = std::fs::canonicalize(agents.join("skills").join("foo")).unwrap();
+        assert!(
+            src.contains(&inside),
+            "a path under the source is contained"
+        );
+        let outside = std::fs::canonicalize(&base).unwrap();
+        assert!(
+            !src.contains(&outside),
+            "the source's parent is not contained"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

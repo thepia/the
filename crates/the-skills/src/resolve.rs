@@ -18,6 +18,7 @@ use crate::parse::{Load, Parsed, Problem, claude_alias, display_name, lint, load
 use crate::scan::{Link, link_in, scan};
 use crate::smoke::check_smoke;
 use crate::{Agent, Scope};
+use the_sync::{LinkState, Source};
 
 /// One way a skill is reached.
 #[derive(Debug, Clone)]
@@ -118,6 +119,14 @@ impl Skill {
     /// Reached through a symlink from at least one location.
     pub fn linked(&self) -> bool {
         self.locations.iter().any(|l| l.link.is_some())
+    }
+
+    /// Classify this skill against the configured source (SPEC-0012 AUD1) by where it truly lives: its
+    /// canonical `SKILL.md` inside the source is `Managed` (whether reached directly or through a link
+    /// into it), else `Foreign` if any location reaches it through a link, else `Local` (a real,
+    /// assistant-only copy, an induction candidate).
+    pub fn link_state(&self, source: Option<&Source>) -> LinkState {
+        LinkState::classify(&self.canonical, self.linked(), source)
     }
 
     /// Distinct reached paths (a root searched by several agents gives one path for all of them),
@@ -352,5 +361,77 @@ pub fn build_for(plan: &[SearchRoot], agents: &[Agent]) -> Catalog {
         roots,
         skills,
         errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+    use crate::scan::Link;
+
+    // A source rooted at a real temp dir so `Source::contains` works on canonical paths. Returns the
+    // source, a canonical SKILL.md inside it, and a canonical SKILL.md outside it.
+    fn fixture(tag: &str) -> (Source, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("the-skills-ls-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join(".agents");
+        fs::create_dir_all(root.join("skills").join("foo")).unwrap();
+        fs::write(root.join("skills").join("foo").join("SKILL.md"), b"x").unwrap();
+        let out_dir = base.join("other").join("bar");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("SKILL.md"), b"x").unwrap();
+        let src = Source::at(&root).unwrap();
+        let inside = fs::canonicalize(root.join("skills").join("foo").join("SKILL.md")).unwrap();
+        let outside = fs::canonicalize(out_dir.join("SKILL.md")).unwrap();
+        (src, inside, outside)
+    }
+
+    // A minimal Skill carrying just the fields `link_state` reads: `canonical` and `locations[].link`.
+    fn skill(canonical: PathBuf, linked: bool) -> Skill {
+        let location = Location {
+            agent: None,
+            scope: Scope::User,
+            path: canonical.clone(),
+            link: linked.then(|| Link {
+                link: PathBuf::from("/some/link"),
+                target: canonical.clone(),
+            }),
+            rank: (0, 0),
+        };
+        Skill {
+            name: "foo".into(),
+            scope: Scope::User,
+            path: canonical.clone(),
+            canonical,
+            parsed: parse(""),
+            locations: vec![location],
+            agents: Vec::new(),
+            lint: Vec::new(),
+            claude_alias_with: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn link_state_is_managed_when_the_skill_lives_in_the_source() {
+        let (src, inside, outside) = fixture("state");
+        // Canonical inside the source: managed whether or not reached through a link.
+        assert_eq!(
+            skill(inside.clone(), false).link_state(Some(&src)),
+            LinkState::Managed
+        );
+        assert_eq!(
+            skill(inside, true).link_state(Some(&src)),
+            LinkState::Managed
+        );
+        // Lives outside, linked in: foreign. Lives outside, real copy: local.
+        assert_eq!(
+            skill(outside.clone(), true).link_state(Some(&src)),
+            LinkState::Foreign
+        );
+        assert_eq!(
+            skill(outside, false).link_state(Some(&src)),
+            LinkState::Local
+        );
     }
 }

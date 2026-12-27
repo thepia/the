@@ -14,6 +14,7 @@ command = { path = "../command", version = "0.8.1" }
 # (`smoke::check_smoke`), the environment probe (`locate::Env`), and the `Scope` vocabulary. The
 # agent-specific field rules live here (see `rules`), specializing the shared machinery per WORK-0036.
 the-skills = { path = "../the-skills", version = "0.8.1" }
+the-sync = { path = "../the-sync", version = "0.8.1" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

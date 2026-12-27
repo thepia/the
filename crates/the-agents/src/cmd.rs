@@ -18,6 +18,7 @@ use crate::discover::{self, Root};
 use crate::lint::{self, Finding};
 use crate::rules::Severity;
 use crate::{AgentDef, Scope, instructions};
+use the_sync::{LinkState, Source};
 
 use the_skills::locate::Env;
 
@@ -722,6 +723,13 @@ fn build_lint(
         .collect();
     findings.extend(skillref);
 
+    // Static symlink / repo-setup check (SPEC-0012 AUD1, AUD3, WORK-0122 #2): only when a source repo is
+    // configured. Folds into this one lint command (CMD5); it reports, never mutates.
+    findings.extend(sync_setup_diagnostics(
+        &defs,
+        Source::resolve(None).as_ref(),
+    ));
+
     // One lint command per group: a full-scope `the agents lint` also lints the instruction files
     // (CLAUDE.md / AGENTS.md) in the same scopes. When narrowed to a single named agent, it does not
     // (the instruction files are not that agent's), keeping a named lint focused.
@@ -791,6 +799,77 @@ fn skills_reference_diagnostics(defs: &[&AgentDef], search: &SearchArgs) -> Vec<
                     &def.path,
                 ));
             }
+        }
+    }
+    out
+}
+
+/// Static symlink / repo-setup findings for `the agents lint` (SPEC-0012 AUD1, AUD3; WORK-0122 #2). Only
+/// produced when a source repo is configured (`source` is `Some`); with none, the sync lane is inert and
+/// this is empty. It reports the two map-derived problem states, never mutating:
+///
+/// - **stranded** (`agent-stranded`): a real definition living only in the assistant directory, so it is
+///   lost on reinstall and not shared. The resolving command is induction into the source.
+/// - **foreign** (`agent-foreign`): a definition linked from outside the configured source, shared but
+///   from somewhere the source does not govern. Reported for awareness; never auto-moved (AUD3).
+///
+/// A **managed** definition (linked into the source) is the good state and produces nothing. Dangling
+/// managed links and unmanaged plugins are the outbound-drift lane of WORK-0118, not this check.
+fn sync_setup_diagnostics(defs: &[&AgentDef], source: Option<&Source>) -> Vec<Diagnostic> {
+    let Some(source) = source else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for def in defs {
+        // The source projects only into the assistant's own home directory (`~/.claude/agents`), i.e.
+        // user scope. A project- or `--dir`-scoped definition is not part of that projection, so it is
+        // never "stranded" against the user's personal source and is left out of this lane entirely.
+        if def.scope != Scope::User {
+            continue;
+        }
+        match def.link_state(Some(source)) {
+            LinkState::Managed => {}
+            LinkState::Local => out.push(
+                Diagnostic::warning(
+                    "agent-stranded",
+                    format!(
+                        "`{}` lives only in the {} directory, not in the source repo",
+                        def.name,
+                        def.assistant.id
+                    ),
+                )
+                .cause(format!(
+                    "it is a real file ({}), so it is lost on reinstall and shared with no other assistant",
+                    def.path.display()
+                ))
+                .help(format!(
+                    "promote it into the source and re-link with `the agents induct {}`",
+                    def.name
+                ))
+                .context(def.path.display().to_string()),
+            ),
+            LinkState::Foreign => out.push(
+                Diagnostic::note(
+                    "agent-foreign",
+                    format!(
+                        "`{}` is linked from outside the configured source ({})",
+                        def.name,
+                        source.root().display()
+                    ),
+                )
+                .cause(
+                    def.link
+                        .as_ref()
+                        .map_or_else(|| "linked elsewhere".to_string(), |t| {
+                            format!("its link resolves to {}", t.display())
+                        }),
+                )
+                .help(
+                    "if it should be shared through the source, move it there and re-link; otherwise leave it as is"
+                        .to_string(),
+                )
+                .context(def.path.display().to_string()),
+            ),
         }
     }
     out
@@ -906,7 +985,66 @@ mod tests {
     use super::*;
     use command::{Registry, StreamState, conformance};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    // A minimal AgentDef for the sync-setup check: the classifier reads `scope`, `canonical`, and
+    // whether `link` is set. `canonical` is where the file truly lives (drives managed vs local/foreign).
+    fn sync_def(name: &str, scope: Scope, canonical: PathBuf, link: Option<PathBuf>) -> AgentDef {
+        AgentDef {
+            name: name.into(),
+            file_stem: name.into(),
+            path: PathBuf::from(format!("/home/u/.claude/agents/{name}.md")),
+            scope,
+            assistant: crate::assistants::claude(),
+            is_plugin: false,
+            parsed: the_skills::parse::parse("---\nname: x\n---\n"),
+            findings: Vec::new(),
+            link,
+            canonical,
+        }
+    }
+
+    #[test]
+    fn sync_setup_flags_stranded_and_foreign_only_in_user_scope() {
+        // A source rooted at a real temp dir so `contains` works on canonical paths.
+        let root = std::env::temp_dir().join(format!("the-agents-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let src = Source::at(&root).unwrap();
+        let inside = fs::canonicalize(root.join("agents"))
+            .unwrap()
+            .join("good.md");
+        let outside = std::env::temp_dir().join("foreign-repo").join("elsew.md");
+        let claude_local = PathBuf::from("/home/u/.claude/agents/stray.md");
+
+        // stranded: lives outside the source, no link. managed: lives inside the source.
+        // foreign: lives outside but reached through a link. dir-scope local: out of the projection.
+        let stranded = sync_def("stray", Scope::User, claude_local, None);
+        let managed = sync_def("good", Scope::User, inside, None);
+        let foreign = sync_def("elsew", Scope::User, outside.clone(), Some(outside));
+        let project_local = sync_def(
+            "proj",
+            Scope::Dir,
+            PathBuf::from("/repo/.claude/agents/proj.md"),
+            None,
+        );
+        let defs = [&stranded, &managed, &foreign, &project_local];
+
+        let out = sync_setup_diagnostics(&defs, Some(&src));
+        let codes: Vec<&str> = out.iter().map(|d| d.code).collect();
+        // Managed produces nothing; the Dir-scope local is out of the projection, so not stranded.
+        assert_eq!(codes, vec!["agent-stranded", "agent-foreign"]);
+        assert!(
+            out[0]
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("the agents induct stray"))
+        );
+
+        // With no source configured, the lane is inert.
+        assert!(sync_setup_diagnostics(&defs, None).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     // The descriptor table must match the clap subcommand tree: a command added to one but not the
     // other is a registration bug. Mirrors the-skills' `descriptors_match_the_clap_tree`.

@@ -1,0 +1,23 @@
+# the-sync — the shared model for assistant-config SYNC (SPEC-0012): the configured source repo that
+# assistant directories (~/.claude, ~/.gemini) are projected from through symlinks, and the
+# classification of what an assistant actually holds against that source (managed / local / foreign).
+# The command crates (the-skills, the-agents, the-use, doctor) depend on this; it depends on nothing in
+# the tree, and classification is pure functions over paths, so it stays runtime-free and unit-testable
+# without a filesystem or a live assistant.
+[package]
+name = "the-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "the_sync"
+path = "src/lib.rs"
+
+[dependencies]
+# Read-only parse of the user-home config (~/.thepia/config.toml) for the `agents.source` override
+# (SPEC-0012 CFG6). The lean `toml` reader, same dep the-use / thepiad-client read config with.
+toml = { workspace = true }

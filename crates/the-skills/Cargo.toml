@@ -10,6 +10,7 @@ homepage.workspace = true
 
 [dependencies]
 command = { path = "../command", version = "0.8.1" }
+the-sync = { path = "../the-sync", version = "0.8.1" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
