@@ -50,7 +50,7 @@ impl Source {
     }
 
     /// Does `target` (a canonical symlink target) resolve inside this source? A link whose target is in
-    /// the source is **managed**; one outside is **foreign** (see [`crate::LinkState`]).
+    /// the source is **managed**; one outside is **foreign** (see [`super::LinkState`]).
     pub fn contains(&self, target: &Path) -> bool {
         target.starts_with(&self.root)
     }

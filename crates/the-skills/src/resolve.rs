@@ -17,8 +17,8 @@ use crate::orphans::check_orphans;
 use crate::parse::{Load, Parsed, Problem, claude_alias, display_name, lint, loads, parse};
 use crate::scan::{Link, link_in, scan};
 use crate::smoke::check_smoke;
+use crate::sync::{LinkState, Source};
 use crate::{Agent, Scope};
-use the_sync::{LinkState, Source};
 
 /// One way a skill is reached.
 #[derive(Debug, Clone)]

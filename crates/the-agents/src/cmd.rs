@@ -18,7 +18,7 @@ use crate::discover::{self, Root};
 use crate::lint::{self, Finding};
 use crate::rules::Severity;
 use crate::{AgentDef, Scope, instructions};
-use the_sync::{LinkState, PromoteError, Source, promote};
+use the_skills::sync::{LinkState, PromoteError, Source, promote};
 
 use the_skills::locate::Env;
 

@@ -23,4 +23,5 @@ toml_edit.workspace = true
 # pure-Rust `object` reader (no async runtime), so this stays a lean crate (crate-boundary gate).
 tractor = { path = "../tractor", version = "0.8.1", features = ["sniff"] }
 thepiad-client = { path = "../thepiad-client", version = "0.8.1" }
+the-skills = { path = "../the-skills", version = "0.8.1" }
 serde_json = { workspace = true }

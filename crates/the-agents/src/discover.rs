@@ -192,7 +192,7 @@ fn build_def(path: PathBuf, raw: &str, scope: Scope, assistant: &'static Assista
     // The first symlink on the path (file / `agents` dir / `.claude` dir): depth 3 covers a link made
     // at any of those levels. With the canonical path (where the file truly lives), this classifies the
     // definition against the configured source in `AgentDef::link_state`.
-    let link = the_sync::first_link(&path, 3);
+    let link = the_skills::sync::first_link(&path, 3);
     let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     AgentDef {
         name,

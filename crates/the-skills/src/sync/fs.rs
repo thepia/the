@@ -1,5 +1,5 @@
 //! Filesystem probing shared by the sync-aware commands: find the symlink a piece of assistant content
-//! is reached through, so [`crate::LinkState::classify`] can be told its canonical target.
+//! is reached through, so [`super::LinkState::classify`] can be told its canonical target.
 
 use std::path::{Path, PathBuf};
 

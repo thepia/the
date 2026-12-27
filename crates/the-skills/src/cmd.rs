@@ -14,12 +14,12 @@ use crate::installed::installed_agents;
 use crate::locate::{Env, SearchRoot, plan, plan_for};
 use crate::parse::{Problem, ProblemKind};
 use crate::resolve::{Catalog, RootInfo, Skill, Status, build, build_for};
+use crate::sync::{LinkState, Source};
 use crate::{Agent, Scope, bundled_files};
 use command::diag::{Diagnostic, Exit, Level, summarize};
 use command::output::Format;
 use command::style::{self, Term};
 use command::table::{Block, Cell, Column, Human, Record, Report, Table, Tone};
-use the_sync::{LinkState, Source};
 
 const DESCRIPTION_WIDTH: usize = 72;
 

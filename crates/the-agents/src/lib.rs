@@ -81,8 +81,11 @@ impl AgentDef {
     /// into it), `Foreign` if it lives elsewhere but is reached through a link, `Local` if it is a real
     /// file living only in the assistant directory (an induction candidate, "stranded" once a source is
     /// configured).
-    pub fn link_state(&self, source: Option<&the_sync::Source>) -> the_sync::LinkState {
-        the_sync::LinkState::classify(&self.canonical, self.link.is_some(), source)
+    pub fn link_state(
+        &self,
+        source: Option<&the_skills::sync::Source>,
+    ) -> the_skills::sync::LinkState {
+        the_skills::sync::LinkState::classify(&self.canonical, self.link.is_some(), source)
     }
 
     /// The `description` frontmatter value, if present and a string.

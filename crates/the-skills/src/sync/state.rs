@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::Source;
+use super::Source;
 
 /// How a piece of assistant-directory content (a skill, an agent definition) relates to the configured
 /// [`Source`]. This is the shared basis for the `the skills` display, the `the agents lint` repo-setup

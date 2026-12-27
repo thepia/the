@@ -34,6 +34,7 @@ pub mod resolve;
 pub mod rules;
 pub mod scan;
 pub mod smoke;
+pub mod sync;
 
 pub use cmd::Skills;
 
