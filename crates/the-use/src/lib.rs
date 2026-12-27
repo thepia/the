@@ -25,8 +25,11 @@ use std::path::PathBuf;
 
 use command::diag::Diagnostic;
 
+pub mod claude;
 pub mod cli;
 pub mod cmd;
+pub mod gemini;
+pub mod grant;
 pub mod install;
 pub mod register;
 pub mod service;
@@ -142,7 +145,11 @@ impl SubjectRegistry {
     /// The registry with every built-in subject registered.
     pub fn with_builtins() -> Self {
         Self {
-            subjects: vec![Box::new(vscode::VscodeExtension)],
+            subjects: vec![
+                Box::new(vscode::VscodeExtension),
+                Box::new(claude::Claude),
+                Box::new(gemini::Gemini),
+            ],
         }
     }
 
@@ -485,12 +492,12 @@ mod registry_tests {
         assert!(reg.get("vscode").is_some(), "built-in still present");
         assert_eq!(
             reg.ids(),
-            vec!["vscode", "identity"],
+            vec!["vscode", "claude", "gemini", "identity"],
             "registration order is listing order (built-ins precede)"
         );
         // A second registration of an id replaces it where it stood.
         let reg = reg.register(Box::new(FakeSubject));
-        assert_eq!(reg.ids(), vec!["vscode", "identity"]);
+        assert_eq!(reg.ids(), vec!["vscode", "claude", "gemini", "identity"]);
         // An empty registry starts with nothing; composition builds it up.
         assert!(SubjectRegistry::new().ids().is_empty());
     }

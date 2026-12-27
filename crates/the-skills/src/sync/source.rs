@@ -33,6 +33,18 @@ impl Source {
         Self::at(candidate)
     }
 
+    /// Like [`resolve`](Source::resolve), but rooted at an explicit `home` instead of the process
+    /// `$HOME`: the `agents.source` key is read from `<home>/.thepia/config.toml` and the default is
+    /// `<home>/.agents`. Use this when a caller already has the home (e.g. a `use` subject's `UseEnv`),
+    /// so it never reads the developer's real home in a test. `$THEPIA_AGENTS_SOURCE` still wins.
+    pub fn resolve_under(home: &Path) -> Option<Source> {
+        let candidate = std::env::var_os("THEPIA_AGENTS_SOURCE")
+            .map(PathBuf::from)
+            .or_else(|| config_source_under(home))
+            .or_else(|| Some(home.join(".agents")))?;
+        Self::at(candidate)
+    }
+
     /// A source rooted at an explicit path, iff it exists as a directory. The root is canonicalized
     /// (falling back to the given path if canonicalization fails, e.g. in a sandbox).
     pub fn at(root: impl Into<PathBuf>) -> Option<Source> {
@@ -74,6 +86,21 @@ fn config_source() -> Option<PathBuf> {
     let doc = text.parse::<toml::Value>().ok()?;
     let raw = doc.get("agents")?.get("source")?.as_str()?;
     Some(expand_home(raw))
+}
+
+/// Read the `agents.source` key from `<home>/.thepia/config.toml` (CFG6), expanding a leading `~/`
+/// against `home`. `None` if absent/unparsable/missing. The home-rooted twin of [`config_source`].
+fn config_source_under(home: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(home.join(".thepia").join("config.toml")).ok()?;
+    let doc = text.parse::<toml::Value>().ok()?;
+    let raw = doc.get("agents")?.get("source")?.as_str()?;
+    Some(if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    })
 }
 
 /// Expand a leading `~/` (or a bare `~`) against `$HOME`; otherwise return the path unchanged.
