@@ -78,22 +78,35 @@ fn config_file() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".thepia").join("config.toml"))
 }
 
-/// Read the `agents.source` key from the user-home config (CFG6). Read-only, with the lean `toml`
-/// reader; `None` if the file is absent, unparsable, or the key is missing. A leading `~/` is expanded
-/// against `$HOME` so the stored value may be written the way a user would type it.
+/// Read the configured source path from the user-home config (CFG6). The canonical location is the
+/// `agents-repo` subject's detail, `[use.agents-repo] source` (SUBJ3); the loose top-level
+/// `[agents] source` is read as one-release compatibility for configs written before the re-home. Lean
+/// `toml` reader; `None` if the file is absent, unparsable, or neither key is present. A leading `~/` is
+/// expanded against `$HOME` so the stored value may be written the way a user would type it.
 fn config_source() -> Option<PathBuf> {
     let text = std::fs::read_to_string(config_file()?).ok()?;
     let doc = text.parse::<toml::Value>().ok()?;
-    let raw = doc.get("agents")?.get("source")?.as_str()?;
+    let raw = source_key(&doc)?;
     Some(expand_home(raw))
 }
 
-/// Read the `agents.source` key from `<home>/.thepia/config.toml` (CFG6), expanding a leading `~/`
-/// against `home`. `None` if absent/unparsable/missing. The home-rooted twin of [`config_source`].
+/// The `source` path string from either the canonical `[use.agents-repo]` detail table or the legacy
+/// top-level `[agents]` table (read-compat), canonical first.
+fn source_key(doc: &toml::Value) -> Option<&str> {
+    doc.get("use")
+        .and_then(|u| u.get("agents-repo"))
+        .and_then(|a| a.get("source"))
+        .or_else(|| doc.get("agents").and_then(|a| a.get("source")))
+        .and_then(|s| s.as_str())
+}
+
+/// Read the configured source from `<home>/.thepia/config.toml` (CFG6), expanding a leading `~/` against
+/// `home`. Reads `[use.agents-repo] source` (canonical, SUBJ3) then the legacy `[agents] source`
+/// (read-compat). `None` if absent/unparsable/missing. The home-rooted twin of [`config_source`].
 fn config_source_under(home: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(home.join(".thepia").join("config.toml")).ok()?;
     let doc = text.parse::<toml::Value>().ok()?;
-    let raw = doc.get("agents")?.get("source")?.as_str()?;
+    let raw = source_key(&doc)?;
     Some(if raw == "~" {
         home.to_path_buf()
     } else if let Some(rest) = raw.strip_prefix("~/") {
@@ -181,7 +194,7 @@ mod tests {
         unsafe { std::env::remove_var("THEPIA_AGENTS_SOURCE") };
         drop(env);
 
-        // --- agents.source config key, with ~/ expansion, beats the default ---
+        // --- legacy `[agents] source` config key, with ~/ expansion, beats the default (read-compat) ---
         let env = Env::new("config");
         std::fs::create_dir_all(env.dir.join(".agents")).unwrap();
         let cfg_src = env.dir.join("cfg-src");
@@ -189,8 +202,31 @@ mod tests {
         let cfg = env.dir.join("config.toml");
         std::fs::write(&cfg, "[agents]\nsource = \"~/cfg-src\"\n").unwrap();
         unsafe { std::env::set_var("THEPIA_CONFIG_FILE", &cfg) };
-        let src = Source::resolve(None).expect("config source resolves");
+        let src = Source::resolve(None).expect("legacy config source resolves");
         assert_eq!(src.root(), std::fs::canonicalize(&cfg_src).unwrap());
+        unsafe { std::env::remove_var("THEPIA_CONFIG_FILE") };
+        drop(env);
+
+        // --- canonical `[use.agents-repo] source` (SUBJ3) resolves, and wins over the legacy key ---
+        let env = Env::new("config-subj");
+        std::fs::create_dir_all(env.dir.join(".agents")).unwrap();
+        let repo_src = env.dir.join("repo-src");
+        std::fs::create_dir_all(&repo_src).unwrap();
+        let legacy_src = env.dir.join("legacy-src");
+        std::fs::create_dir_all(&legacy_src).unwrap();
+        let cfg = env.dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[agents]\nsource = \"~/legacy-src\"\n\n[use.agents-repo]\nsource = \"~/repo-src\"\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("THEPIA_CONFIG_FILE", &cfg) };
+        let src = Source::resolve(None).expect("canonical config source resolves");
+        assert_eq!(
+            src.root(),
+            std::fs::canonicalize(&repo_src).unwrap(),
+            "`[use.agents-repo] source` wins over legacy `[agents] source`"
+        );
         unsafe { std::env::remove_var("THEPIA_CONFIG_FILE") };
         drop(env);
     }

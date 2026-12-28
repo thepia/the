@@ -31,7 +31,7 @@ fn registry() -> Registry {
 /// (keeps `registry()` I/O-free); `doctor` calls it at execute time, so it reflects current state.
 fn subject_health() -> Vec<command::check::Check> {
     let env = the_use::UseEnv::detect();
-    the_use::SubjectRegistry::with_builtins().enabled_checks(&env)
+    the_use::SubjectRegistry::with_builtins().intended_checks(&env)
 }
 
 /// Fold daemon-provided commands from the live hub onto the static registry (SPEC-0009 `CAP4`, opaque
