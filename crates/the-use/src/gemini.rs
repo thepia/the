@@ -91,6 +91,32 @@ impl Subject for Gemini {
             .map_err(|e| enable_error(env, e))?;
         Ok(outcome)
     }
+
+    /// Health: a configured source must be trusted as a folder. Missing trust is a `Warn` with the safe
+    /// re-trust as its fix (`the use +gemini`, the `attention=false` repair of DOC10).
+    fn check(&self, env: &UseEnv) -> Option<command::check::Check> {
+        use command::check::{Check, CheckState, Fix};
+        if !env.home().join(".gemini").is_dir() {
+            return Some(
+                Check::new("use-gemini", "Gemini", CheckState::Warn, "the")
+                    .detail("enabled, but Gemini is not set up (~/.gemini absent)"),
+            );
+        }
+        let src = Source::resolve_under(env.home())?;
+        let (state, detail) = if grant::gemini_granted(env.home(), src.root()) {
+            (CheckState::Ok, format!("{} trusted", src.root().display()))
+        } else {
+            (
+                CheckState::Warn,
+                format!("{} not trusted", src.root().display()),
+            )
+        };
+        let mut check = Check::new("use-gemini", "Gemini", state, "the").detail(detail);
+        if state.is_problem() {
+            check = check.fix(Fix::action("trust the source in Gemini", "the use +gemini"));
+        }
+        Some(check)
+    }
 }
 
 fn enable_error(env: &UseEnv, e: std::io::Error) -> Diagnostic {

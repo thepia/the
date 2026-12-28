@@ -125,6 +125,15 @@ pub trait Subject {
 
     /// Stop configuring the feature to run (disable). The install is left in place.
     fn deactivate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic>;
+
+    /// An optional health check, mapping this subject's current state into the shared doctor check
+    /// schema (SPEC-0007 DOC9 / SUBJ4; ADR-0011). `None` (the default) means the subject contributes no
+    /// doctor row. `doctor` calls this only for subjects in the intended set (enabled/attempted), so it
+    /// reconciles what the user committed to against reality. The check reports, it does not mutate; the
+    /// safe repair is `activate` with `cx.attention = false` (DOC10), run by `doctor --fix`.
+    fn check(&self, _env: &UseEnv) -> Option<command::check::Check> {
+        None
+    }
 }
 
 /// The built-in registry of use subjects. One source of truth for routing, listing, and the drift
@@ -183,6 +192,19 @@ impl SubjectRegistry {
     /// The registered subject ids, in registration order.
     pub fn ids(&self) -> Vec<&'static str> {
         self.subjects.iter().map(|s| s.id()).collect()
+    }
+
+    /// The doctor checks contributed by the **enabled** subjects (SPEC-0007 DOC9): for each subject in
+    /// the config's enabled set that opts into a [`Subject::check`], its `Check`. The binary composes
+    /// these into the `doctor` report, keeping the use->doctor seam at the shared `Check` type with no
+    /// cross-crate dependency (ADR-0011).
+    pub fn enabled_checks(&self, env: &UseEnv) -> Vec<command::check::Check> {
+        let enabled = env.enabled_subjects();
+        self.subjects
+            .iter()
+            .filter(|s| enabled.iter().any(|e| e == s.id()))
+            .filter_map(|s| s.check(env))
+            .collect()
     }
 }
 
@@ -455,6 +477,37 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    // `enabled_checks` only surfaces subjects in the config's enabled set, and only those that opt into
+    // a `check`. Exercises the `claude` subject's health check end to end (its `~/.claude` present, source
+    // `~/.agents` present but not granted -> a `use-claude` Warn check).
+    #[test]
+    fn enabled_checks_covers_only_enabled_subjects() {
+        let home =
+            std::env::temp_dir().join(format!("the-use-enabled-checks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".agents").join("skills")).unwrap();
+        let env = UseEnv::at(&home);
+        let reg = SubjectRegistry::with_builtins();
+
+        assert!(
+            reg.enabled_checks(&env).is_empty(),
+            "nothing enabled -> no checks"
+        );
+
+        env.set_enabled("claude", true).unwrap();
+        let checks = reg.enabled_checks(&env);
+        assert!(
+            checks.iter().any(|c| c.id == "use-claude"),
+            "enabled claude contributes a check: {checks:?}"
+        );
+        assert!(
+            !checks.iter().any(|c| c.id == "use-gemini"),
+            "gemini is not enabled, so it is not checked"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// A stand-in for a cli-overlay subject (identity/iCloud/mesh), registered by composition.
     struct FakeSubject;

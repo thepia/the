@@ -23,7 +23,15 @@ fn registry() -> Registry {
         .register(Box::new(the_agents::Agents))
         .register(Box::new(the_use::Use::default()))
         .register(Box::new(the_proxy::Proxy))
-        .register(Box::new(the_doctor::Doctor))
+        .register(Box::new(the_doctor::Doctor::new(subject_health)))
+}
+
+/// The enabled `use` subjects' doctor checks (SPEC-0007 DOC9), composed here so `the-doctor` stays
+/// independent of `the-use` (ADR-0011): the binary is the only place that knows both. A plain `fn`
+/// (keeps `registry()` I/O-free); `doctor` calls it at execute time, so it reflects current state.
+fn subject_health() -> Vec<command::check::Check> {
+    let env = the_use::UseEnv::detect();
+    the_use::SubjectRegistry::with_builtins().enabled_checks(&env)
 }
 
 /// Fold daemon-provided commands from the live hub onto the static registry (SPEC-0009 `CAP4`, opaque

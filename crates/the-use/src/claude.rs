@@ -91,6 +91,38 @@ impl Subject for Claude {
             .map_err(|e| enable_error(env, e))?;
         Ok(outcome)
     }
+
+    /// Health: a configured source must be read-granted. Missing grant is a `Warn` with the safe
+    /// re-grant as its fix (`the use +claude`, the `attention=false` repair of DOC10).
+    fn check(&self, env: &UseEnv) -> Option<command::check::Check> {
+        use command::check::{Check, CheckState, Fix};
+        if !env.home().join(".claude").is_dir() {
+            return Some(
+                Check::new("use-claude", "Claude Code", CheckState::Warn, "the")
+                    .detail("enabled, but Claude Code is not set up (~/.claude absent)"),
+            );
+        }
+        let src = Source::resolve_under(env.home())?;
+        let (state, detail) = if grant::claude_granted(env.home(), src.root()) {
+            (
+                CheckState::Ok,
+                format!("read access to {} granted", src.root().display()),
+            )
+        } else {
+            (
+                CheckState::Warn,
+                format!("read access to {} not granted", src.root().display()),
+            )
+        };
+        let mut check = Check::new("use-claude", "Claude Code", state, "the").detail(detail);
+        if state.is_problem() {
+            check = check.fix(Fix::action(
+                "grant Claude read access to the source",
+                "the use +claude",
+            ));
+        }
+        Some(check)
+    }
 }
 
 /// The config-write error shared by activate/deactivate.
