@@ -25,3 +25,15 @@ pub use fs::first_link;
 pub use induct::{PromoteError, promote};
 pub use source::Source;
 pub use state::LinkState;
+
+/// A process-wide lock serializing tests that mutate or read **process-global** environment
+/// (`$HOME`, `$THEPIA_AGENTS_SOURCE`, `$THEPIA_CONFIG_FILE`). [`Source::resolve`] reads these and the
+/// source-resolution tests mutate them, so any test whose output depends on the ambient source (notably
+/// the form-stability matrix, where a flip between the ansi and plain render would break the
+/// differ-only-by-color assertion) must hold this lock across its assertions. Poisoning is ignored so a
+/// panicking test never wedges the rest. Test-only.
+#[cfg(test)]
+pub(crate) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

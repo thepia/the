@@ -131,23 +131,26 @@ mod tests {
     use super::*;
 
     /// A fresh, isolated `$HOME` with `$THEPIA_AGENTS_SOURCE` / `$THEPIA_CONFIG_FILE` cleared, so the
-    /// resolution tests never read the developer's real environment. Serialized by the caller because
-    /// env vars are process-global.
+    /// resolution tests never read the developer's real environment. Holds the process-wide
+    /// [`env_guard`](crate::sync::env_guard) for its whole lifetime, so no other test reads the ambient
+    /// source (e.g. the form-stability matrix) while this one has `$HOME` pointed at a temp dir.
     struct Env {
         dir: PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
     impl Env {
         fn new(tag: &str) -> Env {
+            let lock = crate::sync::env_guard();
             let dir = std::env::temp_dir().join(format!("the-sync-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            // SAFETY: tests touching process env are run single-threaded (see note below).
+            // SAFETY: the env lock we hold serializes every test that touches these process-global vars.
             unsafe {
                 std::env::set_var("HOME", &dir);
                 std::env::remove_var("THEPIA_AGENTS_SOURCE");
                 std::env::remove_var("THEPIA_CONFIG_FILE");
             }
-            Env { dir }
+            Env { dir, _lock: lock }
         }
     }
     impl Drop for Env {

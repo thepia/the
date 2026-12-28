@@ -1950,6 +1950,14 @@ mod tests {
         use command::{Registry, conformance};
         use std::fs;
 
+        // Hold the process-env lock across the whole matrix: the list output's link column is "SHARED"
+        // (managed/local/foreign) when a source resolves and "LINKED" (yes/no) when it does not, and
+        // `Source::resolve` reads process-global env. Without this lock a concurrent source-resolution
+        // test can flip `$HOME`/`$THEPIA_AGENTS_SOURCE` between the ansi and plain renders, so they
+        // differ by text, not just color, and the form-stability assertion fails (seen on CI, where the
+        // race was lost; a dev machine with a real `~/.agents` usually won it).
+        let _env = crate::sync::env_guard();
+
         let dir = std::env::temp_dir().join(format!("the-skills-matrix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for (name, desc) in [
