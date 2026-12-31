@@ -37,12 +37,27 @@ pub struct ChildSpec {
 }
 
 /// How a host overlay parameterizes the daemon beyond the stock `the` binary (WORK-0094). Today it is
-/// just the startup children; identity / signing / mesh overlay fields grow here as IMPL4 lands. The
-/// `Default` is empty, so `the`'s own `run()` behaves exactly as before (no children auto-launched).
-#[derive(Debug, Clone, Default)]
+/// just the startup children and the shipping binary's version; identity / signing / mesh overlay fields
+/// grow here as IMPL4 lands. `Default` auto-launches no children and reports this lib crate's version,
+/// so `the`'s own `run()` behaves exactly as before. A host overlay that is a SEPARATE crate (the cli's
+/// `thepiad` bin) sets `version` to ITS own `env!("CARGO_PKG_VERSION")`, so the binary it ships reports
+/// its own version rather than this library's: version/identity are properties of the shipping binary.
+#[derive(Debug, Clone)]
 pub struct StartupConfig {
     /// Daemons to launch and supervise as soon as the control socket is bound.
     pub children: Vec<ChildSpec>,
+    /// The version `thepiad --version` prints. Owned by the shipping bin crate (its `CARGO_PKG_VERSION`),
+    /// defaulting to this library crate's version for `the`'s own bin.
+    pub version: &'static str,
+}
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self {
+            children: Vec::new(),
+            version: VERSION,
+        }
+    }
 }
 
 fn socket_path() -> PathBuf {
@@ -176,14 +191,21 @@ USAGE:
 /// with **no** host default, so stock `the` (which ships no sibling daemons) starts whatever the user
 /// configured, or nothing.
 pub fn run() {
-    run_with_defaults(&[]);
+    // `the`'s own bin: report this crate's version (the thepiad lib crate version).
+    run_with_defaults(&[], VERSION);
 }
 
 /// Daemon entry point for a host overlay that has a **default** daemon set (the cli: `["agentd","hwd"]`).
 /// Reads the `daemons` config key; if it is unset/empty, falls back to `default`. Each entry is resolved
 /// to its binary ([`resolve_daemon_path`]) and started as a monitored [`Relationship::Sibling`] (SUP10).
-pub fn run_with_defaults(default: &[&str]) {
-    run_with(daemons_startup(default));
+///
+/// `version` is the string `thepiad --version` prints. A host overlay in a SEPARATE crate (the cli's
+/// `thepiad` bin) passes its OWN `env!("CARGO_PKG_VERSION")` so the binary it ships reports its own
+/// version, not this library's. `the`'s own bin passes this crate's [`VERSION`].
+pub fn run_with_defaults(default: &[&str], version: &'static str) {
+    let mut config = daemons_startup(default);
+    config.version = version;
+    run_with(config);
 }
 
 /// Build the [`StartupConfig`] from the `daemons` config key (SUP10 / CFG7): the configured array of
@@ -219,7 +241,12 @@ pub fn daemons_startup(default: &[&str]) -> StartupConfig {
             relationship: Relationship::Sibling,
         })
         .collect();
-    StartupConfig { children }
+    // `version` is filled in by the caller (`run_with_defaults`) from the shipping bin's crate version;
+    // `..Default::default()` carries this lib crate's version as the fallback.
+    StartupConfig {
+        children,
+        ..Default::default()
+    }
 }
 
 /// Resolve one `daemons` entry to its binary path (SPEC-0009 CFG7, the four-form locator): an **absolute**
@@ -264,7 +291,8 @@ pub fn run_with(config: StartupConfig) {
     // Version/help are plain, non-daemon modes: the version string is the stdout result; help goes to
     // stdout too (it is the requested output), each exiting 0 without touching the daemon.
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("thepiad {VERSION}");
+        // The shipping bin's version (its own CARGO_PKG_VERSION), not necessarily this lib's.
+        println!("thepiad {}", config.version);
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -417,5 +445,26 @@ mod startup_children_tests {
 
         unsafe { std::env::remove_var("THEPIA_CONFIG_FILE") };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `StartupConfig::version` defaults to this lib crate's version (what `the`'s own bin reports) and
+    /// is overridable by a host overlay in a separate crate (what the cli's thepiad bin passes), so the
+    /// shipped binary reports its OWN version. This is the mechanism that lets cli's thepiad report the
+    /// cli version instead of this library's.
+    #[test]
+    fn startup_config_version_defaults_to_crate_and_is_overridable() {
+        assert_eq!(
+            StartupConfig::default().version,
+            VERSION,
+            "default version is this lib crate's own version"
+        );
+        let overlay = StartupConfig {
+            version: "9.9.9",
+            ..Default::default()
+        };
+        assert_eq!(
+            overlay.version, "9.9.9",
+            "a host overlay's version wins over the lib default"
+        );
     }
 }
