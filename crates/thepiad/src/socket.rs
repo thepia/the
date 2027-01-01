@@ -194,6 +194,7 @@ impl OpRegistry {
         r.register(Box::new(ShutdownOp));
         r.register(Box::new(ChildrenOp));
         r.register(Box::new(DaemonsOp));
+        r.register(Box::new(SubjectsOp));
         r.register(Box::new(StallsOp));
         // The provider-plugin ops (SPEC-0009 CAP3/VERB6, WORK-0070): the hub surface a connecting
         // daemon registers a command on and the CLI routes through. A real, always-present capability,
@@ -384,6 +385,32 @@ impl Op for DaemonsOp {
                 .collect();
             drop(mgr);
             ctx.reply(&json!({ "daemons": daemons })).await
+        })
+    }
+}
+
+/// `subjects`: the `use` subject catalog (SPEC-0007 SUBJ6/SUBJ8). thepiad is the first implementing
+/// daemon: it owns the built-in subject registry and serves one row per subject (id, kind, summary, the
+/// config-intent `enabled`, and `installed` for daemon-safe subjects). A **session-bound** subject
+/// (`vscode`, which needs `code` in the user session) comes back `installed: null` for the command to
+/// probe in-session and merge — the daemon cannot read that state. This is the read half of moving the
+/// registry hub-side; the lifecycle ops (activate/deactivate) follow.
+struct SubjectsOp;
+impl Op for SubjectsOp {
+    fn name(&self) -> &'static str {
+        "subjects"
+    }
+    fn handle<'a>(&'a self, mut ctx: OpCtx<'a>) -> OpFuture<'a> {
+        Box::pin(async move {
+            // The registry + env live daemon-side now. `UseEnv::detect` reads the same `~/.thepia`
+            // the daemon runs as the user for, so the config intent it reports is the one source of truth.
+            // Built in a scope so the non-`Send` registry (`dyn Subject`) is dropped before the await.
+            let subjects = {
+                let env = the_use::UseEnv::detect();
+                let reg = the_use::SubjectRegistry::with_builtins();
+                the_use::cmd::subject_rows(&reg, &env)
+            };
+            ctx.reply(&json!({ "subjects": subjects })).await
         })
     }
 }

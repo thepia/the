@@ -1020,6 +1020,7 @@ dependencies = [
  "the-agents",
  "the-config",
  "the-skills",
+ "the-use",
  "tokio",
  "tokio-tungstenite",
  "tractor",

@@ -613,6 +613,35 @@ fn provider_rows(hub: &dyn Hub) -> Vec<(String, String)> {
     }
 }
 
+/// The subject catalog rows the implementing daemon serves (SPEC-0007 SUBJ8): one row per registered
+/// subject with its listing state. A **daemon-safe** subject is probed here, so `installed` is known; a
+/// **session-bound** subject (e.g. `vscode`) is left `installed: null` for the command to probe in the
+/// user session and merge, since a daemon has no session to run `code --list-extensions` in. `enabled`
+/// is the config intent (SUBJ2). Built from the registry on whichever side owns it (thepiad, once the
+/// subjects move there), serialized over the hub's `subjects` op. A pure function of the registry + env.
+pub fn subject_rows(reg: &SubjectRegistry, env: &UseEnv) -> Vec<serde_json::Value> {
+    let enabled = env.enabled_subjects();
+    reg.iter()
+        .map(|s| {
+            let on = enabled.iter().any(|e| e == s.id());
+            if s.session_bound() {
+                serde_json::json!({
+                    "id": s.id(), "kind": s.kind(), "summary": s.summary(),
+                    "enabled": on, "session_bound": true,
+                    "installed": serde_json::Value::Null,
+                })
+            } else {
+                let p = s.probe(env);
+                serde_json::json!({
+                    "id": s.id(), "kind": s.kind(), "summary": s.summary(),
+                    "enabled": on, "session_bound": false,
+                    "installed": p.installed, "detail": p.detail,
+                })
+            }
+        })
+        .collect()
+}
+
 /// Pure: parse the `daemons` op reply `{"daemons":[{"name","state",...}]}` into `(name, state)` pairs.
 fn parse_daemons(reply: &serde_json::Value) -> Vec<(String, String)> {
     reply
@@ -840,6 +869,34 @@ mod tests {
             text.contains("weather"),
             "lists the stopped provider: {text}"
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn subject_rows_probe_daemon_safe_and_defer_session_bound() {
+        let home = temp_home("rows");
+        let env = UseEnv::at(&home);
+        env.set_enabled("claude", true).unwrap();
+        let reg = SubjectRegistry::with_builtins();
+        let rows = subject_rows(&reg, &env);
+
+        let by_id = |id: &str| {
+            rows.iter()
+                .find(|r| r["id"] == id)
+                .unwrap_or_else(|| panic!("row {id} present"))
+                .clone()
+        };
+        // vscode is session-bound: no daemon-side probe, installed left null for the command to fill.
+        let vscode = by_id("vscode");
+        assert_eq!(vscode["session_bound"], true);
+        assert!(vscode["installed"].is_null(), "session-bound left unprobed");
+        // claude/gemini are daemon-safe: probed here, installed is a concrete bool.
+        let claude = by_id("claude");
+        assert_eq!(claude["session_bound"], false);
+        assert!(claude["installed"].is_boolean(), "daemon-safe is probed");
+        // enabled reflects the config intent (SUBJ2).
+        assert_eq!(claude["enabled"], true);
+        assert_eq!(by_id("gemini")["enabled"], false);
         let _ = std::fs::remove_dir_all(&home);
     }
 
