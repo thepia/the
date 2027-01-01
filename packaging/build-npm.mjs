@@ -5,22 +5,31 @@
 // no CDN or postinstall download exists. This script is the single source of truth for the target set
 // and keeps every version pinned to the Rust workspace version in Cargo.toml.
 //
-// Usage:
-//   node scripts/build-npm.mjs sync                       # pin launcher version + optionalDependencies to Cargo.toml
-//   node scripts/build-npm.mjs platform <triple> <binary> # build npm/platforms/<pkg> from one built binary
-//   node scripts/build-npm.mjs assemble [--from <dir>]    # sync + build every platform whose binary is present
-//   node scripts/build-npm.mjs pack                       # npm pack launcher + platform packages into npm/dist
+// This is the SINGLE SOURCE for the npm launcher + platform packaging. `the` keeps it here for
+// transparency (the public definition of what `npm install thepia` delivers) but does NOT publish: the
+// `cli` repo consumes this script at a pinned `the` revision, points `--from` at its own built binaries,
+// and runs the credentialed publish. See packaging/README.md.
 //
-// `<dir>` defaults to `target/<triple>/release`. `assemble` skips targets whose binary is absent, so CI
-// can run it after a partial build matrix and a developer can run it with just the host target built.
+// Usage (paths are relative to the repo root that contains this `packaging/` dir):
+//   node packaging/build-npm.mjs sync                       # pin launcher version + optionalDependencies to Cargo.toml
+//   node packaging/build-npm.mjs platform <triple> <binary> # build packaging/npm/platforms/<pkg> from one binary
+//   node packaging/build-npm.mjs assemble [--from <dir>]    # sync + build every platform whose binary is present
+//   node packaging/build-npm.mjs pack                       # npm pack launcher + platform packages into npm/dist
+//
+// `<dir>` defaults to `target/<triple>/release` under the repo root; a consumer (cli, cargo-dist) passes
+// `--from` at its own layout (e.g. `target/<triple>/dist`). `assemble` skips targets whose binary is
+// absent, so CI can run it after a partial build matrix and a developer with just the host target built.
 
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const npmDir = join(repoRoot, "npm");
+// This script lives in <repo>/packaging/. The npm recipe is packaging/npm/*; built binaries + Cargo.toml
+// + LICENSE-* are at the repo root (one level up), so target/<triple>/… resolves against the repo root.
+const pkgDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(pkgDir, "..");
+const npmDir = join(pkgDir, "npm");
 const launcherDir = join(npmDir, "thepia");
 const platformsDir = join(npmDir, "platforms");
 const distDir = join(npmDir, "dist");
@@ -74,7 +83,7 @@ function platformManifest(target, version, registry) {
     version,
     description: `Prebuilt \`thepia\` CLI binary for ${target.os}/${target.cpu}.`,
     homepage: "https://thepia.com",
-    repository: { type: "git", url: "git+https://github.com/Thepia/the.git", directory: "npm/platforms" },
+    repository: { type: "git", url: "git+https://github.com/Thepia/the.git", directory: "packaging/npm/platforms" },
     license: "MIT OR Apache-2.0",
     engines: { node: ">=16" },
     os: [target.os],

@@ -48,6 +48,10 @@ pub enum SkillsCmd {
         /// own skills are still included unless `--no-user`).
         path: Option<PathBuf>,
     },
+    /// Cross-check what each installed assistant actually loads (via its own CLI) against the configured
+    /// source, and surface the differences. Assistants whose CLI exposes no skills list are reported as
+    /// unavailable (today only Gemini exposes one).
+    Audit,
     /// List the lint rules `the skills lint` can emit: code, severity, gate, and what each checks.
     Rules,
     /// Lint skills for agent loadability, spec conformance, broken local links, and security hazards.

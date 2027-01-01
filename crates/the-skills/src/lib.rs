@@ -22,6 +22,7 @@
 //! - [`cli`] / [`cmd`]: the command's arguments, execution, and rendering.
 
 pub mod analysis;
+pub mod audit;
 pub mod cli;
 pub mod cmd;
 pub mod fix;
@@ -34,6 +35,7 @@ pub mod resolve;
 pub mod rules;
 pub mod scan;
 pub mod smoke;
+pub mod sync;
 
 pub use cmd::Skills;
 

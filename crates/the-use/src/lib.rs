@@ -11,10 +11,12 @@
 //! - `thepia use +<subject>` — install the feature and configure it to run from then on (enable).
 //! - `thepia use -<subject>` — disable it (stop configuring it to run; the install is left in place).
 //!
-//! Enabled state is recorded in `~/.thepia/config.toml` under `[use] enabled = [...]`, edited in
-//! place so the user's own config and comments survive. A subject's *installed* state is probed from
-//! the system (e.g. the presence of the installed binary), so the two are independent: a feature can
-//! be installed-but-disabled or enabled-but-not-yet-installed, and the listing shows both.
+//! A subject's **intended state** is recorded in `~/.thepia/config.toml` as its [`Intent`]: `[use]
+//! enabled`, `[use] attempted` (begun but unfinished, recorded at attempt time), or `[use] disabled`.
+//! Each subject may also own a `[use.<id>]` detail table beside its intent. The file is edited in place
+//! so the user's own config and comments survive. A subject's *installed* state is probed from the
+//! system (e.g. the presence of the installed binary), independent of intent: a feature can be
+//! installed-but-disabled or enabled-but-not-yet-installed, and the listing shows both.
 //!
 //! The first subject is [`vscode::VscodeExtension`] (the thepiad agent-config LSP, WORK-0046
 //! #6). It installs via the phased "front door" model: it places the `thepiad` binary on a stable
@@ -25,8 +27,11 @@ use std::path::PathBuf;
 
 use command::diag::Diagnostic;
 
+pub mod claude;
 pub mod cli;
 pub mod cmd;
+pub mod gemini;
+pub mod grant;
 pub mod install;
 pub mod register;
 pub mod service;
@@ -83,6 +88,21 @@ impl SubjectOutcome {
     }
 }
 
+/// A subject's **intended state** in `~/.thepia/config.toml` (SPEC-0007 SUBJ2, ADR-0011): the user's
+/// declared commitment, recorded **at attempt time** and independent of what a probe finds on the
+/// machine. `doctor` reconciles the *intended* set (enabled + attempted) against reality, so a setup
+/// that was begun but did not complete is never silently lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// Fully set up and committed to run (`[use] enabled`).
+    Enabled,
+    /// `use +X` was attempted but setup did not complete, so it needs the user to finish
+    /// (`[use] attempted`). Still part of the intended set `doctor` reports on.
+    Attempted,
+    /// Explicitly turned off (`[use] disabled`); a bare `use` leaves it alone.
+    Disabled,
+}
+
 /// One installable/enable-able feature. The registry holds these as trait objects and routes by
 /// [`id`](Subject::id); adding a feature is one `register`, not a dispatch arm.
 pub trait Subject {
@@ -122,6 +142,15 @@ pub trait Subject {
 
     /// Stop configuring the feature to run (disable). The install is left in place.
     fn deactivate(&self, env: &UseEnv) -> Result<SubjectOutcome, Diagnostic>;
+
+    /// An optional health check, mapping this subject's current state into the shared doctor check
+    /// schema (SPEC-0007 DOC9 / SUBJ4; ADR-0011). `None` (the default) means the subject contributes no
+    /// doctor row. `doctor` calls this only for subjects in the intended set (enabled/attempted), so it
+    /// reconciles what the user committed to against reality. The check reports, it does not mutate; the
+    /// safe repair is `activate` with `cx.attention = false` (DOC10), run by `doctor --fix`.
+    fn check(&self, _env: &UseEnv) -> Option<command::check::Check> {
+        None
+    }
 }
 
 /// The built-in registry of use subjects. One source of truth for routing, listing, and the drift
@@ -142,7 +171,11 @@ impl SubjectRegistry {
     /// The registry with every built-in subject registered.
     pub fn with_builtins() -> Self {
         Self {
-            subjects: vec![Box::new(vscode::VscodeExtension)],
+            subjects: vec![
+                Box::new(vscode::VscodeExtension),
+                Box::new(claude::Claude),
+                Box::new(gemini::Gemini),
+            ],
         }
     }
 
@@ -176,6 +209,20 @@ impl SubjectRegistry {
     /// The registered subject ids, in registration order.
     pub fn ids(&self) -> Vec<&'static str> {
         self.subjects.iter().map(|s| s.id()).collect()
+    }
+
+    /// The doctor checks contributed by the **intended** subjects (SPEC-0007 DOC9): for each subject the
+    /// user committed to (enabled **or** attempted, SUBJ2) that opts into a [`Subject::check`], its
+    /// `Check`. Including `attempted` is the point: a setup begun but not finished still gets reconciled,
+    /// not dropped. The binary composes these into the `doctor` report, keeping the use->doctor seam at
+    /// the shared `Check` type with no cross-crate dependency (ADR-0011).
+    pub fn intended_checks(&self, env: &UseEnv) -> Vec<command::check::Check> {
+        let intended = env.intended_subjects();
+        self.subjects
+            .iter()
+            .filter(|s| intended.iter().any(|e| e == s.id()))
+            .filter_map(|s| s.check(env))
+            .collect()
     }
 }
 
@@ -372,6 +419,22 @@ impl UseEnv {
         self.read_list("disabled")
     }
 
+    /// The subject ids whose setup was **attempted** but did not complete (`[use] attempted = [...]`,
+    /// SUBJ2). They need the user to finish (`use +<id>`), and `doctor` still reconciles them.
+    pub fn attempted_subjects(&self) -> Vec<String> {
+        self.read_list("attempted")
+    }
+
+    /// The **intended** set the user committed to: enabled ∪ attempted (ADR-0011). This is what `doctor`
+    /// reconciles against reality, so a begun-but-unfinished setup is reported rather than dropped.
+    pub fn intended_subjects(&self) -> Vec<String> {
+        let mut set = self.enabled_subjects();
+        set.extend(self.attempted_subjects());
+        set.sort();
+        set.dedup();
+        set
+    }
+
     fn read_list(&self, key: &str) -> Vec<String> {
         std::fs::read_to_string(self.config_path())
             .ok()
@@ -380,10 +443,38 @@ impl UseEnv {
             .unwrap_or_default()
     }
 
-    /// Record `id` as enabled (`on = true`) or disabled (`on = false`) in `~/.thepia/config.toml`,
-    /// editing the file in place so any other config and the user's comments are preserved. Creates
-    /// `~/.thepia` and the file if absent. Both arrays are kept sorted and deduplicated.
+    /// A per-subject config value `[use.<id>] <key>` (SUBJ3): the detail a subject owns beyond its bare
+    /// intent, read as a string. `None` if the file, the `[use.<id>]` table, or the key is absent. The
+    /// central store is **lenient** (SPEC-0009 CAP7): an unknown table or malformed value reads as
+    /// absent, never an error. Writing detail lands with the first subject that needs to persist it.
+    pub fn subject_detail(&self, id: &str, key: &str) -> Option<String> {
+        let text = std::fs::read_to_string(self.config_path()).ok()?;
+        let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+        doc.get("use")?
+            .get(id)?
+            .get(key)?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    /// Record `id` as enabled (`on = true`) or disabled (`on = false`), the two-state convenience over
+    /// [`set_state`](Self::set_state).
     pub fn set_enabled(&self, id: &str, on: bool) -> std::io::Result<()> {
+        self.set_state(
+            id,
+            if on {
+                Intent::Enabled
+            } else {
+                Intent::Disabled
+            },
+        )
+    }
+
+    /// Record `id`'s [`Intent`] in `~/.thepia/config.toml` (SUBJ2), editing the file in place so other
+    /// config, the user's comments, and any `[use.<id>]` detail tables are preserved. Creates `~/.thepia`
+    /// and the file if absent. `id` is moved into exactly one of the `enabled`/`attempted`/`disabled`
+    /// arrays; an array left empty is removed so the file stays clean. Arrays are sorted and deduplicated.
+    pub fn set_state(&self, id: &str, intent: Intent) -> std::io::Result<()> {
         use toml_edit::{Array, DocumentMut, Item, Value, value};
 
         std::fs::create_dir_all(self.thepia_dir())?;
@@ -393,11 +484,15 @@ impl UseEnv {
             .and_then(|t| t.parse::<DocumentMut>().ok())
             .unwrap_or_default();
 
-        // Ensure a `[use]` table exists, then move `id` between its two arrays.
+        // Ensure a `[use]` table exists, then move `id` into exactly one of its three intent arrays.
         if !doc.contains_key("use") {
             doc["use"] = Item::Table(toml_edit::Table::new());
         }
-        for (key, member) in [("enabled", on), ("disabled", !on)] {
+        for (key, member) in [
+            ("enabled", intent == Intent::Enabled),
+            ("attempted", intent == Intent::Attempted),
+            ("disabled", intent == Intent::Disabled),
+        ] {
             let mut set = list(&doc, key);
             set.retain(|s| s != id);
             if member {
@@ -405,11 +500,23 @@ impl UseEnv {
             }
             set.sort();
             set.dedup();
+            if set.is_empty() {
+                if let Some(t) = doc["use"].as_table_mut() {
+                    t.remove(key);
+                }
+                continue;
+            }
             let mut arr = Array::new();
             for s in set {
                 arr.push(Value::from(s));
             }
             doc["use"][key] = value(arr);
+        }
+        // Keep `[use]`'s intent arrays (leaf values) ahead of any `[use.<id>]` detail sub-table, so the
+        // serialized TOML is valid regardless of the order keys were written in (a leaf emitted after a
+        // sub-table header would otherwise parse as belonging to that sub-table).
+        if let Some(t) = doc["use"].as_table_mut() {
+            t.sort_values();
         }
 
         std::fs::write(&path, doc.to_string())
@@ -449,6 +556,47 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
 mod registry_tests {
     use super::*;
 
+    // `intended_checks` surfaces subjects in the config's intended set (enabled OR attempted), and only
+    // those that opt into a `check`. Exercises the `claude` subject's health check end to end (its
+    // `~/.claude` present, source `~/.agents` present but not granted -> a `use-claude` Warn check), and
+    // proves an *attempted* subject is reconciled too (SUBJ2), not just an enabled one.
+    #[test]
+    fn intended_checks_cover_enabled_and_attempted_subjects() {
+        let home =
+            std::env::temp_dir().join(format!("the-use-intended-checks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::create_dir_all(home.join(".agents").join("skills")).unwrap();
+        let env = UseEnv::at(&home);
+        let reg = SubjectRegistry::with_builtins();
+
+        assert!(
+            reg.intended_checks(&env).is_empty(),
+            "nothing intended -> no checks"
+        );
+
+        env.set_enabled("claude", true).unwrap();
+        let checks = reg.intended_checks(&env);
+        assert!(
+            checks.iter().any(|c| c.id == "use-claude"),
+            "enabled claude contributes a check: {checks:?}"
+        );
+        assert!(
+            !checks.iter().any(|c| c.id == "use-gemini"),
+            "gemini is neither enabled nor attempted, so it is not checked"
+        );
+
+        // A subject whose setup was only *attempted* is still reconciled by doctor (SUBJ2).
+        env.set_state("gemini", Intent::Attempted).unwrap();
+        let checks = reg.intended_checks(&env);
+        assert!(
+            checks.iter().any(|c| c.id == "use-gemini"),
+            "attempted gemini contributes a check: {checks:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A stand-in for a cli-overlay subject (identity/iCloud/mesh), registered by composition.
     struct FakeSubject;
     impl Subject for FakeSubject {
@@ -485,12 +633,12 @@ mod registry_tests {
         assert!(reg.get("vscode").is_some(), "built-in still present");
         assert_eq!(
             reg.ids(),
-            vec!["vscode", "identity"],
+            vec!["vscode", "claude", "gemini", "identity"],
             "registration order is listing order (built-ins precede)"
         );
         // A second registration of an id replaces it where it stood.
         let reg = reg.register(Box::new(FakeSubject));
-        assert_eq!(reg.ids(), vec!["vscode", "identity"]);
+        assert_eq!(reg.ids(), vec!["vscode", "claude", "gemini", "identity"]);
         // An empty registry starts with nothing; composition builds it up.
         assert!(SubjectRegistry::new().ids().is_empty());
     }
@@ -540,6 +688,72 @@ mod config_tests {
         // Enabling again takes it back out of the disabled list.
         env.set_enabled("vscode", true).unwrap();
         assert!(env.disabled_subjects().is_empty());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // Intent is three-state (SUBJ2): `id` lives in exactly one of enabled/attempted/disabled, and an
+    // array left empty is removed so the file stays clean. Attempted ⊆ intended; enabled ⊆ intended.
+    #[test]
+    fn intent_is_three_state_and_feeds_the_intended_set() {
+        let home = temp_home("intent");
+        let env = UseEnv::at(&home);
+
+        env.set_state("claude", Intent::Attempted).unwrap();
+        assert_eq!(env.attempted_subjects(), vec!["claude".to_string()]);
+        assert!(env.enabled_subjects().is_empty());
+        assert_eq!(env.intended_subjects(), vec!["claude".to_string()]);
+
+        // Promote to enabled: it leaves `attempted` (now empty, so removed) and enters `enabled`.
+        env.set_state("claude", Intent::Enabled).unwrap();
+        assert!(env.attempted_subjects().is_empty());
+        assert_eq!(env.enabled_subjects(), vec!["claude".to_string()]);
+        let text = std::fs::read_to_string(env.config_path()).unwrap();
+        assert!(!text.contains("attempted"), "empty array removed: {text}");
+
+        // Disable: it leaves `enabled` and enters `disabled`; intended is then empty.
+        env.set_state("claude", Intent::Disabled).unwrap();
+        assert_eq!(env.disabled_subjects(), vec!["claude".to_string()]);
+        assert!(env.intended_subjects().is_empty());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // A hand-authored `[use.<id>]` detail table (SUBJ3) must survive an intent write: the serialized
+    // TOML stays valid (leaf arrays kept ahead of the sub-table header) and the detail is still readable.
+    #[test]
+    fn subject_detail_coexists_with_intent_writes() {
+        let home = temp_home("detail");
+        let env = UseEnv::at(&home);
+        std::fs::create_dir_all(env.thepia_dir()).unwrap();
+        std::fs::write(
+            env.config_path(),
+            "# user config\n[use.agents-repo]\nsource = \"~/work/agents\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            env.subject_detail("agents-repo", "source").as_deref(),
+            Some("~/work/agents")
+        );
+
+        // An intent write must not corrupt the pre-existing detail table.
+        env.set_state("claude", Intent::Enabled).unwrap();
+        let text = std::fs::read_to_string(env.config_path()).unwrap();
+        assert!(
+            text.parse::<toml_edit::DocumentMut>().is_ok(),
+            "still valid TOML after the intent write: {text}"
+        );
+        assert_eq!(
+            env.subject_detail("agents-repo", "source").as_deref(),
+            Some("~/work/agents"),
+            "detail preserved through the intent write: {text}"
+        );
+        assert_eq!(env.enabled_subjects(), vec!["claude".to_string()]);
+        assert!(text.contains("# user config"), "comment preserved: {text}");
+
+        // A missing table or key reads as absent (lenient, CAP7), never a panic.
+        assert!(env.subject_detail("nope", "source").is_none());
+        assert!(env.subject_detail("agents-repo", "nope").is_none());
 
         let _ = std::fs::remove_dir_all(&home);
     }

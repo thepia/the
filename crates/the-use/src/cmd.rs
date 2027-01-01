@@ -451,6 +451,10 @@ pub(crate) fn run_action(
         Action::Enable(id) => {
             let subject = lookup(reg, &id)?;
             let registered = register(env, &cx);
+            // Record the intent at attempt time (SUBJ2): mark `attempted` before the work, so a setup
+            // that errors out (the `?` below) is still tracked for `doctor` to reconcile. A successful
+            // `activate` promotes it to `enabled` (the subjects record that at the end of their setup).
+            let _ = env.set_state(subject.id(), crate::Intent::Attempted);
             let outcome = subject.activate(env, &cx)?;
             details.extend(registered.details);
             details.extend(outcome.details);

@@ -4,8 +4,8 @@ on:
   push:
     branches:
       - main
-  # Every PR runs the whole pipeline as a forced dry-run (build all targets, nix, npm publish --dry-run),
-  # so a release is proven clean before merge. The publish/tag/CDN steps stay gated on dry_run == 'false'.
+  # Every PR runs the whole pipeline as a forced dry-run (build all targets, nix), so a release is proven
+  # clean before merge. The publish/tag/CDN steps stay gated on dry_run == 'false'.
   pull_request:
   workflow_dispatch:
     inputs:
@@ -131,7 +131,7 @@ jobs:
       # `cargo test --workspace` also runs the manifest tripwire (tests/manifests.rs):
       # internal path deps must carry a version and every crates/* dir must be a workspace member.
       - run: cargo test --workspace
-      # No `cargo publish` dry-run: `the` is distributed as binaries (npm / Homebrew / Nix / cdn),
+      # No `cargo publish` dry-run: `the` is distributed as binaries (Homebrew / Nix / cdn),
       # not to crates.io. command / the-skills are internal path deps that are never published,
       # so a crates.io dry-run of the top crate cannot resolve them. If crates.io ever becomes a
       # channel, publish the libs bottom-up and restore a dry-run gated on them being released.
@@ -236,13 +236,6 @@ jobs:
             dist/*.tar.gz
             dist/*.tar.gz.sha256
 
-      - name: Upload raw binary for the npm channel
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: npmbin-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/thepia
-          if-no-files-found: error
-
   nix:
     name: Dry-run Nix flake (${{ matrix.os }})
     needs: [check, gate]
@@ -266,96 +259,9 @@ jobs:
           ./result/bin/the --version
           ./result/bin/the skills list
 
-  npm:
-    # Validate the npm packaging only. The REAL npm publish is a manual, dev-machine step
-    # (`just npm-publish-release <ver>`): npmjs.org 2FA requires a one-time password a CI token cannot
-    # supply (EOTP), and npm is the manual sign-off channel in the two-stage release approach.
-    name: npm package (validate)
-    needs: [check, gate, build]
-    if: needs.check.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Download raw binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: npmbin-*
-          path: npm-binaries
-
-      - name: Stage binaries by target triple
-        run: |
-          mkdir -p dist-bin
-          for d in npm-binaries/npmbin-*; do
-            triple="${d#npm-binaries/npmbin-}"
-            mkdir -p "dist-bin/${triple}"
-            cp "${d}/thepia" "dist-bin/${triple}/thepia"
-          done
-          ls -R dist-bin
-
-      - name: Assemble launcher + platform packages
-        run: node scripts/build-npm.mjs assemble --from dist-bin
-
-      # Validate packaging (no token, no publish). Platform packages first so the launcher's
-      # optionalDependencies already resolve once it appears. The real publish is manual: a human runs
-      # `just npm-publish-release <ver>` from a dev machine (npm login supplies the 2FA OTP).
-      - name: Publish dry-run
-        run: |
-          for p in npm/platforms/*/; do npm publish --dry-run "./${p}"; done
-          npm publish --dry-run ./npm/thepia
-
-  # PyPI wheels (WORK-0032): build the binary wheel per target via maturin (bin bindings) and validate
-  # it with twine. Runs for every should_run (PR dry-run + main), mirroring the npm job. The validate
-  # here IS the dry-run; the actual upload is the separate `pypi-publish` job, gated on dry_run==false.
-  pypi:
-    name: PyPI wheel (${{ matrix.target }})
-    needs: [check, gate]
-    if: needs.check.outputs.should_run == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Linux-only dry-run for now. The macOS universal2 wheel (arm64 + x86_64 in one file) is a
-          # cold DOUBLE-arch release compile and overruns the ~15-minute macOS runner cap, because
-          # maturin-action does not use the shared Bunny sccache. It is proven locally and thepia 0.5.0
-          # was published manually; it is wired back (universal2, with warm sccache + `needs: build`)
-          # when automatic PyPI publishing is turned on.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Build binary wheel (maturin, bin bindings)
-        uses: PyO3/maturin-action@423a6347767a8b16e65c2a7a7042e4a921528da8 # v1
-        with:
-          command: build
-          target: ${{ matrix.target }}
-          args: --release --bindings bin --out dist
-          manylinux: auto
-      - name: Validate wheel (twine check — the PyPI dry-run)
-        run: pipx run twine check dist/*.whl
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: wheel-${{ matrix.target }}
-          path: dist/*.whl
-          if-no-files-found: error
-
-  # NOTE: automatic PyPI publishing is intentionally HELD for now (owner decision). The `pypi` job above
-  # builds + validates the wheels on every run (the dry-run); the REAL upload (a `pypi-publish` job using
-  # PyPI Trusted Publishing / OIDC, gated on dry_run == 'false') is deliberately not wired yet, and is
-  # added when PyPI releases are turned on. thepia 0.5.0 was published manually in the meantime.
+  # npm + PyPI packaging is NOT a `the` concern: the `cli` repo owns the `thepia` npm launcher and the
+  # PyPI wheels (both wrap the built binaries), so `the` does not build, validate, or publish them. `the`
+  # is distributed as binaries via Homebrew / Nix / cdn.thepia.com + the GitHub Release.
 
   package:
     name: Assemble release bundle

@@ -302,14 +302,18 @@ fn skills_shared_between_agents_by_symlink_are_one_entry_and_flagged() {
     )
     .unwrap();
 
+    // With a source repo present (~/.agents here), the link column reports the managed/local/foreign
+    // sharing state (SPEC-0012 AUD1) instead of a bare LINKED yes/no. Both skills live outside the
+    // ~/.agents root (pdf-tools in ~/.claude, review in a shared checkout) yet are reached through a
+    // link, so both classify as `foreign`.
     let o = sb.run(&["skills", "list"]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(
         stdout(&o),
         "\
-NAME       SCOPE    AGENTS                   LINKED  DESCRIPTION
-pdf-tools  user     claude, opencode, goose  yes     Work with PDFs.
-review     project  claude, opencode, goose  yes     Review code.
+NAME       SCOPE    AGENTS                   SHARED   DESCRIPTION
+pdf-tools  user     claude, opencode, goose  foreign  Work with PDFs.
+review     project  claude, opencode, goose  foreign  Review code.
 "
     );
 
@@ -869,4 +873,18 @@ fn beta_corpus_rules_are_gated_behind_the_flag() {
         .find(|d| d["code"] == "redundant-with")
         .unwrap_or_else(|| panic!("redundant-with must appear with --beta: {beta:?}"));
     assert_eq!(red["level"], "warning", "{red:?}");
+}
+
+#[test]
+fn audit_reports_claude_unavailable_and_exits_clean() {
+    // `the skills audit` always runs; Claude has no skills-list command, so it is reported unavailable
+    // regardless of which assistant CLIs are installed on the test machine. Exit is clean (a report).
+    let sb = Sandbox::new();
+    let o = sb.run(&["skills", "audit"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("claude") && stderr(&o).contains("no list of loaded"),
+        "claude reported unavailable: {}",
+        stderr(&o)
+    );
 }

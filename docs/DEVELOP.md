@@ -46,39 +46,29 @@ The release package `thepia` ships three command names from one compiled binary:
 implementation and exports `run()`; `main.rs`, `bin/the.rs`, and `bin/th.rs` are 3-line entrypoints.
 Invoking `the`/`th` re-execs as `thepia`, so `ps`/Activity Monitor show the process as `thepia`.
 
-## npm distribution (`npx thepia`)
+## npm / PyPI distribution (definition here, published by `cli`)
 
-`the` is also published to npm as the unscoped package [`thepia`](https://www.npmjs.com/package/thepia),
-so `npx thepia skills lint` works with only Node installed. Per **ADR-0004** the binaries ship over the
-npm registry channel (no CDN, no postinstall download), so it installs behind registry-proxying corporate
-firewalls. Layout under [`npm/`](../npm/):
+The `thepia` npm launcher (`npx thepia …`) and the PyPI wheels (`pip install thepia`) wrap the prebuilt
+binaries (no CDN, no postinstall download; per **ADR-0004** they ship over the registry channel, so they
+install behind registry-proxying corporate firewalls). `the` keeps the **package definitions** for
+transparency but does **not** publish them — the `cli` repo is the publisher (it consumes these at a pinned
+`the` revision, injects its own version + binaries, and runs the credentialed push). `the` itself ships via
+Homebrew / Nix / cdn.thepia.com + the GitHub Release.
 
-- `npm/thepia/` — the tracked launcher package. It carries **no binary**: just `bin/the.js` (a Node
-  shim) and a `package.json` whose `bin` maps `thepia`/`the`/`th` to the shim and whose
-  `optionalDependencies` list the per-platform packages.
-- `npm/platforms/<pkg>/` — generated, git-ignored. One package per target
-  (`@thepia/cli-{darwin-arm64,darwin-x64,linux-x64,linux-arm64}`), each declaring matching `os`/`cpu`
-  and carrying the prebuilt binary (named `thepia`).
+The definitions live under [`packaging/`](../packaging/) (see [packaging/README.md](../packaging/README.md)):
 
-npm installs **only** the platform package whose `os`/`cpu` match the machine (optional-dep gating), so a
-user downloads just their platform's binary. `bin/the.js` resolves that binary with `require.resolve` and
-execs it, passing argv/stdio/exit through. Unsupported platforms (Windows, musl/Alpine, other CPUs) print
-a `cargo` / Nix install message.
+- `packaging/npm/thepia/` — the launcher package: no binary, just `bin/the.js` (a Node shim) and a
+  `package.json` whose `bin` maps `thepia`/`the`/`th` to the shim and whose `optionalDependencies` list the
+  per-platform packages. At install npm pulls **only** the platform package whose `os`/`cpu` match
+  (optional-dep gating); the shim resolves the binary via `require.resolve` and execs it. Unsupported
+  platforms print a `cargo` / Nix install message.
+- `packaging/build-npm.mjs` — the single source of truth for the target set; parameterized by `--from` so a
+  consumer points it at its own built-binary layout. Pins every version to the `Cargo.toml` workspace version.
+- `packaging/pyproject.toml` — the PyPI package identity (name, version-from-crate, license, classifiers,
+  console scripts). Its maturin block is a reference build that recompiles; `cli` reads the identity and
+  hand-assembles the wheel around already-built binaries instead.
 
-[`scripts/build-npm.mjs`](../scripts/build-npm.mjs) is the single source of truth for the target set and
-pins every version to the `Cargo.toml` workspace version:
-
-| Command | Description |
-|---|---|
-| `just npm-sync` | Pin the launcher version + `optionalDependencies` to `Cargo.toml` |
-| `just npm-pack` | Release-build, assemble the host platform package, and `npm pack` into `npm/dist` |
-| `just npm-smoke` | Publish to a throwaway local verdaccio and run `npx thepia@<pre> skills list` against it (nothing touches npmjs.org) |
-| `just npm-publish-release <ver> [--tag t] [--dry-run]` | Dev-machine npm publish of a built release (downloads the RC's binaries from the GitHub Release) |
-| `node scripts/build-npm.mjs platform <triple> <binary>` | Build one platform package from a built binary |
-| `node scripts/build-npm.mjs assemble --from <dir>` | Build every platform whose `<dir>/<triple>/thepia` exists |
-
-npm is published from a dev machine, not CI (`npm login` supplies the 2FA OTP CI can't). Run
-`npm login` once, then `just npm-publish-release <version>`; `--dry-run` validates without auth.
+There are no `just npm-*` / `just pypi-*` targets here and no publish step in CI: publishing is cli's.
 
 ## Codebase layout
 
@@ -137,10 +127,9 @@ new commands consistent with the existing ones.
 - **A changelog section for every version** ([CHANGELOG.md](../CHANGELOG.md)): it is what the release is
   described with, so write it for users. `just changelog` checks it, locally and in CI.
 - **Release dry-run on every PR** ([release.yml](../.github/workflows/release.yml)): PRs run the whole
-  release pipeline as a forced dry-run (cross-build all 4 targets, binary smoke tests, Nix build, and
-  `npm publish --dry-run` for the launcher + every platform package), so a clean release is proven
-  before merge. The publish/tag/CDN/npm-publish steps stay gated on `dry_run == 'false'`, so a PR never
-  publishes. Note: a dry-run does not authenticate, so it cannot verify publish credentials or signing.
+  release pipeline as a forced dry-run (cross-build all 4 targets, binary smoke tests, Nix build), so a
+  clean release is proven before merge. The publish/tag/CDN steps stay gated on `dry_run == 'false'`, so a
+  PR never publishes. Note: a dry-run does not authenticate, so it cannot verify publish credentials or signing.
   To dry-run manually on a branch: dispatch **Release** with `dry_run=true` (the default).
 
 ## Contributing

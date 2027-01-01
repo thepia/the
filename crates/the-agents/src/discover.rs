@@ -189,6 +189,11 @@ fn build_def(path: PathBuf, raw: &str, scope: Scope, assistant: &'static Assista
     let parent = path.parent().unwrap_or(Path::new("."));
     let is_plugin = in_plugin(&path);
     let findings = lint::lint(&parsed, raw, &file_stem, parent, assistant, is_plugin);
+    // The first symlink on the path (file / `agents` dir / `.claude` dir): depth 3 covers a link made
+    // at any of those levels. With the canonical path (where the file truly lives), this classifies the
+    // definition against the configured source in `AgentDef::link_state`.
+    let link = the_skills::sync::first_link(&path, 3);
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     AgentDef {
         name,
         file_stem,
@@ -198,6 +203,8 @@ fn build_def(path: PathBuf, raw: &str, scope: Scope, assistant: &'static Assista
         parsed,
         findings,
         is_plugin,
+        link,
+        canonical,
     }
 }
 

@@ -42,6 +42,15 @@ pub enum AgentsCmd {
     },
     /// List the lint rules `the agents lint` can emit: code, severity, gate, and what each checks.
     Rules,
+    /// Promote a stranded (assistant-only) definition into the shared source repo and symlink it back,
+    /// so it becomes shared and version-controlled. Dry-run by default; pass `--apply` to perform it.
+    Induct {
+        /// The stranded agent's name (frontmatter `name`, or its file stem).
+        name: String,
+        /// Perform the move and re-link (otherwise only describe what would happen).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Lint agent definitions for loadability, delegation quality, field validity, and security.
     Lint {
         /// An agent name to lint one definition, OR a relative or absolute PATH (one containing `/`,

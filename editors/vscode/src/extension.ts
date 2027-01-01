@@ -13,7 +13,6 @@
 // disable us. Activation is language-agnostic and lazy: the server starts the first time a file we lint is
 // actually open, so a re-typed file still triggers us and idle windows spawn nothing.
 
-import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -26,6 +25,7 @@ import {
 } from "vscode-languageclient/node";
 import { isLintFile, lintSelector } from "./fileKinds";
 import { watchBinary } from "./binaryWatch";
+import { resolveServerCommand } from "./resolveCommand";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
@@ -53,27 +53,14 @@ let intentionalStop = false;
 // The resolved server command path, remembered so a start-failure warning can name it.
 let resolvedCommand = "the";
 
-// Resolve the server command (the `the` CLI; the editor runs `the proxy lsp`). The extension ships a
-// BUNDLED `the` + `thepiad` under `bin/` so it is self-contained and immune to PATH gaps and to the
-// `~/.thepia/bin/thepia` re-exec collision with the cli `.app` (a different product). Resolution:
-//   - an explicit, non-default `serverPath` is honored verbatim (leading `~` expanded);
-//   - in DEVELOPMENT (F5 Extension Host) always the bundled binary, never a stale `~/.thepia/bin`;
-//   - otherwise prefer the installed `~/.thepia/bin/the`, falling back to the bundled binary.
-// TODO(WORK-0098): make this TRUE latest-wins by version within the SAME variant (channel), comparing
-// the bundled vs installed `the` and running the newer, instead of the current installed-first order.
+// Resolve the server command (the `the` CLI; the editor runs `the proxy lsp`). The decision lives in the
+// pure, unit-tested resolveServerCommand (src/resolveCommand.ts, tested in test/resolveCommand.test.ts);
+// this thin wrapper only adapts the vscode ExtensionContext into its plain inputs.
 function resolveCommand(context: vscode.ExtensionContext, configured: string): string {
-  if (configured && configured !== "the") {
-    return configured.startsWith("~/")
-      ? path.join(os.homedir(), configured.slice(2))
-      : configured;
-  }
-  const bundled = path.join(context.extensionUri.fsPath, "bin", "the");
-  if (context.extensionMode === vscode.ExtensionMode.Development) {
-    return bundled;
-  }
-  const installed = path.join(os.homedir(), ".thepia", "bin", "the");
-  if (fs.existsSync(installed)) return installed;
-  return fs.existsSync(bundled) ? bundled : "the";
+  return resolveServerCommand(configured, {
+    extensionPath: context.extensionUri.fsPath,
+    isDevelopment: context.extensionMode === vscode.ExtensionMode.Development,
+  });
 }
 
 function makeClient(command: string): LanguageClient {

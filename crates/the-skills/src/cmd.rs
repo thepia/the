@@ -14,7 +14,8 @@ use crate::installed::installed_agents;
 use crate::locate::{Env, SearchRoot, plan, plan_for};
 use crate::parse::{Problem, ProblemKind};
 use crate::resolve::{Catalog, RootInfo, Skill, Status, build, build_for};
-use crate::{Agent, Scope, bundled_files};
+use crate::sync::{LinkState, Source};
+use crate::{Agent, Scope, audit, bundled_files};
 use command::diag::{Diagnostic, Exit, Level, summarize};
 use command::output::Format;
 use command::style::{self, Term};
@@ -85,6 +86,12 @@ const DESCRIPTORS: &[CommandDescriptor] = &[
         group: "skills",
         tier: Tier::Core,
         summary: "lint skills for loadability, spec, links, security",
+    },
+    CommandDescriptor {
+        path: "skills audit",
+        group: "skills",
+        tier: Tier::Aux,
+        summary: "cross-check what each assistant loads against the source",
     },
     CommandDescriptor {
         path: "skills rules",
@@ -167,6 +174,7 @@ fn build_skills(args: SkillsArgs, format: Format, h: Human) -> Result<Built, Dia
             let search = with_positional(&args.search, path);
             build_dirs(&search)
         }
+        Some(SkillsCmd::Audit) => build_audit(),
         Some(SkillsCmd::Rules) => build_rules(),
         Some(SkillsCmd::Lint {
             target,
@@ -585,7 +593,16 @@ fn build_list(
     if skills.is_empty() {
         findings.push(no_skills_note(&cat));
     }
-    let report = present_list(&skills, &cat.agents, &cat.roots, form, h, beta);
+    let source = Source::resolve(None);
+    let report = present_list(
+        &skills,
+        &cat.agents,
+        &cat.roots,
+        source.as_ref(),
+        form,
+        h,
+        beta,
+    );
     Ok(Built {
         report,
         notices,
@@ -600,20 +617,21 @@ fn present_list(
     skills: &[&Skill],
     agents: &[Agent],
     roots: &[RootInfo],
+    source: Option<&Source>,
     form: ListForm,
     h: Human,
     beta: bool,
 ) -> Report {
     match form {
-        ListForm::Tabular => present_tabular(skills, roots),
-        ListForm::Prose => present_prose_single(skills, agents, roots, h, beta),
-        ListForm::ByScope => present_prose_by_scope(skills, roots, h, beta),
+        ListForm::Tabular => present_tabular(skills, roots, source),
+        ListForm::Prose => present_prose_single(skills, agents, roots, source, h, beta),
+        ListForm::ByScope => present_prose_by_scope(skills, roots, source, h, beta),
     }
 }
 
-fn present_tabular(skills: &[&Skill], roots: &[RootInfo]) -> Report {
+fn present_tabular(skills: &[&Skill], roots: &[RootInfo], source: Option<&Source>) -> Report {
     Report::new()
-        .table("skills", skills_table(skills))
+        .table("skills", skills_table(skills, source))
         .json_only("searched", Block::Table(roots_table(roots)))
 }
 
@@ -808,6 +826,7 @@ fn present_prose_single(
     skills: &[&Skill],
     agents: &[Agent],
     roots: &[RootInfo],
+    source: Option<&Source>,
     h: Human,
     beta: bool,
 ) -> Report {
@@ -824,11 +843,17 @@ fn present_prose_single(
         report = report.human_only("issues", Block::Text(summary));
     }
     report
-        .json_only("skills", Block::Table(skills_table(skills)))
+        .json_only("skills", Block::Table(skills_table(skills, source)))
         .json_only("searched", Block::Table(roots_table(roots)))
 }
 
-fn present_prose_by_scope(skills: &[&Skill], roots: &[RootInfo], h: Human, beta: bool) -> Report {
+fn present_prose_by_scope(
+    skills: &[&Skill],
+    roots: &[RootInfo],
+    source: Option<&Source>,
+    h: Human,
+    beta: bool,
+) -> Report {
     let mut report = Report::new();
     for scope in [Scope::Project, Scope::User, Scope::System, Scope::Dir] {
         let group: Vec<&Skill> = skills
@@ -848,32 +873,49 @@ fn present_prose_by_scope(skills: &[&Skill], roots: &[RootInfo], h: Human, beta:
         report = report.human_only("issues", Block::Text(summary));
     }
     report
-        .json_only("skills", Block::Table(skills_table(skills)))
+        .json_only("skills", Block::Table(skills_table(skills, source)))
         .json_only("searched", Block::Table(roots_table(roots)))
 }
 
-fn skills_table(skills: &[&Skill]) -> Table {
+/// The per-skill table. When a source repo is configured (SPEC-0012 CFG6), the link column reports the
+/// managed / local / foreign state (AUD1) under a `SHARED` header, and JSON carries a `state` field; with
+/// no source it falls back to the plain `LINKED` yes/no (so an unconfigured machine sees unchanged output,
+/// and a consumer can tell "foreign" from "linked, source unknown").
+fn skills_table(skills: &[&Skill], source: Option<&Source>) -> Table {
+    let link_header = if source.is_some() { "SHARED" } else { "LINKED" };
     let mut t = Table::new(vec![
         Column::new("name", "NAME"),
         Column::new("scope", "SCOPE"),
         Column::new("agents", "AGENTS"),
-        Column::new("linked", "LINKED"),
+        Column::new("linked", link_header),
         Column::new("description", "DESCRIPTION").max_width(DESCRIPTION_WIDTH),
         Column::json_only("path"),
         Column::json_only("dir"),
+        Column::json_only("state"),
         Column::json_only("status"),
         Column::json_only("locations"),
         Column::json_only("lint"),
     ]);
     for s in skills {
+        let link_cell = if source.is_some() {
+            Cell::from(s.link_state(source).label())
+        } else {
+            Cell::Bool(s.linked())
+        };
+        // JSON always exposes the classification when a source is configured; `null` otherwise.
+        let state_json = match source {
+            Some(_) => json!(s.link_state(source).label()),
+            None => Value::Null,
+        };
         t.push(vec![
             s.name.clone().into(),
             s.scope.as_str().into(),
             agent_list(&s.loaded_by()).into(),
-            Cell::Bool(s.linked()),
+            link_cell,
             Cell::opt(s.description()),
             s.path.clone().into(),
             s.dir().to_path_buf().into(),
+            Cell::Json(state_json),
             Cell::Json(status_json(s)),
             Cell::Json(locations_json(s)),
             Cell::Json(json!(s.lint)),
@@ -934,6 +976,147 @@ fn build_rules() -> Result<Built, Diagnostic> {
         mode: DiagMode::Stream,
         exit: 0,
     })
+}
+
+/// `the skills audit` (SPEC-0012 AUD2): for each assistant whose CLI lists the skills it loads, invoke
+/// it, parse, and classify each reported skill against the configured source; report the inverse (source
+/// skills the assistant did not report) as a note. An assistant with no list command is reported
+/// unavailable, never faked. It reads the assistant's CLI; it never mutates (AUD3). (Agent definitions
+/// are not CLI-auditable on any assistant, so the audit is skills-only.)
+fn build_audit() -> Result<Built, Diagnostic> {
+    let source = Source::resolve(None);
+    let mut notices = Vec::new();
+    if source.is_none() {
+        notices.push(
+            Diagnostic::warning("audit-no-source", "no source repo is configured")
+                .help("configure one with `the use agents-repo`, or set `agents.source`; the audit still lists what each assistant loads, but cannot classify it against a source"),
+        );
+    }
+
+    let mut table = Table::new(vec![
+        Column::new("assistant", "ASSISTANT"),
+        Column::new("name", "NAME"),
+        Column::new("enabled", "ENABLED"),
+        Column::new("state", "STATE"),
+        Column::new("location", "LOCATION"),
+    ]);
+
+    for a in audit::AUDITORS {
+        let Some(cmd) = a.list_cmd else {
+            notices.push(Diagnostic::note(
+                "audit-unavailable",
+                format!(
+                    "{}: its CLI exposes no list of loaded skills; use `the skills lint` for the map-derived view",
+                    a.assistant_id
+                ),
+            ));
+            continue;
+        };
+        let output = std::process::Command::new(cmd[0]).args(&cmd[1..]).output();
+        let stdout = match output {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => {
+                notices.push(
+                    Diagnostic::warning(
+                        "audit-command-failed",
+                        format!("{}: `{}` failed", a.assistant_id, cmd.join(" ")),
+                    )
+                    .cause(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                );
+                continue;
+            }
+            Err(_) => {
+                notices.push(Diagnostic::note(
+                    "audit-skip",
+                    format!(
+                        "{}: `{}` not found; assistant not installed here",
+                        a.assistant_id, cmd[0]
+                    ),
+                ));
+                continue;
+            }
+        };
+
+        let audited = audit::cross_check((a.parse)(&stdout), source.as_ref());
+        let managed = audited
+            .iter()
+            .filter(|x| x.state == LinkState::Managed)
+            .count();
+        let foreign = audited
+            .iter()
+            .filter(|x| x.state == LinkState::Foreign)
+            .count();
+        let reported: std::collections::HashSet<&str> =
+            audited.iter().map(|x| x.item.name.as_str()).collect();
+        for x in &audited {
+            table.push(vec![
+                a.assistant_id.into(),
+                x.item.name.clone().into(),
+                Cell::Bool(x.item.enabled),
+                x.state.label().into(),
+                x.item.location.display().to_string().into(),
+            ]);
+        }
+        notices.push(Diagnostic::note(
+            "audit-summary",
+            format!(
+                "{}: {} loaded ({} from source, {} foreign)",
+                a.assistant_id,
+                audited.len(),
+                managed,
+                foreign
+            ),
+        ));
+        if let Some(src) = &source {
+            let missing = source_skills_not_reported(src, &reported);
+            if !missing.is_empty() {
+                notices.push(
+                    Diagnostic::note(
+                        "audit-not-loaded",
+                        format!(
+                            "{}: {} source skill(s) not reported by it: {}",
+                            a.assistant_id,
+                            missing.len(),
+                            missing.join(", ")
+                        ),
+                    )
+                    .help(format!(
+                        "it may not be reading the source; check `the use {}` granted access",
+                        a.assistant_id
+                    )),
+                );
+            }
+        }
+    }
+
+    Ok(Built {
+        report: Report::new().table("audit", table),
+        notices,
+        findings: Vec::new(),
+        mode: DiagMode::Stream,
+        exit: 0,
+    })
+}
+
+/// Source skill directory names (`<source>/skills/*`) not present in `reported`, sorted. Surfaces the
+/// inverse of the audit: skills the source projects but the assistant did not report loading.
+fn source_skills_not_reported(
+    src: &Source,
+    reported: &std::collections::HashSet<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(src.root().join("skills")) {
+        for e in entries.flatten() {
+            if e.path().is_dir()
+                && let Some(name) = e.file_name().to_str()
+                && !reported.contains(name)
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// One row per [`crate::rules::RULES`] entry. The JSON form is the machine-readable surface a
@@ -1028,8 +1211,9 @@ fn build_show(name: &str, search: &SearchArgs) -> Result<Built, Diagnostic> {
     };
 
     let findings = collect_diagnostics(&[skill]);
+    let source = Source::resolve(None);
     Ok(Built {
-        report: show_report(skill),
+        report: show_report(skill, source.as_ref()),
         notices,
         findings,
         mode: DiagMode::Stream,
@@ -1060,7 +1244,7 @@ fn not_found(name: &str, skills: &[&Skill]) -> Diagnostic {
     }
 }
 
-fn show_report(s: &Skill) -> Report {
+fn show_report(s: &Skill, source: Option<&Source>) -> Report {
     let mut rec = Record::new()
         .field("name", s.name.clone())
         .field("description", Cell::opt(s.description().map(str::trim)))
@@ -1068,6 +1252,10 @@ fn show_report(s: &Skill) -> Report {
         .field("path", s.path.clone());
     if s.path != s.canonical {
         rec = rec.field("resolved", s.canonical.clone());
+    }
+    // When a source repo is configured, state the managed/local/foreign standing (SPEC-0012 AUD1).
+    if source.is_some() {
+        rec = rec.field("shared", s.link_state(source).label());
     }
     for (k, v) in &s.parsed.frontmatter {
         if k != "name" && k != "description" {
@@ -1130,25 +1318,44 @@ fn show_report(s: &Skill) -> Report {
         ]);
     }
 
-    let mut locations = Table::new(vec![
+    // With a source configured, each location (and so each assistant that reaches the skill there)
+    // carries its own managed/local/foreign standing (SPEC-0012 AUD1): a link into the source is
+    // managed, a link elsewhere is foreign, a real copy is local.
+    let mut columns = vec![
         Column::new("path", "LOCATION"),
         Column::new("agents", "AGENTS"),
         Column::new("links_to", "LINKS TO"),
-        Column::json_only("scope"),
-        Column::json_only("link"),
-    ]);
+    ];
+    if source.is_some() {
+        columns.push(Column::new("state", "STATE"));
+    }
+    columns.push(Column::json_only("scope"));
+    columns.push(Column::json_only("link"));
+    let mut locations = Table::new(columns);
     for (l, by) in s.paths() {
-        locations.push(vec![
+        let mut row = vec![
             l.path.clone().into(),
             agent_list(&by).into(),
             l.link
                 .as_ref()
                 .map_or(Cell::Empty, |k| k.target.clone().into()),
-            l.scope.as_str().into(),
+        ];
+        if source.is_some() {
+            // A location's canonical path is its link target when linked, else the path as reached.
+            let canonical = l
+                .link
+                .as_ref()
+                .map_or(l.path.as_path(), |k| k.target.as_path());
+            let state = LinkState::classify(canonical, l.link.is_some(), source);
+            row.push(state.label().into());
+        }
+        row.push(l.scope.as_str().into());
+        row.push(
             l.link
                 .as_ref()
                 .map_or(Cell::Empty, |k| Cell::Json(json!(k))),
-        ]);
+        );
+        locations.push(row);
     }
 
     Report::new()
@@ -1742,6 +1949,14 @@ mod tests {
     fn skills_matrix_is_form_stable() {
         use command::{Registry, conformance};
         use std::fs;
+
+        // Hold the process-env lock across the whole matrix: the list output's link column is "SHARED"
+        // (managed/local/foreign) when a source resolves and "LINKED" (yes/no) when it does not, and
+        // `Source::resolve` reads process-global env. Without this lock a concurrent source-resolution
+        // test can flip `$HOME`/`$THEPIA_AGENTS_SOURCE` between the ansi and plain renders, so they
+        // differ by text, not just color, and the form-stability assertion fails (seen on CI, where the
+        // race was lost; a dev machine with a real `~/.agents` usually won it).
+        let _env = crate::sync::env_guard();
 
         let dir = std::env::temp_dir().join(format!("the-skills-matrix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

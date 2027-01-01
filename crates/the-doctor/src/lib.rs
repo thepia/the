@@ -18,7 +18,40 @@ use command::style::Term;
 use command::table::{Cell, Column, Human, Report, Table};
 use command::{CommandDescriptor, Ctx, Form, Invocation, Results, Target, Tier};
 
-pub struct Doctor;
+/// `doctor` aggregates its base checks with **extra** checks contributed by the host (ADR-0011,
+/// SPEC-0007 DOC9): e.g. the enabled `use` subjects' health. The provider is a plain `fn` (runtime-free,
+/// re-run at execute time so it reflects current state); the binary wires it in `surface`/`lib.rs`, so
+/// there is no `the-doctor` -> `the-use` dependency, only the shared `command::check::Check`.
+pub struct Doctor {
+    extra: fn() -> Vec<Check>,
+}
+
+/// No host-contributed checks (bare base-checks doctor).
+fn no_extra_checks() -> Vec<Check> {
+    Vec::new()
+}
+
+impl Default for Doctor {
+    fn default() -> Self {
+        Self {
+            extra: no_extra_checks,
+        }
+    }
+}
+
+impl Doctor {
+    /// A doctor whose report layers `extra()`'s checks onto the base checks (one DOC8 schema).
+    pub fn new(extra: fn() -> Vec<Check>) -> Self {
+        Self { extra }
+    }
+
+    /// The full check set: base checks plus the host-contributed `extra()`, judged by the one schema.
+    fn all_checks(&self) -> Vec<Check> {
+        let mut checks = base_checks();
+        checks.extend((self.extra)());
+        checks
+    }
+}
 
 // Only `doctor` is declared: the `daemon` subcommand is hidden (SPEC-0007 DOC2), so it is excluded from
 // both the clap-tree drift walk and the descriptor table.
@@ -94,7 +127,7 @@ impl Target for Doctor {
             }
         }
 
-        let report = Report::new().table("doctor", checks_to_table(&base_checks()));
+        let report = Report::new().table("doctor", checks_to_table(&self.all_checks()));
         Ok(Box::new(DoctorResults {
             report,
             notes,
@@ -303,6 +336,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extra_checks_layer_onto_the_base_checks() {
+        fn one_extra() -> Vec<Check> {
+            vec![Check::new("subject-x", "Subject X", CheckState::Ok, "test")]
+        }
+        let all = Doctor::new(one_extra).all_checks();
+        assert!(all.iter().any(|c| c.id == "cli"), "base checks present");
+        assert!(
+            all.iter().any(|c| c.id == "subject-x"),
+            "host check layered in"
+        );
+        // The default doctor contributes no extra checks.
+        assert!(
+            !Doctor::default()
+                .all_checks()
+                .iter()
+                .any(|c| c.id == "subject-x"),
+            "default has no host checks"
+        );
+    }
+
+    #[test]
     fn classify_install_flags_symlink_stale_and_skew() {
         // DOC7: a bare symlink re-exec target is the stale-.app trap (the incident).
         assert_eq!(classify_install(Some("0.6.0"), "0.6.0", true).0, "stale");
@@ -323,7 +377,7 @@ mod tests {
     #[test]
     fn descriptors_match_the_clap_tree() {
         // `daemon` is hidden, so the real visible tree under `doctor` is just `doctor` itself.
-        let root = Doctor.augment(ClapCommand::new("the"));
+        let root = Doctor::default().augment(ClapCommand::new("the"));
         let doctor = root
             .get_subcommands()
             .find(|c| c.get_name() == "doctor")
@@ -347,7 +401,7 @@ mod tests {
     #[test]
     fn daemon_verbs_parse_under_the_hidden_subcommand() {
         let root = || {
-            Doctor.augment(
+            Doctor::default().augment(
                 ClapCommand::new("the")
                     .subcommand_required(true)
                     .arg_required_else_help(true),

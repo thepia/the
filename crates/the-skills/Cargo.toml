@@ -9,9 +9,12 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-command = { path = "../command", version = "0.8.1" }
+command = { path = "../command", version = "0.9.0" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Read-only parse of the user-home config (~/.thepia/config.toml) for the `agents.source` override
+# (SPEC-0012 CFG6), in the `sync` module. The lean `toml` reader, same dep the-use reads config with.
+toml.workspace = true
 unicode-normalization.workspace = true
 yaml-rust2.workspace = true
