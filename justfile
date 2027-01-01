@@ -236,40 +236,14 @@ release-dry-run: gate audit build-release
     ./target/release/the --version
     ./target/release/th --version
 
-# Build the host-platform npm platform package from a release build, then pack the launcher + it into
-# npm/dist (local verification of the `npx thepia` channel; see ADR-0004 / docs/DEVELOP.md).
-npm-pack: build-release
-    node scripts/build-npm.mjs assemble
-    node scripts/build-npm.mjs pack
-
-# Pin the launcher's version + optionalDependencies to the Cargo.toml workspace version.
-npm-sync:
-    node scripts/build-npm.mjs sync
-
-# Private end-to-end smoke test: publish the launcher + this platform's package to a throwaway local
-# verdaccio and run `npx thepia@<pre> skills list` against it. Nothing touches npmjs.org. Needs node/npx.
-npm-smoke:
-    bash scripts/npm-smoke.sh
-
-# Dev-machine npm publish of an already-built release: download the RC's Stage-1 binaries from the
-# GitHub Release and publish the launcher + platform packages to npmjs.org (local `npm login` supplies
-# the 2FA OTP that CI can't). e.g. `just npm-publish-release 0.1.0` or `... 0.1.0 --tag rc --dry-run`.
-npm-publish-release *args:
-    bash scripts/npm-publish-release.sh {{args}}
+# npm + PyPI are the `cli` repo's concern now (it owns the `thepia` launcher + the wheels). `the` does not
+# pack or publish them; it ships binaries via Homebrew / Nix / cdn + the GitHub Release.
 
 # SPIKE (WORK-0020): dev-machine Stage 2. Sign (+ notarize) the latest RC's macOS binaries into a
 # universal and publish it to the GitHub Release + CDN. Reuses the cli Developer-ID identity + notary
 # profile. e.g. `just finish-sign`, `just finish-sign 0.1.0 --dry-run`, `... 0.1.0 --no-notarize`.
 finish-sign *args:
     bash scripts/finish-sign.sh {{args}}
-
-# PyPI dry-run (WORK-0032): build the binary wheel via maturin (bin bindings) and validate it, no upload.
-# Proves the `pip install thepia` / `uvx thepia` / `uv tool install thepia` channel. The REAL publish is
-# the release workflow via PyPI Trusted Publishing (OIDC, no token). Needs uv (uvx maturin / uvx twine).
-pypi-dry-run:
-    uvx maturin build --bindings bin -o dist
-    uvx twine check dist/*.whl
-    uvx --from dist/thepia-*.whl thepia --version
 
 # WORK-0070 / SPEC-0009 CAP3/VERB6: build the reference provider-daemon artifacts — thepiad (the hub,
 # whose `register`/`invoke`/`commands`/`launch` edges are a real, always-on capability) and the `chatd`

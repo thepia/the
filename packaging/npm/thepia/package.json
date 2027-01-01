@@ -1,12 +1,12 @@
 {
   "name": "thepia",
-  "version": "0.1.2",
+  "version": "0.9.0",
   "description": "Thepia command line (`the`): inspect, validate, and refine agent skills across Claude Code, Gemini CLI, OpenCode, and Goose.",
   "homepage": "https://thepia.com",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Thepia/the.git",
-    "directory": "npm/thepia"
+    "directory": "packaging/npm/thepia"
   },
   "bugs": "https://github.com/Thepia/the/issues",
   "license": "MIT OR Apache-2.0",
@@ -34,10 +34,10 @@
     "node": ">=16"
   },
   "optionalDependencies": {
-    "thepia-cli-darwin-arm64": "0.1.2",
-    "thepia-cli-darwin-x64": "0.1.2",
-    "thepia-cli-linux-x64": "0.1.2",
-    "thepia-cli-linux-arm64": "0.1.2"
+    "thepia-cli-darwin-arm64": "0.9.0",
+    "thepia-cli-darwin-x64": "0.9.0",
+    "thepia-cli-linux-x64": "0.9.0",
+    "thepia-cli-linux-arm64": "0.9.0"
   },
   "publishConfig": {
     "access": "public",

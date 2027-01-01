@@ -1,8 +1,10 @@
-# PyPI packaging for the `thepia` CLI (WORK-0032): a binary wheel built by maturin in `bin` mode, so
-# `pip install thepia` / `uvx thepia` / `uv tool install thepia` put the compiled Rust binary on PATH.
-# There is no Python code here; maturin wraps the `thepia` binary (and its siblings `the`/`th`) as the
-# wheel's console scripts. Build/validate with `just pypi-dry-run` (no upload); the release workflow
-# publishes via PyPI Trusted Publishing (OIDC, no token).
+# PyPI package DEFINITION for the `thepia` CLI (the public, transparent recipe). `the` keeps this here
+# but does NOT publish: the `cli` repo is the publisher. This file is the declared package IDENTITY
+# (name, version-from-crate, license, classifiers, console scripts) a host can read to see exactly what
+# `pip install thepia` delivers. The maturin `[tool.maturin]` block below is the reference build (it
+# recompiles); cli, which wraps already-built binaries without recompiling, reads this identity and
+# hand-assembles the wheel around it rather than running maturin. See packaging/README.md.
+# Paths are relative to THIS file (packaging/), so they reach up one level to the repo root.
 [build-system]
 requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
@@ -12,7 +14,7 @@ name = "thepia"
 description = "Thepia command line for nurturing local AI agents"
 requires-python = ">=3.8"
 license = "MIT OR Apache-2.0"
-readme = "README.md"
+readme = "../README.md"
 # Version is read from the crate (workspace `version`), not hand-maintained here.
 dynamic = ["version"]
 keywords = ["cli", "ai", "agent", "skills", "thepia"]
@@ -31,7 +33,7 @@ Repository = "https://github.com/thepia/the"
 [tool.maturin]
 # Package the Rust binary/binaries, not a Python extension module.
 bindings = "bin"
-# The CLI binary crate (a member of the cargo workspace).
-manifest-path = "crates/the/Cargo.toml"
+# The CLI binary crate (a member of the cargo workspace), one level up from packaging/.
+manifest-path = "../crates/the/Cargo.toml"
 # Keep the wheel to the user-facing CLI binaries. `thepia` is primary (so `uvx thepia` resolves bare);
 # `the`/`th` are the short aliases.
