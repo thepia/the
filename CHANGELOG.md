@@ -10,6 +10,18 @@ release). `Added`, `Changed` and `Removed` need at least a minor bump. `just cha
 
 Releases up to 0.6.0 are described on [GitHub](https://github.com/thepia/the/releases).
 
+## [0.9.1]
+
+### Internal
+
+- The `use` subject registry moves toward thepiad. `the-use`'s daemon calls are inverted behind a `Hub`
+  port so the crate compiles into both the binary and thepiad with no control-socket transport dependency
+  (ports and adapters), and thepiad now owns the registry and serves the subject catalog over a
+  `subjects` control-socket op (SPEC-0007 SUBJ6/SUBJ7/SUBJ8). No change to `the use` behaviour yet.
+- Tests run under cargo-nextest: faster, and a test past the slow-timeout is flagged (`SLOW`) for
+  investigation. `skills_matrix` is isolated from the real `~/.agents` so it is deterministic and no
+  longer takes ~46s.
+
 ## [0.9.0]
 
 Sync skills and agents with a shared source repo (`~/.agents`): see what each assistant shares, pull

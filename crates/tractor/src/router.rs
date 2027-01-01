@@ -31,6 +31,9 @@
 //! adds over WIRE7.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tokio::sync::{mpsc, oneshot};
@@ -138,6 +141,25 @@ struct Route {
     outbound: mpsc::Sender<Envelope>,
 }
 
+/// A capability implemented **in-process** (SPEC-0009 CAP13): `thepiad` itself, or a crate linked into it
+/// (e.g. `the-use`'s built-in subjects), answers an invoke directly with no wire leg. The router invokes
+/// it exactly like a wire provider (unary `VERB6`) and its reply is an [`InvokeResult`] the same as a
+/// remote one, so a local and a remote capability are indistinguishable to a caller.
+pub trait LocalCapability: Send + Sync + 'static {
+    /// Answer one invoke. `self: Arc<Self>` so the returned future owns its handler and is `'static`
+    /// (the router spawns it, so a slow handler never blocks the mailbox). The result rides an
+    /// [`InvokeResult`] (a reply [`Envelope`], or an [`InvokeError`]).
+    fn invoke(self: Arc<Self>, env: Envelope)
+    -> Pin<Box<dyn Future<Output = InvokeResult> + Send>>;
+}
+
+/// A registered in-process capability: its catalog metadata (CAP10) plus the handler the router invokes.
+struct LocalRoute {
+    about: String,
+    grammar: Option<Value>,
+    handler: Arc<dyn LocalCapability>,
+}
+
 /// Messages the router actor accepts. `Register`/`Reply`/`Unregister` come from a provider connection's
 /// I/O task; `Invoke`/`List` come from the hub's CLI-facing edges.
 pub enum RouterMsg {
@@ -149,6 +171,16 @@ pub enum RouterMsg {
         /// The provider's optional nested grammar (`CAP11`); `None` = opaque-tier registration.
         grammar: Option<Value>,
         outbound: mpsc::Sender<Envelope>,
+        ack: RpcReplyPort<()>,
+    },
+    /// Register an **in-process** capability (`CAP13`): `thepiad` itself (or a linked crate) answers
+    /// invokes directly via `handler`, with no wire leg. Last registration wins (idempotent, `SUP8`),
+    /// the same as [`Register`](RouterMsg::Register).
+    RegisterLocal {
+        command: String,
+        about: String,
+        grammar: Option<Value>,
+        handler: Arc<dyn LocalCapability>,
         ack: RpcReplyPort<()>,
     },
     /// A provider connection closed: drop its route and fail every pending invoke awaiting it (`SUP9`).
@@ -211,6 +243,9 @@ pub enum RouterMsg {
 #[derive(Default)]
 pub struct RouterState {
     by_command: HashMap<String, Route>,
+    /// In-process capabilities (CAP13), keyed like `by_command`. Invoked directly (no parking/wire), so
+    /// they never appear in `pending` and the stream/prompt/cancel machinery never touches them.
+    by_command_local: HashMap<String, LocalRoute>,
     /// `corr` -> the parked caller ([`Parked`]: command, terminal waiter, optional `WIRE8` prompt sink).
     /// Bounded by in-flight invokes/streams.
     pending: HashMap<u64, Parked>,
@@ -271,8 +306,28 @@ impl Actor for Router {
                 let _ = ack.send(());
             }
 
+            RouterMsg::RegisterLocal {
+                command,
+                about,
+                grammar,
+                handler,
+                ack,
+            } => {
+                // Last registration wins (SUP8), same as the wire path.
+                state.by_command_local.insert(
+                    command,
+                    LocalRoute {
+                        about,
+                        grammar,
+                        handler,
+                    },
+                );
+                let _ = ack.send(());
+            }
+
             RouterMsg::Unregister { command } => {
                 state.by_command.remove(&command);
+                state.by_command_local.remove(&command);
                 // SUP9: fail every pending invoke/stream that was awaiting this now-gone provider.
                 let orphaned: Vec<u64> = state
                     .pending
@@ -290,6 +345,15 @@ impl Actor for Router {
             RouterMsg::Invoke { env, reply } => {
                 state.reap_abandoned();
                 let command = env.cap.clone();
+                // In-process capability (CAP13): answer directly, no parking/wire. Spawn so a handler that
+                // does real work never blocks the router mailbox; the reply rides the same InvokeResult.
+                if let Some(local) = state.by_command_local.get(&command) {
+                    let handler = local.handler.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(handler.invoke(env).await);
+                    });
+                    return Ok(());
+                }
                 let Some(route) = state.by_command.get(&command) else {
                     // No provider: a terminal error now, never a hang (VERB7).
                     let _ = reply.send(Err(InvokeError::NoProvider));
@@ -324,6 +388,14 @@ impl Actor for Router {
                 reply,
             } => {
                 state.reap_abandoned();
+                // In-process capability (CAP13): answer directly (the envelope's `cap` is preserved).
+                if let Some(local) = state.by_command_local.get(&command) {
+                    let handler = local.handler.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(handler.invoke(env).await);
+                    });
+                    return Ok(());
+                }
                 let Some(route) = state.by_command.get(&command) else {
                     // No provider under that command: a terminal error now, never a hang (VERB7).
                     let _ = reply.send(Err(InvokeError::NoProvider));
@@ -505,10 +577,14 @@ impl Actor for Router {
             }
 
             RouterMsg::List { reply } => {
+                // One catalog across wire providers and in-process capabilities (CAP10/CAP13).
                 let mut v: Vec<(String, String, Option<Value>)> = state
                     .by_command
                     .iter()
                     .map(|(cmd, route)| (cmd.clone(), route.about.clone(), route.grammar.clone()))
+                    .chain(state.by_command_local.iter().map(|(cmd, local)| {
+                        (cmd.clone(), local.about.clone(), local.grammar.clone())
+                    }))
                     .collect();
                 v.sort_by(|a, b| a.0.cmp(&b.0));
                 let _ = reply.send(v);
@@ -554,6 +630,56 @@ mod tests {
         })
         .expect("register ack");
         rx
+    }
+
+    /// An in-process capability (CAP13) registers, is invoked through the router exactly like a wire
+    /// provider (the caller gets its reply), and appears in the one `List` catalog (CAP10) — with no wire
+    /// leg and without touching the parking/stream machinery.
+    #[tokio::test]
+    async fn a_local_capability_is_registered_invoked_and_listed() {
+        use std::{future::Future, pin::Pin, sync::Arc};
+
+        struct Echo;
+        impl LocalCapability for Echo {
+            fn invoke(
+                self: Arc<Self>,
+                env: Envelope,
+            ) -> Pin<Box<dyn Future<Output = InvokeResult> + Send>> {
+                Box::pin(async move {
+                    let corr = env.corr.unwrap_or(0);
+                    let cap = env.cap;
+                    let payload = env.payload;
+                    Ok(Envelope::reply(corr, &cap, json!({ "echoed": payload })))
+                })
+            }
+        }
+
+        let router = spawn_router().await;
+        ractor::call!(router, |ack| RouterMsg::RegisterLocal {
+            command: "catalog".to_string(),
+            about: "in-process catalog".to_string(),
+            grammar: None,
+            handler: Arc::new(Echo),
+            ack,
+        })
+        .expect("register-local ack");
+
+        // Invoked through the router like any capability; the reply returns on the port.
+        let got = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request("catalog", json!({ "q": 1 })),
+            reply,
+        })
+        .expect("call")
+        .expect("terminal reply");
+        assert_eq!(got.payload, json!({ "echoed": { "q": 1 } }));
+
+        // One catalog: the local capability is listed alongside any wire providers.
+        let list = ractor::call!(router, |reply| RouterMsg::List { reply }).expect("list");
+        assert!(
+            list.iter()
+                .any(|(cmd, about, _)| cmd == "catalog" && about == "in-process catalog"),
+            "local capability appears in List: {list:?}"
+        );
     }
 
     /// A prompt on an invoke that cannot answer one is cancelled back to the provider, and the same

@@ -183,7 +183,7 @@ pub use provider::{
     serve_prompting_provider, serve_provider,
 };
 #[cfg(feature = "runtime")]
-pub use router::{InvokeError, InvokeResult, Router, RouterMsg, StreamFrame};
+pub use router::{InvokeError, InvokeResult, LocalCapability, Router, RouterMsg, StreamFrame};
 #[cfg(feature = "runtime")]
 pub use transport::{LocalSocketTransport, Transport, TransportError};
 

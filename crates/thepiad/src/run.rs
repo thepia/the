@@ -108,6 +108,10 @@ async fn run_daemon(config: StartupConfig) {
     let (router, _rh) = Actor::spawn(None, tractor::Router, ())
         .await
         .expect("spawn router");
+    // Register the built-in `use` subjects as in-process capabilities on the router (SPEC-0009 CAP13):
+    // thepiad is their implementing daemon (SPEC-0007 SUBJ6), so `use`/`doctor` reach them through the
+    // actor protocol like any capability.
+    socket::register_subjects(&router).await;
 
     // The daemon's lifecycle context: a shutdown signal the `shutdown` op can fire, and the launcher
     // registry (thepiad's supervisor role) shared between the `children` op and the shutdown path.

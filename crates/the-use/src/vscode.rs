@@ -75,6 +75,13 @@ impl Subject for VscodeExtension {
         "Thepia agent-flows VS Code extension (thepiad backing)"
     }
 
+    /// Session-bound (SUBJ8): `probe` shells out to `code --list-extensions` and `activate` to
+    /// `code --install-extension`, both needing the user's session PATH and the GUI editor CLI, which a
+    /// daemon lacks. So the catalog probes it command-side and the in-session install step runs here.
+    fn session_bound(&self) -> bool {
+        true
+    }
+
     /// INSTALLED reflects the **real extension** (via `code --list-extensions`), not the backing
     /// binary: the extension is the thing that delivers live diagnostics. A missing `code` CLI or a
     /// missing extension is `installed: false` with an honest detail.

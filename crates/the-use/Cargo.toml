@@ -22,6 +22,9 @@ toml_edit.workspace = true
 # `--inspect`: the manifest sniffer (SPEC-0009 CAP8 identify layer). The `sniff` feature pulls the
 # pure-Rust `object` reader (no async runtime), so this stays a lean crate (crate-boundary gate).
 tractor = { path = "../tractor", version = "0.9.0", features = ["sniff"] }
-thepiad-client = { path = "../thepiad-client", version = "0.9.0" }
+# NB: the-use does NOT depend on thepiad-client. The `Use` front-door's hub calls (launch / daemons /
+# ensure-setup) are inverted behind the `Hub` port (cmd::Hub); the BINARY injects a thepiad-client-backed
+# adapter. So one crate compiles into both the binary (client) AND thepiad (daemon-side registry +
+# subjects) with no feature split and no transport dependency — ports & adapters (SPEC-0007 SUBJ6/7, POL-09).
 the-skills = { path = "../the-skills", version = "0.9.0" }
 serde_json = { workspace = true }

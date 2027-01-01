@@ -37,7 +37,7 @@ pub mod register;
 pub mod service;
 pub mod vscode;
 
-pub use cmd::{Flag, Use};
+pub use cmd::{Flag, Hub, NoHub, Use};
 
 /// What a subject probe found on this machine (the subject-specific half of status). The generic
 /// `enabled` half is read from `~/.thepia/config.toml` by the command, not here.
@@ -116,6 +116,16 @@ pub trait Subject {
 
     /// A one-line summary for the listing (lowercase, imperative-ish, no trailing period).
     fn summary(&self) -> &'static str;
+
+    /// Whether this subject's `probe` / `activate` need the user's **interactive session** (login-shell
+    /// PATH, a GUI editor CLI), which a launchd/systemd daemon does not have (SPEC-0007 SUBJ8). `false`
+    /// (the default) means daemon-safe: the implementing daemon can probe and activate it itself. `true`
+    /// (e.g. `vscode`, which shells out to `code`) means the installed-state must be probed command-side
+    /// and the session-bound step of `activate` runs in the user session; the daemon does the
+    /// session-independent work (fetch + verify) and hands the command the one in-session step.
+    fn session_bound(&self) -> bool {
+        false
+    }
 
     /// Probe the system for the feature's installed state (artifacts present) and a human detail.
     fn probe(&self, env: &UseEnv) -> SubjectProbe;

@@ -88,6 +88,23 @@ pub fn request(_op: &str, _fields: Value) -> io::Result<Value> {
     ))
 }
 
+// ---- `the-use` Hub adapter (SPEC-0007 SUBJ7 / POL-09) ----
+//
+// `the-use` defines the `Hub` **port** so it carries no dependency on this transport crate (it compiles
+// into both the client binary and thepiad). This crate is the client-side **adapter**: the binary injects
+// `SocketHub` into the `use` command, so the port's `launch` / `daemons` ops ride the hub control socket
+// (`request`). The adapter depends on the port (`the-use`), never the reverse.
+
+/// A [`the_use::Hub`] backed by the hub control socket. The binary wires it in with
+/// `the_use::Use::default().hub(|| Box::new(thepiad_client::SocketHub))`.
+pub struct SocketHub;
+
+impl the_use::Hub for SocketHub {
+    fn request(&self, op: &str, payload: Value) -> io::Result<Value> {
+        request(op, payload)
+    }
+}
+
 // ---- cli-transitional overlay (WORK-0096) ----
 //
 // The cli (private, IMPL4) does not yet route through thepiad: its daemons (`thepia-agentd`,

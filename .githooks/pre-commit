@@ -27,6 +27,14 @@ if ! command -v lychee >/dev/null 2>&1; then
 fi
 lychee --offline --no-progress --quiet "*.md" "docs/**/*.md"
 
+# nextest runs the unit tests: faster (process-per-test) and it flags slow tests (slow-timeout in
+# .config/nextest.toml) so a creeping test surfaces instead of silently inflating the gate. A missing
+# tool fails loudly rather than silently falling back to a slower/unflagged runner.
+if ! command -v cargo-nextest >/dev/null 2>&1; then
+  echo "pre-commit: cargo-nextest is not installed: brew install cargo-nextest (or mise use -g cargo-nextest)" >&2
+  exit 1
+fi
+
 cargo fmt --all -- --check
 # Compile everything, including the integration test binaries, so a broken test file fails the commit.
 # Skipped when the tests already passed on exactly what is staged (scripts/tested.sh).
@@ -35,7 +43,8 @@ if bash scripts/tested.sh seen tests; then
 else
   before="$(bash scripts/tested.sh fingerprint)"
   cargo test --workspace --all-targets --no-run --quiet
-  # Run the unit tests (lib + bins); integration tests run in CI.
-  cargo test --workspace --lib --bins --quiet
+  # Run the unit tests (lib + bins) via nextest; integration tests run in CI. nextest flags any test
+  # past the slow-timeout so it is investigated (doctests are not in lib/bins, so none are skipped here).
+  cargo nextest run --workspace --lib --bins
   bash scripts/tested.sh record tests "$before"
 fi

@@ -21,7 +21,16 @@ fn registry() -> Registry {
     Registry::new()
         .register(Box::new(the_skills::Skills))
         .register(Box::new(the_agents::Agents))
-        .register(Box::new(the_use::Use::default()))
+        .register(Box::new(
+            the_use::Use::default()
+                // The binary is the composition root: it injects the auto-setup trigger (CAP10 hub
+                // autostart) and the control-socket `Hub` adapter, so `the-use` itself stays off the
+                // transport (SPEC-0007 SUBJ7).
+                .setup(|| {
+                    let _ = thepiad_client::ensure_setup();
+                })
+                .hub(|| Box::new(thepiad_client::SocketHub)),
+        ))
         .register(Box::new(the_proxy::Proxy))
         .register(Box::new(the_doctor::Doctor::new(subject_health)))
 }
