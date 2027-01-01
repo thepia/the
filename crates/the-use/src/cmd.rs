@@ -239,15 +239,30 @@ impl Target for Use {
         };
         let reg = (self.subjects)();
         let env = (self.env)().with_program(self.program);
-        // `the use` renders exactly ONE catalog table across kinds. The bare list view also folds in the
-        // provider daemons thepiad has configured (live detection via the `daemons` op; empty when the
-        // hub is down). thepiad the *hub* itself is not a catalog row — its health lives in `doctor`.
+        // `the use` renders exactly ONE catalog table across kinds. The list view renders thepiad's
+        // subject catalog (the `subjects` op: the registry is moving hub-side, SUBJ6) and folds in the
+        // provider daemons thepiad has configured (the `daemons` op). When the hub is down both are
+        // absent: subjects fall back to the in-process registry (SUBJ7), providers are simply empty. The
+        // `+`/`-` action view renders the acted subject locally. thepiad the *hub* is not a catalog row.
+        let rows_override = if matches!(action, Action::List) {
+            hub_subjects(hub.as_ref(), &reg, &env)
+        } else {
+            None
+        };
         let providers = if matches!(action, Action::List) {
             provider_rows(hub.as_ref())
         } else {
             Vec::new()
         };
-        let built = run_action(&reg, &env, self.registration, action, cx, &providers)?;
+        let built = run_action(
+            &reg,
+            &env,
+            self.registration,
+            action,
+            cx,
+            rows_override,
+            &providers,
+        )?;
         Ok(Box::new(UseResults {
             report: built.report,
             details: built.details,
@@ -450,6 +465,9 @@ pub(crate) fn run_action(
     register: Registration,
     action: Action,
     cx: UseContext,
+    // The subject rows to render. `Some` = thepiad's catalog (the list view, hub up); `None` = build
+    // from the in-process registry (the action view, and the list view's hub-down fallback — SUBJ7).
+    rows_override: Option<Vec<Row>>,
     providers: &[(String, String)],
 ) -> Result<Built, Diagnostic> {
     let program = env.program();
@@ -526,8 +544,9 @@ pub(crate) fn run_action(
         }
     }
     let providers = if only.is_none() { providers } else { &[] };
+    let rows = rows_override.unwrap_or_else(|| rows_from_registry(reg, env, only));
     Ok(Built {
-        report: Report::new().table("subjects", catalog_table(reg, env, only, providers)),
+        report: Report::new().table("subjects", catalog_table(&rows, providers)),
         details,
         notes,
         exit: 0,
@@ -544,19 +563,100 @@ fn lookup<'a>(reg: &'a SubjectRegistry, id: &str) -> Result<&'a dyn Subject, Dia
     })
 }
 
-/// The one `the use` catalog table: every enable/disable-able thing and its state, across kinds
-/// (`extension` / `plugin` from the compile-time subject registry, `provider` daemons from thepiad's
-/// runtime register). Columns: SUBJECT · KIND · ENABLED · STATE · SUMMARY, where STATE is the
-/// kind-appropriate liveness (an extension: installed/not-installed; a provider: running/stopped).
-/// `only` limits the static subjects to one (the action view, after `+`/`-`); `providers` are the
-/// daemon rows (empty for the action view and when the hub is down).
-fn catalog_table(
-    reg: &SubjectRegistry,
-    env: &UseEnv,
-    only: Option<&str>,
-    providers: &[(String, String)],
-) -> Table {
+/// One catalog row: a subject's listing state, independent of where it was built (the in-process
+/// registry or thepiad's `subjects` op). `installed = None` means unknown — a session-bound subject the
+/// daemon could not probe, until the command merges its in-session probe (SUBJ8).
+#[derive(Clone)]
+pub(crate) struct Row {
+    id: String,
+    kind: String,
+    summary: String,
+    enabled: bool,
+    session_bound: bool,
+    installed: Option<bool>,
+}
+
+/// Build catalog rows from the **in-process** registry: the bootstrap/fallback path (hub down) and the
+/// `+`/`-` action view (`only` limits to one subject). The command runs in the user session, so it
+/// probes every subject here, session-bound ones included (unlike the daemon, which cannot).
+fn rows_from_registry(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -> Vec<Row> {
     let enabled = env.enabled_subjects();
+    reg.iter()
+        .filter(|s| only.is_none_or(|id| s.id() == id))
+        .map(|s| Row {
+            id: s.id().to_string(),
+            kind: s.kind().to_string(),
+            summary: s.summary().to_string(),
+            enabled: enabled.iter().any(|e| e == s.id()),
+            session_bound: s.session_bound(),
+            installed: Some(s.probe(env).installed),
+        })
+        .collect()
+}
+
+/// Parse thepiad's `subjects` op reply into catalog rows. `installed: null` becomes `None` (a
+/// session-bound row the daemon could not probe), to be filled by the command's in-session probe.
+fn parse_subjects(reply: &serde_json::Value) -> Vec<Row> {
+    reply
+        .get("subjects")
+        .and_then(|s| s.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let id = r.get("id")?.as_str()?.to_string();
+                    Some(Row {
+                        id,
+                        kind: r
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        summary: r
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        enabled: r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                        session_bound: r
+                            .get("session_bound")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        installed: r.get("installed").and_then(|v| v.as_bool()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fetch thepiad's subject catalog (the `subjects` op) for the list view and merge each session-bound
+/// row's installed-state with a command-side probe — the daemon cannot run `code --list-extensions`
+/// (SUBJ8). `None` when the hub is down or serves nothing, so the caller falls back to the in-process
+/// registry (SUBJ7 bootstrap-degrade).
+fn hub_subjects(hub: &dyn Hub, reg: &SubjectRegistry, env: &UseEnv) -> Option<Vec<Row>> {
+    let reply = hub.request("subjects", serde_json::json!({})).ok()?;
+    let mut rows = parse_subjects(&reply);
+    if rows.is_empty() {
+        return None;
+    }
+    for row in &mut rows {
+        if row.session_bound
+            && row.installed.is_none()
+            && let Some(s) = reg.get(&row.id)
+        {
+            row.installed = Some(s.probe(env).installed);
+        }
+    }
+    Some(rows)
+}
+
+/// The one `the use` catalog table: every enable/disable-able thing and its state, across kinds
+/// (`extension` / `plugin` subjects, `provider` daemons from thepiad's runtime register). Columns:
+/// SUBJECT · KIND · ENABLED · STATE · SUMMARY, where STATE is the kind-appropriate liveness (an
+/// extension: installed/not-installed/unknown; a provider: running/stopped). `rows` are the subject rows
+/// (from the hub or the in-process registry, already filtered for the action); `providers` are the
+/// daemon rows (empty for the action view and when the hub is down).
+fn catalog_table(rows: &[Row], providers: &[(String, String)]) -> Table {
     let mut t = Table::new(vec![
         Column::new("subject", "SUBJECT"),
         Column::new("kind", "KIND"),
@@ -564,24 +664,18 @@ fn catalog_table(
         Column::new("state", "STATE"),
         Column::new("summary", "SUMMARY").max_width(56),
     ]);
-    for s in reg.iter() {
-        if let Some(id) = only
-            && s.id() != id
-        {
-            continue;
-        }
-        let state = if s.probe(env).installed {
-            Cell::toned(Tone::Ok, "installed")
-        } else {
-            Cell::toned(Tone::Dim, "not installed")
+    for row in rows {
+        let state = match row.installed {
+            Some(true) => Cell::toned(Tone::Ok, "installed"),
+            Some(false) => Cell::toned(Tone::Dim, "not installed"),
+            None => Cell::toned(Tone::Dim, "unknown"),
         };
-        let on = enabled.iter().any(|e| e == s.id());
         t.push(vec![
-            Cell::from(s.id()),
-            Cell::from(s.kind()),
-            yes_no(on),
+            Cell::from(row.id.clone()),
+            Cell::from(row.kind.clone()),
+            yes_no(row.enabled),
             state,
-            Cell::from(s.summary()),
+            Cell::from(row.summary.clone()),
         ]);
     }
     // Provider daemons configured via `the use <path>` (thepiad's runtime register): always enabled
@@ -833,6 +927,7 @@ mod tests {
             unregistered,
             Action::List,
             UseContext::default(),
+            None,
             &providers,
         )
         .unwrap();
@@ -900,6 +995,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A hub whose `subjects` op returns a canned catalog (stands in for thepiad in a unit test).
+    struct FakeHub(serde_json::Value);
+    impl Hub for FakeHub {
+        fn request(&self, op: &str, _: serde_json::Value) -> io::Result<serde_json::Value> {
+            if op == "subjects" {
+                Ok(self.0.clone())
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        }
+    }
+
+    #[test]
+    fn hub_subjects_merges_session_bound_probe_and_falls_back_when_down() {
+        let home = temp_home("hubsubj");
+        let env = UseEnv::at(&home);
+        let reg = SubjectRegistry::with_builtins();
+        // thepiad serves a daemon-safe row (installed known) and a session-bound one (installed null).
+        let reply = serde_json::json!({ "subjects": [
+            { "id": "claude", "kind": "plugin", "summary": "s",
+              "enabled": true, "session_bound": false, "installed": true },
+            { "id": "vscode", "kind": "extension", "summary": "s",
+              "enabled": false, "session_bound": true, "installed": serde_json::Value::Null },
+        ]});
+        let rows = hub_subjects(&FakeHub(reply), &reg, &env).expect("hub up");
+
+        let vscode = rows.iter().find(|r| r.id == "vscode").unwrap();
+        assert!(
+            vscode.installed.is_some(),
+            "session-bound installed is filled by a command-side probe (SUBJ8)"
+        );
+        let claude = rows.iter().find(|r| r.id == "claude").unwrap();
+        assert_eq!(
+            claude.installed,
+            Some(true),
+            "daemon-safe installed is taken from the hub, not re-probed"
+        );
+        // Hub down -> None, so the caller falls back to the in-process registry (SUBJ7).
+        assert!(
+            hub_subjects(&NoHub, &reg, &env).is_none(),
+            "a down hub falls back to the local registry"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn parse_daemons_reads_name_and_state_pairs() {
         let reply = serde_json::json!({
@@ -935,6 +1075,7 @@ mod tests {
             unregistered,
             Action::Enable("vscode".to_string()),
             asked(),
+            None,
             &[],
         )
         .unwrap();
@@ -956,6 +1097,7 @@ mod tests {
             unregistered,
             Action::Enable("nope".to_string()),
             asked(),
+            None,
             &[],
         )
         .err()
@@ -1052,6 +1194,7 @@ mod tests {
             unregistered,
             action,
             cx,
+            None,
             &[],
         )
     }
@@ -1112,7 +1255,7 @@ mod tests {
         let home = temp_home("registers");
         let env = UseEnv::at(&home);
         let registered = |action| {
-            run_action(&host(), &env, marked, action, asked(), &[])
+            run_action(&host(), &env, marked, action, asked(), None, &[])
                 .map(|built| !built.details.is_empty() && built.details[0].0 == "registered")
                 .unwrap()
         };
