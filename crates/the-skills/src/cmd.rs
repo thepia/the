@@ -1954,9 +1954,18 @@ mod tests {
         // (managed/local/foreign) when a source resolves and "LINKED" (yes/no) when it does not, and
         // `Source::resolve` reads process-global env. Without this lock a concurrent source-resolution
         // test can flip `$HOME`/`$THEPIA_AGENTS_SOURCE` between the ansi and plain renders, so they
-        // differ by text, not just color, and the form-stability assertion fails (seen on CI, where the
-        // race was lost; a dev machine with a real `~/.agents` usually won it).
+        // differ by text, not just color, and the form-stability assertion fails.
         let _env = crate::sync::env_guard();
+
+        // Point the agents source at a controlled fixture dir. Otherwise `Source::resolve` falls through
+        // to the real `~/.agents`, which on a dev machine is a large repo: the matrix scanned it on every
+        // row, making this test ~46s AND machine-dependent (its output differed on CI vs a dev box with a
+        // real `~/.agents`). A fixed, empty fixture makes the link column deterministic and the test fast.
+        let fixture =
+            std::env::temp_dir().join(format!("the-skills-matrix-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fixture);
+        fs::create_dir_all(&fixture).unwrap();
+        unsafe { std::env::set_var("THEPIA_AGENTS_SOURCE", &fixture) };
 
         let dir = std::env::temp_dir().join(format!("the-skills-matrix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2022,6 +2031,8 @@ mod tests {
             ],
         ];
         conformance::assert_matrix(&reg, matrix);
+        unsafe { std::env::remove_var("THEPIA_AGENTS_SOURCE") };
+        let _ = fs::remove_dir_all(&fixture);
         let _ = fs::remove_dir_all(&dir);
     }
 

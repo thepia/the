@@ -1,0 +1,14 @@
+# cargo-nextest configuration. `just test` / `test-unit` and the pre-commit hook use the default
+# profile; CI uses the `ci` profile. The point of adopting nextest here is twofold: faster runs
+# (process-per-test scheduling) and, above all, a standing **slow-test warning** so a test that creeps
+# past the threshold is surfaced for investigation instead of silently inflating the gate.
+[profile.default]
+# Flag any test slower than this (nextest prints `SLOW [> 10.0s] <test>`). Warn only locally — a
+# legitimately long test is flagged for a human to investigate, never killed mid-run.
+slow-timeout = { period = "10s" }
+
+[profile.ci]
+# CI flags at the same bar but also caps a genuinely hung test: terminate after 6 periods (60s).
+slow-timeout = { period = "10s", terminate-after = 6 }
+# See every failure in one run, not just the first.
+fail-fast = false

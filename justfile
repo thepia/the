@@ -98,14 +98,14 @@ test-unit:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    bash scripts/tested.sh run tests -- sh -c 'cargo test --workspace --all-targets --no-run --quiet && cargo test --workspace --lib --bins'
+    bash scripts/tested.sh run tests -- sh -c 'cargo test --workspace --all-targets --no-run --quiet && cargo nextest run --workspace --lib --bins'
 
 # Full test suite (unit + integration).
 test:
     #!/usr/bin/env bash
     set -euo pipefail
     . scripts/sccache-env.sh
-    bash scripts/tested.sh run tests -- cargo test --workspace
+    bash scripts/tested.sh run tests -- sh -c 'cargo nextest run --workspace && cargo test --workspace --doc'
 
 # End-to-end provider test (opt-in; `#[ignore]`d out of the default gate). Builds `chatd` WITH its
 # `daemon` feature so its embedded manifest is present, then runs the one `cli_provider` e2e that spawns
