@@ -18,6 +18,30 @@ use crate::{Subject, SubjectOutcome, SubjectRegistry, UseContext, UseEnv};
 /// How the app is registered on the machine: [`crate::register::register`], or a host's extension of it.
 pub type Registration = fn(&UseEnv, &UseContext) -> SubjectOutcome;
 
+/// The daemon operations the `use` front-door needs from the hub (`the use <path>` launch, the provider
+/// catalog). This is the **port** that keeps `the-use` off the control-socket transport: the crate
+/// compiles into both the client binary and thepiad, so it MUST NOT depend on `thepiad-client`. Each
+/// binary injects its adapter (the client a `thepiad-client`-backed one, thepiad a direct in-process
+/// one) — dependency inversion / ports & adapters, SPEC-0007 SUBJ7 / POL-09. The trait mirrors one
+/// control-socket request: an op name + a JSON payload in, a JSON reply out.
+pub trait Hub {
+    /// Send one op to the hub. A transport failure (e.g. `ConnectionRefused` when the hub is down) is an
+    /// `Err`; an application-level failure is carried in the JSON reply (`{"err": ...}`), as the socket
+    /// protocol does.
+    fn request(&self, op: &str, payload: serde_json::Value) -> io::Result<serde_json::Value>;
+}
+
+/// The default [`Hub`]: no transport wired, so every op reads as "the hub is down" (`ConnectionRefused`).
+/// A `the-use` built without a binary's adapter (a unit test, or the daemon-side registry before its
+/// in-process hub is injected) degrades exactly as an offline hub does, never panics.
+pub struct NoHub;
+
+impl Hub for NoHub {
+    fn request(&self, _op: &str, _payload: serde_json::Value) -> io::Result<serde_json::Value> {
+        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+    }
+}
+
 /// An option a host's subjects act on. It is in the grammar only when the host offers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
@@ -46,6 +70,7 @@ pub struct Use {
     program: &'static str,
     subjects: fn() -> SubjectRegistry,
     setup: fn(),
+    hub: fn() -> Box<dyn Hub>,
     registration: Registration,
     env: fn() -> UseEnv,
     flags: &'static [Flag],
@@ -57,11 +82,12 @@ impl Default for Use {
         Self {
             program: "the",
             subjects: SubjectRegistry::with_builtins,
-            // `use` is an auto-setup trigger (SPEC-0009 CAP10): base dir + hub (CFG6 autostart),
-            // idempotent and gated (THEPIA_NO_AUTOSTART / autostart=false leaves the hub down).
-            setup: || {
-                let _ = thepiad_client::ensure_setup();
-            },
+            // The public default does no setup and wires no transport: `the-use` carries no
+            // `thepiad-client` dependency (SUBJ7). The binary injects both — the auto-setup trigger
+            // (SPEC-0009 CAP10: base dir + hub autostart, via `thepiad_client::ensure_setup`) through
+            // `setup`, and the control-socket [`Hub`] adapter through `hub`.
+            setup: || {},
+            hub: || Box::new(NoHub),
             registration: crate::register::register,
             env: UseEnv::detect,
             flags: &[],
@@ -87,6 +113,13 @@ impl Use {
     #[must_use]
     pub fn setup(mut self, setup: fn()) -> Self {
         self.setup = setup;
+        self
+    }
+    /// The hub adapter: how `use` reaches thepiad for the ops it routes (`launch`, `daemons`). The binary
+    /// injects a transport-backed one ([`Hub`]); the default [`NoHub`] degrades as an offline hub (SUBJ7).
+    #[must_use]
+    pub fn hub(mut self, hub: fn() -> Box<dyn Hub>) -> Self {
+        self.hub = hub;
         self
     }
     /// What registers the app, in place of the public tasks. A host that registers more calls
@@ -163,13 +196,14 @@ impl Target for Use {
             return inspect(&path);
         }
         (self.setup)();
+        let hub = (self.hub)();
         // A path-shaped positional (`the use ./chatd`) is the "run" tier: sniff it, then ask the running
         // thepiad to spawn it as a supervised child (the-side run, vs the cli managed install; IMPL4).
         // A bare name stays a use-subject.
         if let Some(sub) = args.subject.as_deref()
             && looks_like_path(sub)
         {
-            return run_daemon(std::path::Path::new(sub), self.program);
+            return run_daemon(hub.as_ref(), std::path::Path::new(sub), self.program);
         }
         let action = Action::parse(args.subject.as_deref()).map_err(|bad| {
             Diagnostic::error(
@@ -209,7 +243,7 @@ impl Target for Use {
         // provider daemons thepiad has configured (live detection via the `daemons` op; empty when the
         // hub is down). thepiad the *hub* itself is not a catalog row — its health lives in `doctor`.
         let providers = if matches!(action, Action::List) {
-            provider_rows()
+            provider_rows(hub.as_ref())
         } else {
             Vec::new()
         };
@@ -298,6 +332,7 @@ fn looks_like_path(s: &str) -> bool {
 /// (lives with the hub); the persistent managed-service **install** is the `cli` tier (IMPL4). Refuses
 /// a binary that carries no thepia manifest (nothing to run).
 fn run_daemon(
+    hub: &dyn Hub,
     path: &std::path::Path,
     program: &'static str,
 ) -> Result<Box<dyn Results>, Diagnostic> {
@@ -336,7 +371,8 @@ fn run_daemon(
             .into_owned()
     });
 
-    let reply = thepiad_client::request("launch", serde_json::json!({ "path": abs, "name": name }))
+    let reply = hub
+        .request("launch", serde_json::json!({ "path": abs, "name": name }))
         .map_err(|e| {
             if matches!(
                 e.kind(),
@@ -570,8 +606,8 @@ fn catalog_table(
 /// The provider daemons thepiad has configured (via `the use <path>`), as `(name, state)`, from the
 /// `daemons` op. Live detection; an unreachable hub yields an empty list (providers simply absent,
 /// never an error that blocks the catalog). Kept out of [`run_action`] so that stays deterministic.
-fn provider_rows() -> Vec<(String, String)> {
-    match thepiad_client::request("daemons", serde_json::json!({})) {
+fn provider_rows(hub: &dyn Hub) -> Vec<(String, String)> {
+    match hub.request("daemons", serde_json::json!({})) {
         Ok(reply) => parse_daemons(&reply),
         Err(_) => Vec::new(),
     }
@@ -1075,7 +1111,9 @@ mod tests {
         // The test binary is a program that exists everywhere and is not a daemon. A build sandbox
         // may have no `/bin/echo`.
         let other = std::env::current_exe().unwrap();
-        let err = run_daemon(&other, "thepia").err().expect("not a daemon");
+        let err = run_daemon(&NoHub, &other, "thepia")
+            .err()
+            .expect("not a daemon");
         assert!(err.help.unwrap().contains("`thepia use --inspect"));
     }
 

@@ -37,7 +37,7 @@ pub mod register;
 pub mod service;
 pub mod vscode;
 
-pub use cmd::{Flag, Use};
+pub use cmd::{Flag, Hub, NoHub, Use};
 
 /// What a subject probe found on this machine (the subject-specific half of status). The generic
 /// `enabled` half is read from `~/.thepia/config.toml` by the command, not here.

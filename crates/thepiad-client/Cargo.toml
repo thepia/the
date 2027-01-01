@@ -17,6 +17,10 @@ name = "thepiad_client"
 path = "src/lib.rs"
 
 [dependencies]
+# The `Hub` port lives in `the-use`; this crate is its client-side socket adapter (`SocketHub`), so it
+# depends on `the-use`, not the reverse (ports & adapters — SPEC-0007 SUBJ7). No cycle: `the-use` carries
+# no transport dependency.
+the-use = { path = "../the-use", version = "0.9.0" }
 tractor = { path = "../tractor", version = "0.9.0" }
 serde_json = { workspace = true }
 # Read-only parse of the user-home bootstrap config (~/.thepia/config.toml) for the SPEC-0009 CFG6
