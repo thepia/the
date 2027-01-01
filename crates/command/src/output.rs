@@ -64,7 +64,7 @@ mod tests {
     fn other_write_failure_becomes_a_diagnostic() {
         let mut w = FailingWriter(io::ErrorKind::PermissionDenied);
         let d = write_result(&mut w, "x").expect_err("should surface a diagnostic");
-        assert_eq!(d.code, "stdout-write");
+        assert_eq!(d.code.as_ref(), "stdout-write");
         assert_eq!(d.exit, Exit::Generic);
     }
 }

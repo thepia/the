@@ -530,7 +530,7 @@ mod tests {
     fn diagnostic_carries_label_cause_and_fix() {
         let f = Finding::new("agent-name-missing", "no name");
         let d = diagnostic(&f, "x", Path::new("/tmp/x.md"));
-        assert_eq!(d.code, "agent-name-missing");
+        assert_eq!(d.code.as_ref(), "agent-name-missing");
         assert!(d.title.contains("missing agent name"));
         assert!(d.cause.unwrap().contains("no name"));
         assert!(d.help.is_some());

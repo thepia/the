@@ -167,7 +167,7 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         unsafe { std::env::set_var("HOME", &empty) };
         let err = resolve_backend().unwrap_err();
-        assert_eq!(err.code, "thepiad-not-found");
+        assert_eq!(err.code.as_ref(), "thepiad-not-found");
         assert_eq!(err.exit, Exit::NotFound);
         match prev {
             Some(v) => unsafe { std::env::set_var("HOME", v) },

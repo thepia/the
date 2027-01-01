@@ -86,6 +86,11 @@ pub struct Core {
     /// the config authority, so `config set` is atomic (one `Mutex`, single-writer). Behind an `Arc`
     /// so every connection's op shares the one store.
     pub config: Arc<Mutex<ConfigStore>>,
+    /// How this daemon's ONE subject registry is extended beyond the built-ins (SPEC-0007 SUBJ1): the
+    /// `subjects` catalog op builds `extend(with_builtins())`, so a host bin's contributed subjects
+    /// (the cli's identity / icloud / mesh) appear in the catalog the same as the built-ins. A `fn` ptr
+    /// (Send); the non-`Send` registry it returns is rebuilt per op and dropped before any await.
+    pub subjects_extend: fn(the_use::SubjectRegistry) -> the_use::SubjectRegistry,
 }
 
 impl Core {
@@ -108,6 +113,7 @@ impl Core {
             router,
             socket: std::env::temp_dir().join("thepiad.sock"),
             config: Arc::new(Mutex::new(crate::config_store())),
+            subjects_extend: crate::run::no_extra_subjects,
         }
     }
 }
@@ -391,12 +397,11 @@ impl Op for DaemonsOp {
     }
 }
 
-/// `subjects`: the `use` subject catalog (SPEC-0007 SUBJ6/SUBJ8). thepiad is the first implementing
-/// daemon: it owns the built-in subject registry and serves one row per subject (id, kind, summary, the
-/// config-intent `enabled`, and `installed` for daemon-safe subjects). A **session-bound** subject
-/// (`vscode`, which needs `code` in the user session) comes back `installed: null` for the command to
-/// probe in-session and merge — the daemon cannot read that state. This is the read half of moving the
-/// registry hub-side; the lifecycle ops (activate/deactivate) follow.
+/// `subjects`: the `use` subject catalog (SPEC-0007 SUBJ6). thepiad is the first implementing daemon: it
+/// owns the built-in subject registry and serves one row per subject (id, kind, summary, the config-intent
+/// `enabled`, and the probed `installed`). It probes every subject itself — it runs in the user's
+/// LaunchAgent session and locates `code`, so `vscode` is probed here too. This is the read half of moving
+/// the registry hub-side; the lifecycle ops (activate/deactivate) follow.
 struct SubjectsOp;
 impl Op for SubjectsOp {
     fn name(&self) -> &'static str {
@@ -409,7 +414,7 @@ impl Op for SubjectsOp {
             // Built in a scope so the non-`Send` registry (`dyn Subject`) is dropped before the await.
             let subjects = {
                 let env = the_use::UseEnv::detect();
-                let reg = the_use::SubjectRegistry::with_builtins();
+                let reg = (ctx.core.subjects_extend)(the_use::SubjectRegistry::with_builtins());
                 the_use::cmd::subject_rows(&reg, &env)
             };
             ctx.reply(&json!({ "subjects": subjects })).await
@@ -418,18 +423,26 @@ impl Op for SubjectsOp {
 }
 
 /// A `use` subject exposed as an in-process capability (SPEC-0009 CAP5/CAP13): thepiad registers one per
-/// built-in subject on the router ([`register_subjects`]), so `use`/`doctor` reach it through the actor
-/// protocol like any capability, and a daemon-contributed subject later joins the same registry. Holds
-/// only the subject id (Send); it rebuilds the registry per invoke (a `dyn Subject` is not Send, so it is
-/// never held across an await). Today it answers the read verb `probe`; the write verbs
-/// (`activate`/`deactivate`) wait on a typed diagnostic in the reply (SPEC-0009 RES6).
+/// subject in its ONE registry on the router ([`register_subjects`]), so `use`/`doctor` reach it through
+/// the actor protocol like any capability, and a daemon-contributed subject later joins the same registry.
+/// Holds only the subject id + the registry's `extend` fn (both Send); it rebuilds the registry per invoke
+/// (a `dyn Subject` is not Send, so it is never held across an await). It answers the read verb `probe` and
+/// the write verbs `activate` / `deactivate`, running the subject **in thepiad** (SUBJ6) and encoding the
+/// outcome or the error diagnostic into the reply (SPEC-0009 RES6).
 pub struct SubjectCapability {
     id: String,
+    /// How the one registry is extended beyond the built-ins (injected, CAP13 / SUBJ1): thepiad seeds
+    /// `with_builtins()` and applies this, so a host bin's subjects (the cli's identity/roaming) are in the
+    /// same registry. A `fn` ptr (Send); the non-`Send` registry it builds is dropped before any await.
+    extend: fn(the_use::SubjectRegistry) -> the_use::SubjectRegistry,
 }
 
 impl SubjectCapability {
-    pub fn new(id: String) -> Self {
-        Self { id }
+    pub fn new(
+        id: String,
+        extend: fn(the_use::SubjectRegistry) -> the_use::SubjectRegistry,
+    ) -> Self {
+        Self { id, extend }
     }
 }
 
@@ -439,6 +452,7 @@ impl LocalCapability for SubjectCapability {
         env: Envelope,
     ) -> Pin<Box<dyn Future<Output = InvokeResult> + Send>> {
         let id = self.id.clone();
+        let extend = self.extend;
         Box::pin(async move {
             let op = env
                 .payload
@@ -446,25 +460,49 @@ impl LocalCapability for SubjectCapability {
                 .and_then(|v| v.as_str())
                 .unwrap_or("probe")
                 .to_string();
-            // Build the registry + env in a scope so the non-Send `dyn Subject` is dropped before return.
+            // The activate context (SUBJ4): the user asked (`attention`), and the optional `--force` /
+            // `--update` flags the client forwards.
+            let cx = the_use::UseContext {
+                attention: env
+                    .payload
+                    .get("attention")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                force: env
+                    .payload
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                update: env
+                    .payload
+                    .get("update")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            // Build the one registry + env in a scope so the non-Send `dyn Subject` is dropped before the
+            // await. thepiad runs every subject itself — it is in the user's LaunchAgent session and
+            // the-use locates `code` beyond the minimal launchd PATH, so even `vscode` activates here. No
+            // session-bound special case.
             let payload = {
                 let use_env = the_use::UseEnv::detect();
-                let reg = the_use::SubjectRegistry::with_builtins();
-                match reg.get(&id) {
-                    None => json!({ "err": format!("no subject `{id}`") }),
-                    Some(_) if op != "probe" => json!({
-                        "err": format!("subject op `{op}` is not yet on the actor protocol (RES6)")
+                let reg = extend(the_use::SubjectRegistry::with_builtins());
+                match the_use::cmd::Lifecycle::parse(&op) {
+                    // The read verb: probe installed-state.
+                    None if op == "probe" => match reg.get(&id) {
+                        Some(s) => {
+                            let p = s.probe(&use_env);
+                            json!({ "installed": p.installed, "detail": p.detail })
+                        }
+                        None => json!({ "err": format!("no subject `{id}`") }),
+                    },
+                    None => json!({
+                        "err": format!("unknown subject op `{op}` (expected probe/activate/deactivate)")
                     }),
-                    // Session-bound (SUBJ8): the daemon cannot run `code --list-extensions`, so it does
-                    // NOT probe here — it reports `session_bound` with `installed: null` for the command
-                    // to probe in the user session and merge. Never a wrong daemon-side answer.
-                    Some(s) if s.session_bound() => {
-                        json!({ "installed": Value::Null, "session_bound": true })
-                    }
-                    Some(s) => {
-                        let p = s.probe(&use_env);
-                        json!({ "installed": p.installed, "detail": p.detail, "session_bound": false })
-                    }
+                    // The write verbs: run the subject's lifecycle in thepiad and encode the result (RES6).
+                    Some(lc) => match the_use::cmd::run_lifecycle(&reg, &use_env, &id, lc, &cx) {
+                        Ok(outcome) => the_use::cmd::outcome_to_json(&outcome),
+                        Err(diag) => json!({ "err": the_use::cmd::diag_to_json(&diag) }),
+                    },
                 }
             };
             Ok(Envelope::reply(env.corr.unwrap_or(0), &id, payload))
@@ -472,19 +510,24 @@ impl LocalCapability for SubjectCapability {
     }
 }
 
-/// Register the built-in `use` subjects as in-process capabilities on the router (SPEC-0009 CAP13), so
-/// thepiad is their implementing daemon (SPEC-0007 SUBJ6). Enumerates `(id, summary)` first — the
-/// registry's `dyn Subject` is not Send — then registers each as a [`SubjectCapability`]. A daemon that
-/// contributes its own subject registers the same way over the wire (CAP3).
-pub async fn register_subjects(router: &ActorRef<RouterMsg>) {
-    let subjects: Vec<(String, String)> = {
-        let reg = the_use::SubjectRegistry::with_builtins();
+/// Register thepiad's ONE subject registry as in-process capabilities on the router (SPEC-0009 CAP13 /
+/// SPEC-0007 SUBJ1), so thepiad is their implementing daemon (SUBJ6). Seeds `with_builtins()` and applies
+/// the host bin's `extend` (`the`'s own bin adds nothing; the cli adds its private subjects), then
+/// enumerates `(id, summary)` — a `dyn Subject` is not Send — and registers each as a [`SubjectCapability`]
+/// carrying the same `extend` so every invoke sees the same one registry. A daemon that contributes its own
+/// subject registers the same way over the wire (CAP3).
+pub async fn register_subjects(
+    router: &ActorRef<RouterMsg>,
+    extend: fn(the_use::SubjectRegistry) -> the_use::SubjectRegistry,
+) {
+    let rows: Vec<(String, String)> = {
+        let reg = extend(the_use::SubjectRegistry::with_builtins());
         reg.iter()
             .map(|s| (s.id().to_string(), s.summary().to_string()))
             .collect()
     };
-    for (id, about) in subjects {
-        let handler = Arc::new(SubjectCapability::new(id.clone()));
+    for (id, about) in rows {
+        let handler = Arc::new(SubjectCapability::new(id.clone(), extend));
         let _ = ractor::call!(router, |ack| RouterMsg::RegisterLocal {
             command: id,
             about,
@@ -1029,7 +1072,8 @@ mod subject_capability_tests {
         let (router, _h) = ractor::Actor::spawn(None, tractor::Router, ())
             .await
             .expect("spawn router");
-        register_subjects(&router).await;
+        // `the`'s own seam: built-ins only (`no_extra_subjects` is the identity extend).
+        register_subjects(&router, crate::run::no_extra_subjects).await;
 
         let reply = ractor::call!(router, |reply| RouterMsg::Invoke {
             env: Envelope::request("claude", json!({ "op": "probe" })),
@@ -1037,33 +1081,29 @@ mod subject_capability_tests {
         })
         .expect("call")
         .expect("terminal reply");
-        assert_eq!(
-            reply.payload.get("session_bound"),
-            Some(&json!(false)),
-            "claude is daemon-safe: {}",
-            reply.payload
-        );
         assert!(
             reply
                 .payload
                 .get("installed")
                 .is_some_and(|v| v.is_boolean()),
-            "a daemon-safe subject is probed in the daemon: {}",
+            "a subject is probed in the daemon: {}",
             reply.payload
         );
 
-        // vscode is session-bound (SUBJ8): the daemon MUST NOT probe it (no `code` in a daemon). It
-        // reports session_bound with installed null, for the command to probe in the user session.
+        // vscode is probed hub-side too (the daemon locates `code`); no session-bound special case, so
+        // its installed-state is a concrete bool, never null.
         let vscode = ractor::call!(router, |reply| RouterMsg::Invoke {
             env: Envelope::request("vscode", json!({ "op": "probe" })),
             reply,
         })
         .expect("call")
         .expect("terminal reply");
-        assert_eq!(vscode.payload.get("session_bound"), Some(&json!(true)));
         assert!(
-            vscode.payload.get("installed").is_some_and(|v| v.is_null()),
-            "session-bound subject is not probed daemon-side: {}",
+            vscode
+                .payload
+                .get("installed")
+                .is_some_and(|v| v.is_boolean()),
+            "vscode is probed hub-side: {}",
             vscode.payload
         );
 
@@ -1076,6 +1116,99 @@ mod subject_capability_tests {
         assert!(
             missing.is_err(),
             "unknown subject has no capability: {missing:?}"
+        );
+    }
+
+    /// A subject a host bin contributes through the `extend` seam (what the cli does with its private
+    /// identity/roaming subjects). Daemon-safe: it touches nothing outside the registry.
+    struct Contributed;
+    impl the_use::Subject for Contributed {
+        fn id(&self) -> &'static str {
+            "contributed"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        fn summary(&self) -> &'static str {
+            "a host-contributed subject"
+        }
+        fn probe(&self, _env: &the_use::UseEnv) -> the_use::SubjectProbe {
+            the_use::SubjectProbe {
+                installed: true,
+                detail: Some("present".into()),
+            }
+        }
+        fn activate(
+            &self,
+            _env: &the_use::UseEnv,
+            _cx: &the_use::UseContext,
+        ) -> Result<the_use::SubjectOutcome, command::diag::Diagnostic> {
+            Ok(the_use::SubjectOutcome::new().detail("ran", true))
+        }
+        fn deactivate(
+            &self,
+            _env: &the_use::UseEnv,
+        ) -> Result<the_use::SubjectOutcome, command::diag::Diagnostic> {
+            Ok(the_use::SubjectOutcome::new())
+        }
+    }
+
+    fn extend_with_contributed(reg: the_use::SubjectRegistry) -> the_use::SubjectRegistry {
+        reg.register(Box::new(Contributed))
+    }
+
+    // The registry is extended, not forked (SUBJ1): a host bin's `extend` adds its subjects ON TOP of the
+    // built-ins, and the contributed subject is reachable through the router the same as a built-in — AND
+    // runs its write verb (`activate`) in thepiad (SUBJ6/RES6), returning the outcome on the reply. This is
+    // the seam the cli registers its private identity/roaming subjects through.
+    #[tokio::test]
+    async fn a_contributed_subject_is_reachable_and_activates_in_the_daemon() {
+        let (router, _h) = ractor::Actor::spawn(None, tractor::Router, ())
+            .await
+            .expect("spawn router");
+        register_subjects(&router, extend_with_contributed).await;
+
+        // The built-ins are still there (extend seeded with_builtins): claude resolves.
+        let claude = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request("claude", json!({ "op": "probe" })),
+            reply,
+        })
+        .expect("call");
+        assert!(claude.is_ok(), "built-ins survive the extend: {claude:?}");
+
+        // The contributed subject probes through the router.
+        let probe = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request("contributed", json!({ "op": "probe" })),
+            reply,
+        })
+        .expect("call")
+        .expect("terminal reply");
+        assert_eq!(
+            probe.payload.get("installed").and_then(|v| v.as_bool()),
+            Some(true),
+            "contributed subject probed in the daemon: {}",
+            probe.payload
+        );
+
+        // And its `activate` write verb runs IN thepiad, returning the encoded outcome (RES6): the detail
+        // the subject produced (`ran = true`) arrives on the reply.
+        let activated = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request(
+                "contributed",
+                json!({ "op": "activate", "attention": true })
+            ),
+            reply,
+        })
+        .expect("call")
+        .expect("terminal reply");
+        let outcome = the_use::cmd::outcome_from_json(&activated.payload);
+        assert!(
+            outcome
+                .details
+                .iter()
+                .any(|(k, v)| k == "ran" && v.as_bool() == Some(true)),
+            "activate ran in the daemon and its detail crossed the wire: {}",
+            activated.payload
         );
     }
 }

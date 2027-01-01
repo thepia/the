@@ -75,13 +75,6 @@ impl Subject for VscodeExtension {
         "Thepia agent-flows VS Code extension (thepiad backing)"
     }
 
-    /// Session-bound (SUBJ8): `probe` shells out to `code --list-extensions` and `activate` to
-    /// `code --install-extension`, both needing the user's session PATH and the GUI editor CLI, which a
-    /// daemon lacks. So the catalog probes it command-side and the in-session install step runs here.
-    fn session_bound(&self) -> bool {
-        true
-    }
-
     /// INSTALLED reflects the **real extension** (via `code --list-extensions`), not the backing
     /// binary: the extension is the thing that delivers live diagnostics. A missing `code` CLI or a
     /// missing extension is `installed: false` with an honest detail.
@@ -95,7 +88,7 @@ impl Subject for VscodeExtension {
 
     /// Nothing to set up on a machine without VS Code.
     fn applies(&self, _env: &UseEnv) -> bool {
-        which("code").is_some()
+        locate_code().is_some()
     }
 
     /// The extension itself is installed by hand.
@@ -157,24 +150,51 @@ impl Subject for VscodeExtension {
         })?;
 
         let mut outcome = SubjectOutcome::new();
-        if cx.attention || installed_note.code != "vsc-kept" {
+        if cx.attention || installed_note.code.as_ref() != "vsc-kept" {
             outcome = outcome.note(installed_note);
         }
-        // 3. The editor extension (the piece that actually spawns the server per session). Point at
-        // the right next step; tailor it to whether the `code` CLI is present.
-        let ext_help = if which("code").is_some() {
-            "install the VS Code extension from editors/vscode: \
-             `cd editors/vscode && pnpm install && pnpm run compile`, then press F5 to try it, \
-             or package it (`vsce package`) and `code --install-extension agent-flows-*.vsix`"
-        } else {
-            "in VS Code, install the Thepia Personal Flows extension (editors/vscode); it spawns \
-             `thepiad --lsp` for SKILL.md and .claude/agents/*.md files"
-        };
+        // 3. Install the editor extension — the piece that spawns `thepiad --lsp` per session — from the
+        // marketplace via the located `code` CLI (headless; SUBJ5 path A). Only in a real run
+        // (`manage_services`, the same gate the systemd registration uses), so a unit test never shells
+        // out; and non-fatal: no `code`, or a `code`/marketplace failure, leaves an honest note and never
+        // fails onboarding. The track+version-matched CDN vsix (WORK-0098) is the richer future source.
         if cx.attention {
-            outcome = outcome.note(
-                Diagnostic::note("vsc-editor", "enable live diagnostics in your editor")
-                    .help(ext_help),
-            );
+            let note = if !env.manage_services() {
+                Diagnostic::note("vsc-editor", "enable live diagnostics in your editor").help(
+                    format!(
+                        "install `{VSCODE_EXT_ID}` from the VS Code Extensions view, or \
+                     `code --install-extension {VSCODE_EXT_ID}`"
+                    ),
+                )
+            } else {
+                match locate_code() {
+                    None => Diagnostic::note(
+                        "vsc-no-code",
+                        "VS Code CLI not found, so the extension was not installed",
+                    )
+                    .help(format!(
+                        "install VS Code (or put `code` on PATH) and re-run `{} use +vscode`, or add \
+                         `{VSCODE_EXT_ID}` from the Extensions view",
+                        env.program()
+                    )),
+                    Some(code) => match install_extension(&code, cx.force || cx.update) {
+                        Ok(summary) => Diagnostic::note(
+                            "vsc-extension",
+                            format!("VS Code extension: {summary}"),
+                        ),
+                        Err(reason) => Diagnostic::note(
+                            "vsc-extension-skipped",
+                            "could not install the VS Code extension automatically",
+                        )
+                        .cause(reason)
+                        .help(format!(
+                            "add `{VSCODE_EXT_ID}` from the VS Code Extensions view, or run \
+                             `code --install-extension {VSCODE_EXT_ID}`"
+                        )),
+                    },
+                }
+            };
+            outcome = outcome.note(note);
         }
 
         Ok(outcome)
@@ -200,11 +220,68 @@ impl Subject for VscodeExtension {
     }
 }
 
+/// Locate the VS Code CLI (`code`). A LaunchAgent / systemd `--user` service (how thepiad runs) inherits
+/// launchd's **minimal** PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), not the user's shell PATH, so a bare
+/// `$PATH` search misses `code` even when VS Code is installed. Search PATH first, then VS Code's
+/// well-known install locations, so the `vscode` subject works from thepiad's environment, not only a
+/// login shell. `code --install-extension` / `--list-extensions` are headless, so once located they run
+/// fine in the user's LaunchAgent session.
+fn locate_code() -> Option<PathBuf> {
+    if let Some(p) = which("code") {
+        return Some(p);
+    }
+    let mut candidates: Vec<PathBuf> = [
+        // macOS: the app bundle's bundled CLI, and the usual symlink targets.
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+        "/usr/local/bin/code",
+        "/opt/homebrew/bin/code",
+        // Linux: distro package, snap.
+        "/usr/bin/code",
+        "/snap/bin/code",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates
+            .push(home.join("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"));
+        candidates.push(home.join(".local/bin/code"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Install the Thepia extension from the marketplace via the located `code` CLI
+/// (`code --install-extension thepia.agent-flows`, headless — no GUI needed). `force` reinstalls/updates
+/// an already-present one (`--force`). Returns a one-line human result, or an error string. Non-fatal at
+/// the call site: the caller turns an error into a note, never failing onboarding (the marketplace entry
+/// may be absent, or `code` may error). SUBJ5 path A; the track+version-matched CDN vsix is WORK-0098.
+fn install_extension(code: &std::path::Path, force: bool) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(code);
+    cmd.args(["--install-extension", VSCODE_EXT_ID]);
+    if force {
+        cmd.arg("--force");
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not run `code`: {e}"))?;
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or("installed")
+            .to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 /// Detect the Thepia VS Code extension via the `code` CLI (`code --list-extensions --show-versions`).
 /// Returns `(installed, detail)`. A missing `code` CLI or a failed query is `installed: false` with an
 /// honest detail (the extension simply is not detectable, never a crash).
 fn detect_extension() -> (bool, String) {
-    let Some(code) = which("code") else {
+    let Some(code) = locate_code() else {
         return (
             false,
             format!("`code` CLI not on PATH; install {VSCODE_EXT_ID} (editors/vscode)"),
@@ -278,15 +355,15 @@ mod tests {
         let out = VscodeExtension.activate(&env, &asked()).unwrap();
         assert!(VscodeExtension::dest(&env).is_file(), "backing installed");
         assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
-        assert!(out.notes.iter().any(|n| n.code == "vsc-installed"));
-        assert!(out.notes.iter().any(|n| n.code == "vsc-editor"));
+        assert!(out.notes.iter().any(|n| n.code.as_ref() == "vsc-installed"));
+        assert!(out.notes.iter().any(|n| n.code.as_ref() == "vsc-editor"));
 
         // Idempotent: re-activate keeps the equal-version binary, stays enabled.
         let out2 = VscodeExtension.activate(&env, &asked()).unwrap();
         assert!(
             out2.notes
                 .iter()
-                .any(|n| n.code == "vsc-kept" || n.code == "vsc-installed")
+                .any(|n| n.code.as_ref() == "vsc-kept" || n.code.as_ref() == "vsc-installed")
         );
         assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
@@ -295,6 +372,40 @@ mod tests {
         assert!(env.enabled_subjects().is_empty());
         assert!(VscodeExtension::dest(&env).is_file(), "binary kept");
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `install_extension` runs the located `code` with `--install-extension <id>` and reports its
+    /// result; a non-zero `code` is an `Err` (non-fatal at the call site). Driven by fake `code` scripts
+    /// so it never touches real VS Code.
+    #[cfg(unix)]
+    #[test]
+    fn install_extension_runs_code_and_reports_the_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("code-install");
+        let write_fake = |name: &str, body: &str| {
+            let p = home.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let ok = write_fake(
+            "code-ok",
+            "#!/bin/sh\necho \"Extension 'thepia.agent-flows' v0.5.0 was successfully installed.\"\n",
+        );
+        let summary = install_extension(&ok, false).expect("success");
+        assert!(
+            summary.contains("successfully installed"),
+            "reports code's result line: {summary}"
+        );
+
+        // A non-zero exit (e.g. the marketplace entry is absent) is an Err the caller notes, not a panic.
+        let bad = write_fake("code-bad", "#!/bin/sh\necho 'not found' 1>&2\nexit 1\n");
+        assert!(
+            install_extension(&bad, true).is_err(),
+            "a `code` failure is an Err"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -310,7 +421,7 @@ mod tests {
             return;
         }
         let err = VscodeExtension.activate(&env, &asked()).unwrap_err();
-        assert_eq!(err.code, "thepiad-not-found");
+        assert_eq!(err.code.as_ref(), "thepiad-not-found");
         assert_eq!(err.exit, Exit::NotFound);
         let _ = std::fs::remove_dir_all(&home);
     }

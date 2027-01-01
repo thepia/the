@@ -476,7 +476,7 @@ fn diagnostics_table(diags: &[Diagnostic]) -> Table {
         };
         t.push(vec![
             level.into(),
-            d.code.into(),
+            d.code.as_ref().into(),
             d.title.clone().into(),
             Cell::opt(d.cause.clone()),
             Cell::opt(d.help.clone()),

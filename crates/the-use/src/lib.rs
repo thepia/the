@@ -56,8 +56,10 @@ pub struct SubjectProbe {
 pub struct SubjectOutcome {
     pub notes: Vec<Diagnostic>,
     /// Facts about the result (an account id, a node id), shown on stdout and, under `--format json`,
-    /// as top-level keys beside `subjects`.
-    pub details: Vec<(&'static str, serde_json::Value)>,
+    /// as top-level keys beside `subjects`. The key is a `Cow` so a subject's compile-time literal
+    /// borrows for free, while an outcome decoded from thepiad's `activate` reply (SPEC-0009 RES6: the
+    /// subject ran in the daemon, SUBJ6) owns its keys off the wire.
+    pub details: Vec<(std::borrow::Cow<'static, str>, serde_json::Value)>,
 }
 
 /// How a subject is being activated.
@@ -83,7 +85,8 @@ impl SubjectOutcome {
     }
     #[must_use]
     pub fn detail(mut self, key: &'static str, value: impl Into<serde_json::Value>) -> Self {
-        self.details.push((key, value.into()));
+        self.details
+            .push((std::borrow::Cow::Borrowed(key), value.into()));
         self
     }
 }
@@ -116,16 +119,6 @@ pub trait Subject {
 
     /// A one-line summary for the listing (lowercase, imperative-ish, no trailing period).
     fn summary(&self) -> &'static str;
-
-    /// Whether this subject's `probe` / `activate` need the user's **interactive session** (login-shell
-    /// PATH, a GUI editor CLI), which a launchd/systemd daemon does not have (SPEC-0007 SUBJ8). `false`
-    /// (the default) means daemon-safe: the implementing daemon can probe and activate it itself. `true`
-    /// (e.g. `vscode`, which shells out to `code`) means the installed-state must be probed command-side
-    /// and the session-bound step of `activate` runs in the user session; the daemon does the
-    /// session-independent work (fetch + verify) and hands the command the one in-session step.
-    fn session_bound(&self) -> bool {
-        false
-    }
 
     /// Probe the system for the feature's installed state (artifacts present) and a human detail.
     fn probe(&self, env: &UseEnv) -> SubjectProbe;
