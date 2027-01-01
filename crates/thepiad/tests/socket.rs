@@ -191,6 +191,9 @@ fn builtin_ops_are_the_expected_set() {
             "shutdown",
             "children",
             "daemons",
+            // The `use` subject catalog (SPEC-0009 CAP10); interim scaffold, to retire once subjects are
+            // read from the router's registered capabilities (CAP13).
+            "subjects",
             "stalls",
             // Provider-plugin hub ops (SPEC-0009 CAP3/VERB6, WORK-0070): a real, always-on capability.
             "register",

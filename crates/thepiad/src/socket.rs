@@ -25,7 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use tractor::{DOCTOR_CAP, Envelope, InvokeError, Router, RouterMsg};
+use tractor::{
+    DOCTOR_CAP, Envelope, InvokeError, InvokeResult, LocalCapability, Router, RouterMsg,
+};
 
 use the_config::ConfigStore;
 
@@ -412,6 +414,84 @@ impl Op for SubjectsOp {
             };
             ctx.reply(&json!({ "subjects": subjects })).await
         })
+    }
+}
+
+/// A `use` subject exposed as an in-process capability (SPEC-0009 CAP5/CAP13): thepiad registers one per
+/// built-in subject on the router ([`register_subjects`]), so `use`/`doctor` reach it through the actor
+/// protocol like any capability, and a daemon-contributed subject later joins the same registry. Holds
+/// only the subject id (Send); it rebuilds the registry per invoke (a `dyn Subject` is not Send, so it is
+/// never held across an await). Today it answers the read verb `probe`; the write verbs
+/// (`activate`/`deactivate`) wait on a typed diagnostic in the reply (SPEC-0009 RES6).
+pub struct SubjectCapability {
+    id: String,
+}
+
+impl SubjectCapability {
+    pub fn new(id: String) -> Self {
+        Self { id }
+    }
+}
+
+impl LocalCapability for SubjectCapability {
+    fn invoke(
+        self: Arc<Self>,
+        env: Envelope,
+    ) -> Pin<Box<dyn Future<Output = InvokeResult> + Send>> {
+        let id = self.id.clone();
+        Box::pin(async move {
+            let op = env
+                .payload
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("probe")
+                .to_string();
+            // Build the registry + env in a scope so the non-Send `dyn Subject` is dropped before return.
+            let payload = {
+                let use_env = the_use::UseEnv::detect();
+                let reg = the_use::SubjectRegistry::with_builtins();
+                match reg.get(&id) {
+                    None => json!({ "err": format!("no subject `{id}`") }),
+                    Some(_) if op != "probe" => json!({
+                        "err": format!("subject op `{op}` is not yet on the actor protocol (RES6)")
+                    }),
+                    // Session-bound (SUBJ8): the daemon cannot run `code --list-extensions`, so it does
+                    // NOT probe here — it reports `session_bound` with `installed: null` for the command
+                    // to probe in the user session and merge. Never a wrong daemon-side answer.
+                    Some(s) if s.session_bound() => {
+                        json!({ "installed": Value::Null, "session_bound": true })
+                    }
+                    Some(s) => {
+                        let p = s.probe(&use_env);
+                        json!({ "installed": p.installed, "detail": p.detail, "session_bound": false })
+                    }
+                }
+            };
+            Ok(Envelope::reply(env.corr.unwrap_or(0), &id, payload))
+        })
+    }
+}
+
+/// Register the built-in `use` subjects as in-process capabilities on the router (SPEC-0009 CAP13), so
+/// thepiad is their implementing daemon (SPEC-0007 SUBJ6). Enumerates `(id, summary)` first — the
+/// registry's `dyn Subject` is not Send — then registers each as a [`SubjectCapability`]. A daemon that
+/// contributes its own subject registers the same way over the wire (CAP3).
+pub async fn register_subjects(router: &ActorRef<RouterMsg>) {
+    let subjects: Vec<(String, String)> = {
+        let reg = the_use::SubjectRegistry::with_builtins();
+        reg.iter()
+            .map(|s| (s.id().to_string(), s.summary().to_string()))
+            .collect()
+    };
+    for (id, about) in subjects {
+        let handler = Arc::new(SubjectCapability::new(id.clone()));
+        let _ = ractor::call!(router, |ack| RouterMsg::RegisterLocal {
+            command: id,
+            about,
+            grammar: None,
+            handler,
+            ack,
+        });
     }
 }
 
@@ -934,5 +1014,68 @@ impl Conn {
     pub async fn send_len_prefix(&mut self, len: u32) -> io::Result<()> {
         self.stream.write_all(&len.to_be_bytes()).await?;
         self.stream.flush().await
+    }
+}
+
+#[cfg(test)]
+mod subject_capability_tests {
+    use super::*;
+
+    // A built-in subject registered as an in-process capability (CAP13) is invocable through the router:
+    // a `probe` invoke returns the subject's installed-state on the reply, the same as any capability.
+    // `claude` is daemon-safe (filesystem probe), so this is deterministic without the user session.
+    #[tokio::test]
+    async fn a_subject_is_probed_through_the_router() {
+        let (router, _h) = ractor::Actor::spawn(None, tractor::Router, ())
+            .await
+            .expect("spawn router");
+        register_subjects(&router).await;
+
+        let reply = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request("claude", json!({ "op": "probe" })),
+            reply,
+        })
+        .expect("call")
+        .expect("terminal reply");
+        assert_eq!(
+            reply.payload.get("session_bound"),
+            Some(&json!(false)),
+            "claude is daemon-safe: {}",
+            reply.payload
+        );
+        assert!(
+            reply
+                .payload
+                .get("installed")
+                .is_some_and(|v| v.is_boolean()),
+            "a daemon-safe subject is probed in the daemon: {}",
+            reply.payload
+        );
+
+        // vscode is session-bound (SUBJ8): the daemon MUST NOT probe it (no `code` in a daemon). It
+        // reports session_bound with installed null, for the command to probe in the user session.
+        let vscode = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request("vscode", json!({ "op": "probe" })),
+            reply,
+        })
+        .expect("call")
+        .expect("terminal reply");
+        assert_eq!(vscode.payload.get("session_bound"), Some(&json!(true)));
+        assert!(
+            vscode.payload.get("installed").is_some_and(|v| v.is_null()),
+            "session-bound subject is not probed daemon-side: {}",
+            vscode.payload
+        );
+
+        // An unknown subject is not registered, so the router reports no provider (terminate-never-hang).
+        let missing = ractor::call!(router, |reply| RouterMsg::Invoke {
+            env: Envelope::request("nope", json!({ "op": "probe" })),
+            reply,
+        })
+        .expect("call");
+        assert!(
+            missing.is_err(),
+            "unknown subject has no capability: {missing:?}"
+        );
     }
 }
