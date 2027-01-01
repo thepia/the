@@ -245,7 +245,7 @@ impl Target for Use {
         // absent: subjects fall back to the in-process registry (SUBJ7), providers are simply empty. The
         // `+`/`-` action view renders the acted subject locally. thepiad the *hub* is not a catalog row.
         let rows_override = if matches!(action, Action::List) {
-            hub_subjects(hub.as_ref(), &reg, &env)
+            hub_subjects(hub.as_ref())
         } else {
             None
         };
@@ -564,21 +564,19 @@ fn lookup<'a>(reg: &'a SubjectRegistry, id: &str) -> Result<&'a dyn Subject, Dia
 }
 
 /// One catalog row: a subject's listing state, independent of where it was built (the in-process
-/// registry or thepiad's `subjects` op). `installed = None` means unknown — a session-bound subject the
-/// daemon could not probe, until the command merges its in-session probe (SUBJ8).
+/// registry or thepiad's `subjects` op). `installed = None` renders as "unknown" (a malformed/old reply);
+/// both builders fill it with a real probe.
 #[derive(Clone)]
 pub(crate) struct Row {
     id: String,
     kind: String,
     summary: String,
     enabled: bool,
-    session_bound: bool,
     installed: Option<bool>,
 }
 
 /// Build catalog rows from the **in-process** registry: the bootstrap/fallback path (hub down) and the
-/// `+`/`-` action view (`only` limits to one subject). The command runs in the user session, so it
-/// probes every subject here, session-bound ones included (unlike the daemon, which cannot).
+/// `+`/`-` action view (`only` limits to one subject). Probes every subject.
 fn rows_from_registry(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -> Vec<Row> {
     let enabled = env.enabled_subjects();
     reg.iter()
@@ -588,14 +586,12 @@ fn rows_from_registry(reg: &SubjectRegistry, env: &UseEnv, only: Option<&str>) -
             kind: s.kind().to_string(),
             summary: s.summary().to_string(),
             enabled: enabled.iter().any(|e| e == s.id()),
-            session_bound: s.session_bound(),
             installed: Some(s.probe(env).installed),
         })
         .collect()
 }
 
-/// Parse thepiad's `subjects` op reply into catalog rows. `installed: null` becomes `None` (a
-/// session-bound row the daemon could not probe), to be filled by the command's in-session probe.
+/// Parse thepiad's `subjects` op reply into catalog rows.
 fn parse_subjects(reply: &serde_json::Value) -> Vec<Row> {
     reply
         .get("subjects")
@@ -617,10 +613,6 @@ fn parse_subjects(reply: &serde_json::Value) -> Vec<Row> {
                             .unwrap_or("")
                             .to_string(),
                         enabled: r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
-                        session_bound: r
-                            .get("session_bound")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
                         installed: r.get("installed").and_then(|v| v.as_bool()),
                     })
                 })
@@ -629,25 +621,14 @@ fn parse_subjects(reply: &serde_json::Value) -> Vec<Row> {
         .unwrap_or_default()
 }
 
-/// Fetch thepiad's subject catalog (the `subjects` op) for the list view and merge each session-bound
-/// row's installed-state with a command-side probe — the daemon cannot run `code --list-extensions`
-/// (SUBJ8). `None` when the hub is down or serves nothing, so the caller falls back to the in-process
-/// registry (SUBJ7 bootstrap-degrade).
-fn hub_subjects(hub: &dyn Hub, reg: &SubjectRegistry, env: &UseEnv) -> Option<Vec<Row>> {
+/// Fetch thepiad's subject catalog (the `subjects` op) for the list view. `None` when the hub is down or
+/// serves nothing, so the caller falls back to the in-process registry (SUBJ7 bootstrap-degrade). thepiad
+/// probes every subject itself (it runs in the user's LaunchAgent session and locates `code`), so there
+/// is no command-side merge.
+fn hub_subjects(hub: &dyn Hub) -> Option<Vec<Row>> {
     let reply = hub.request("subjects", serde_json::json!({})).ok()?;
-    let mut rows = parse_subjects(&reply);
-    if rows.is_empty() {
-        return None;
-    }
-    for row in &mut rows {
-        if row.session_bound
-            && row.installed.is_none()
-            && let Some(s) = reg.get(&row.id)
-        {
-            row.installed = Some(s.probe(env).installed);
-        }
-    }
-    Some(rows)
+    let rows = parse_subjects(&reply);
+    if rows.is_empty() { None } else { Some(rows) }
 }
 
 /// The one `the use` catalog table: every enable/disable-able thing and its state, across kinds
@@ -707,31 +688,21 @@ fn provider_rows(hub: &dyn Hub) -> Vec<(String, String)> {
     }
 }
 
-/// The subject catalog rows the implementing daemon serves (SPEC-0007 SUBJ8): one row per registered
-/// subject with its listing state. A **daemon-safe** subject is probed here, so `installed` is known; a
-/// **session-bound** subject (e.g. `vscode`) is left `installed: null` for the command to probe in the
-/// user session and merge, since a daemon has no session to run `code --list-extensions` in. `enabled`
-/// is the config intent (SUBJ2). Built from the registry on whichever side owns it (thepiad, once the
-/// subjects move there), serialized over the hub's `subjects` op. A pure function of the registry + env.
+/// The subject catalog rows the implementing daemon serves (SPEC-0007 SUBJ6): one row per registered
+/// subject with its listing state — `id`, `kind`, `summary`, the config-intent `enabled` (SUBJ2), and the
+/// probed `installed`. thepiad probes every subject itself (it runs in the user's LaunchAgent session and
+/// locates `code`, so even the `vscode` subject is probed hub-side). A pure function of registry + env,
+/// serialized over the hub's `subjects` op.
 pub fn subject_rows(reg: &SubjectRegistry, env: &UseEnv) -> Vec<serde_json::Value> {
     let enabled = env.enabled_subjects();
     reg.iter()
         .map(|s| {
             let on = enabled.iter().any(|e| e == s.id());
-            if s.session_bound() {
-                serde_json::json!({
-                    "id": s.id(), "kind": s.kind(), "summary": s.summary(),
-                    "enabled": on, "session_bound": true,
-                    "installed": serde_json::Value::Null,
-                })
-            } else {
-                let p = s.probe(env);
-                serde_json::json!({
-                    "id": s.id(), "kind": s.kind(), "summary": s.summary(),
-                    "enabled": on, "session_bound": false,
-                    "installed": p.installed, "detail": p.detail,
-                })
-            }
+            let p = s.probe(env);
+            serde_json::json!({
+                "id": s.id(), "kind": s.kind(), "summary": s.summary(),
+                "enabled": on, "installed": p.installed, "detail": p.detail,
+            })
         })
         .collect()
 }
@@ -968,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn subject_rows_probe_daemon_safe_and_defer_session_bound() {
+    fn subject_rows_probe_every_subject_and_reflect_enabled() {
         let home = temp_home("rows");
         let env = UseEnv::at(&home);
         env.set_enabled("claude", true).unwrap();
@@ -981,16 +952,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("row {id} present"))
                 .clone()
         };
-        // vscode is session-bound: no daemon-side probe, installed left null for the command to fill.
-        let vscode = by_id("vscode");
-        assert_eq!(vscode["session_bound"], true);
-        assert!(vscode["installed"].is_null(), "session-bound left unprobed");
-        // claude/gemini are daemon-safe: probed here, installed is a concrete bool.
-        let claude = by_id("claude");
-        assert_eq!(claude["session_bound"], false);
-        assert!(claude["installed"].is_boolean(), "daemon-safe is probed");
+        // Every subject is probed hub-side — vscode included (thepiad locates `code`), no special case.
+        for id in ["vscode", "claude", "gemini"] {
+            assert!(
+                by_id(id)["installed"].is_boolean(),
+                "{id} is probed: {}",
+                by_id(id)
+            );
+        }
         // enabled reflects the config intent (SUBJ2).
-        assert_eq!(claude["enabled"], true);
+        assert_eq!(by_id("claude")["enabled"], true);
         assert_eq!(by_id("gemini")["enabled"], false);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1008,36 +979,24 @@ mod tests {
     }
 
     #[test]
-    fn hub_subjects_merges_session_bound_probe_and_falls_back_when_down() {
-        let home = temp_home("hubsubj");
-        let env = UseEnv::at(&home);
-        let reg = SubjectRegistry::with_builtins();
-        // thepiad serves a daemon-safe row (installed known) and a session-bound one (installed null).
+    fn hub_subjects_reads_the_catalog_and_falls_back_when_down() {
+        // thepiad serves the catalog, already probed (vscode included — no command-side merge).
         let reply = serde_json::json!({ "subjects": [
-            { "id": "claude", "kind": "plugin", "summary": "s",
-              "enabled": true, "session_bound": false, "installed": true },
-            { "id": "vscode", "kind": "extension", "summary": "s",
-              "enabled": false, "session_bound": true, "installed": serde_json::Value::Null },
+            { "id": "claude", "kind": "plugin", "summary": "s", "enabled": true, "installed": true },
+            { "id": "vscode", "kind": "extension", "summary": "s", "enabled": false, "installed": false },
         ]});
-        let rows = hub_subjects(&FakeHub(reply), &reg, &env).expect("hub up");
-
-        let vscode = rows.iter().find(|r| r.id == "vscode").unwrap();
-        assert!(
-            vscode.installed.is_some(),
-            "session-bound installed is filled by a command-side probe (SUBJ8)"
-        );
-        let claude = rows.iter().find(|r| r.id == "claude").unwrap();
+        let rows = hub_subjects(&FakeHub(reply)).expect("hub up");
+        assert_eq!(rows.len(), 2);
         assert_eq!(
-            claude.installed,
-            Some(true),
-            "daemon-safe installed is taken from the hub, not re-probed"
+            rows.iter().find(|r| r.id == "vscode").unwrap().installed,
+            Some(false),
+            "vscode's installed comes from the hub, probed there"
         );
         // Hub down -> None, so the caller falls back to the in-process registry (SUBJ7).
         assert!(
-            hub_subjects(&NoHub, &reg, &env).is_none(),
+            hub_subjects(&NoHub).is_none(),
             "a down hub falls back to the local registry"
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

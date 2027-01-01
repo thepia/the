@@ -391,12 +391,11 @@ impl Op for DaemonsOp {
     }
 }
 
-/// `subjects`: the `use` subject catalog (SPEC-0007 SUBJ6/SUBJ8). thepiad is the first implementing
-/// daemon: it owns the built-in subject registry and serves one row per subject (id, kind, summary, the
-/// config-intent `enabled`, and `installed` for daemon-safe subjects). A **session-bound** subject
-/// (`vscode`, which needs `code` in the user session) comes back `installed: null` for the command to
-/// probe in-session and merge — the daemon cannot read that state. This is the read half of moving the
-/// registry hub-side; the lifecycle ops (activate/deactivate) follow.
+/// `subjects`: the `use` subject catalog (SPEC-0007 SUBJ6). thepiad is the first implementing daemon: it
+/// owns the built-in subject registry and serves one row per subject (id, kind, summary, the config-intent
+/// `enabled`, and the probed `installed`). It probes every subject itself — it runs in the user's
+/// LaunchAgent session and locates `code`, so `vscode` is probed here too. This is the read half of moving
+/// the registry hub-side; the lifecycle ops (activate/deactivate) follow.
 struct SubjectsOp;
 impl Op for SubjectsOp {
     fn name(&self) -> &'static str {
@@ -455,15 +454,12 @@ impl LocalCapability for SubjectCapability {
                     Some(_) if op != "probe" => json!({
                         "err": format!("subject op `{op}` is not yet on the actor protocol (RES6)")
                     }),
-                    // Session-bound (SUBJ8): the daemon cannot run `code --list-extensions`, so it does
-                    // NOT probe here — it reports `session_bound` with `installed: null` for the command
-                    // to probe in the user session and merge. Never a wrong daemon-side answer.
-                    Some(s) if s.session_bound() => {
-                        json!({ "installed": Value::Null, "session_bound": true })
-                    }
+                    // thepiad probes every subject itself — it runs in the user's LaunchAgent session and
+                    // the-use locates `code` beyond the minimal launchd PATH, so even `vscode` is probed
+                    // here. No session-bound special case.
                     Some(s) => {
                         let p = s.probe(&use_env);
-                        json!({ "installed": p.installed, "detail": p.detail, "session_bound": false })
+                        json!({ "installed": p.installed, "detail": p.detail })
                     }
                 }
             };
@@ -1037,33 +1033,29 @@ mod subject_capability_tests {
         })
         .expect("call")
         .expect("terminal reply");
-        assert_eq!(
-            reply.payload.get("session_bound"),
-            Some(&json!(false)),
-            "claude is daemon-safe: {}",
-            reply.payload
-        );
         assert!(
             reply
                 .payload
                 .get("installed")
                 .is_some_and(|v| v.is_boolean()),
-            "a daemon-safe subject is probed in the daemon: {}",
+            "a subject is probed in the daemon: {}",
             reply.payload
         );
 
-        // vscode is session-bound (SUBJ8): the daemon MUST NOT probe it (no `code` in a daemon). It
-        // reports session_bound with installed null, for the command to probe in the user session.
+        // vscode is probed hub-side too (the daemon locates `code`); no session-bound special case, so
+        // its installed-state is a concrete bool, never null.
         let vscode = ractor::call!(router, |reply| RouterMsg::Invoke {
             env: Envelope::request("vscode", json!({ "op": "probe" })),
             reply,
         })
         .expect("call")
         .expect("terminal reply");
-        assert_eq!(vscode.payload.get("session_bound"), Some(&json!(true)));
         assert!(
-            vscode.payload.get("installed").is_some_and(|v| v.is_null()),
-            "session-bound subject is not probed daemon-side: {}",
+            vscode
+                .payload
+                .get("installed")
+                .is_some_and(|v| v.is_boolean()),
+            "vscode is probed hub-side: {}",
             vscode.payload
         );
 

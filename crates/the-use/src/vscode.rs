@@ -75,13 +75,6 @@ impl Subject for VscodeExtension {
         "Thepia agent-flows VS Code extension (thepiad backing)"
     }
 
-    /// Session-bound (SUBJ8): `probe` shells out to `code --list-extensions` and `activate` to
-    /// `code --install-extension`, both needing the user's session PATH and the GUI editor CLI, which a
-    /// daemon lacks. So the catalog probes it command-side and the in-session install step runs here.
-    fn session_bound(&self) -> bool {
-        true
-    }
-
     /// INSTALLED reflects the **real extension** (via `code --list-extensions`), not the backing
     /// binary: the extension is the thing that delivers live diagnostics. A missing `code` CLI or a
     /// missing extension is `installed: false` with an honest detail.
@@ -95,7 +88,7 @@ impl Subject for VscodeExtension {
 
     /// Nothing to set up on a machine without VS Code.
     fn applies(&self, _env: &UseEnv) -> bool {
-        which("code").is_some()
+        locate_code().is_some()
     }
 
     /// The extension itself is installed by hand.
@@ -162,7 +155,7 @@ impl Subject for VscodeExtension {
         }
         // 3. The editor extension (the piece that actually spawns the server per session). Point at
         // the right next step; tailor it to whether the `code` CLI is present.
-        let ext_help = if which("code").is_some() {
+        let ext_help = if locate_code().is_some() {
             "install the VS Code extension from editors/vscode: \
              `cd editors/vscode && pnpm install && pnpm run compile`, then press F5 to try it, \
              or package it (`vsce package`) and `code --install-extension agent-flows-*.vsix`"
@@ -200,11 +193,41 @@ impl Subject for VscodeExtension {
     }
 }
 
+/// Locate the VS Code CLI (`code`). A LaunchAgent / systemd `--user` service (how thepiad runs) inherits
+/// launchd's **minimal** PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), not the user's shell PATH, so a bare
+/// `$PATH` search misses `code` even when VS Code is installed. Search PATH first, then VS Code's
+/// well-known install locations, so the `vscode` subject works from thepiad's environment, not only a
+/// login shell. `code --install-extension` / `--list-extensions` are headless, so once located they run
+/// fine in the user's LaunchAgent session.
+fn locate_code() -> Option<PathBuf> {
+    if let Some(p) = which("code") {
+        return Some(p);
+    }
+    let mut candidates: Vec<PathBuf> = [
+        // macOS: the app bundle's bundled CLI, and the usual symlink targets.
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+        "/usr/local/bin/code",
+        "/opt/homebrew/bin/code",
+        // Linux: distro package, snap.
+        "/usr/bin/code",
+        "/snap/bin/code",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates
+            .push(home.join("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"));
+        candidates.push(home.join(".local/bin/code"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// Detect the Thepia VS Code extension via the `code` CLI (`code --list-extensions --show-versions`).
 /// Returns `(installed, detail)`. A missing `code` CLI or a failed query is `installed: false` with an
 /// honest detail (the extension simply is not detectable, never a crash).
 fn detect_extension() -> (bool, String) {
-    let Some(code) = which("code") else {
+    let Some(code) = locate_code() else {
         return (
             false,
             format!("`code` CLI not on PATH; install {VSCODE_EXT_ID} (editors/vscode)"),
