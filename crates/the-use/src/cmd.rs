@@ -42,6 +42,188 @@ impl Hub for NoHub {
     }
 }
 
+/// A subject lifecycle **write** verb (SPEC-0007 SUBJ4). `use +X` activates, `use -X` deactivates. Routed
+/// over the actor protocol to the implementing daemon (SPEC-0009 RES6): the client asks thepiad to run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    Activate,
+    Deactivate,
+}
+
+impl Lifecycle {
+    /// The control-socket `op` token (`"activate"` / `"deactivate"`), as the `invoke` payload carries it.
+    pub fn op(self) -> &'static str {
+        match self {
+            Lifecycle::Activate => "activate",
+            Lifecycle::Deactivate => "deactivate",
+        }
+    }
+    /// Parse the token back (for the daemon side). Unknown tokens are `None`.
+    pub fn parse(op: &str) -> Option<Self> {
+        match op {
+            "activate" => Some(Lifecycle::Activate),
+            "deactivate" => Some(Lifecycle::Deactivate),
+            _ => None,
+        }
+    }
+}
+
+/// Execute one subject's lifecycle verb **in the implementing daemon** (thepiad, SUBJ6): look it up,
+/// enforce `refuses_disable`, record the SUBJ2 intent at attempt time, and activate/deactivate it against
+/// the one registry. thepiad calls this from its `SubjectCapability`; the client never does (it routes the
+/// verb to the hub, SUBJ7). The `Ok` outcome and the `Err` diagnostic are both encoded into the reply
+/// ([`outcome_to_json`] / [`diag_to_json`], RES6) and the client renders them. This is the execution that
+/// used to run client-side in `run_action`'s enable/disable arms, now owned by the hub.
+pub fn run_lifecycle(
+    reg: &SubjectRegistry,
+    env: &UseEnv,
+    id: &str,
+    op: Lifecycle,
+    cx: &UseContext,
+) -> Result<SubjectOutcome, Diagnostic> {
+    let subject = lookup(reg, id)?;
+    match op {
+        Lifecycle::Activate => {
+            // Record intent at attempt time (SUBJ2) so an explicit `+X` setup that errors is still tracked;
+            // a successful `activate` promotes it to `enabled` itself. Only on the attention path: a bare
+            // `use` repair (attention=false) must NOT downgrade an already-`enabled` subject to `attempted`.
+            if cx.attention {
+                let _ = env.set_state(subject.id(), crate::Intent::Attempted);
+            }
+            subject.activate(env, cx)
+        }
+        Lifecycle::Deactivate => {
+            if let Some(reason) = subject.refuses_disable() {
+                return Err(Diagnostic::error(
+                    "use-required",
+                    format!("`{}` cannot be disabled", subject.id()),
+                )
+                .cause(reason)
+                .exit(Exit::Usage));
+            }
+            subject.deactivate(env)
+        }
+    }
+}
+
+/// Encode a subject outcome for the control-socket reply (SPEC-0009 RES6). `notes` are the informational
+/// diagnostics (the client prints them to stderr), `details` the result facts (stdout). The diagnostics
+/// round-trip because [`Diagnostic`] is `Serialize`/`Deserialize`.
+pub fn outcome_to_json(outcome: &SubjectOutcome) -> serde_json::Value {
+    let notes: Vec<serde_json::Value> = outcome
+        .notes
+        .iter()
+        .map(|d| serde_json::to_value(d).unwrap_or(serde_json::Value::Null))
+        .collect();
+    let details: Vec<serde_json::Value> = outcome
+        .details
+        .iter()
+        .map(|(k, v)| serde_json::json!({ "key": k.as_ref(), "value": v }))
+        .collect();
+    serde_json::json!({ "ok": true, "notes": notes, "details": details })
+}
+
+/// Decode a subject outcome from thepiad's reply (the inverse of [`outcome_to_json`]). A malformed note
+/// is dropped rather than failing the whole reply; detail keys come back owned off the wire (the `Cow`).
+pub fn outcome_from_json(v: &serde_json::Value) -> SubjectOutcome {
+    let notes = v
+        .get("notes")
+        .and_then(|n| n.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| serde_json::from_value::<Diagnostic>(d.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let details = v
+        .get("details")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| {
+                    let key = e.get("key")?.as_str()?.to_string();
+                    let value = e.get("value")?.clone();
+                    Some((std::borrow::Cow::Owned(key), value))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SubjectOutcome { notes, details }
+}
+
+/// Encode a diagnostic for the `{"err": ...}` reply branch (RES6): the subject's `activate`/`deactivate`
+/// failed in thepiad, and the client rebuilds the diagnostic with [`diag_from_json`] to render and exit.
+pub fn diag_to_json(d: &Diagnostic) -> serde_json::Value {
+    serde_json::to_value(d).unwrap_or(serde_json::Value::Null)
+}
+
+/// Decode a diagnostic from a reply's `err` field (the inverse of [`diag_to_json`]). `None` when the value
+/// is not a diagnostic shape, so the caller can fall back to a generic error.
+pub fn diag_from_json(v: &serde_json::Value) -> Option<Diagnostic> {
+    serde_json::from_value::<Diagnostic>(v.clone()).ok()
+}
+
+/// Route one subject's lifecycle verb to the implementing daemon and decode its reply (SPEC-0007 SUBJ7:
+/// the client does not run the subject, it asks thepiad to). Sends the `invoke` op carrying a WIRE1
+/// envelope addressed to the subject (`cap = id`), and unwraps the three reply shapes:
+/// a transport failure (hub down) -> a `use-hub-down` diagnostic the caller can detect and degrade on;
+/// a routing error (`{"err": ...}`: the subject is not registered in the hub, or timed out) -> an error;
+/// a reply envelope whose `payload` is either the subject's own error diagnostic (RES6) or its outcome.
+fn hub_lifecycle(
+    hub: &dyn Hub,
+    id: &str,
+    op: Lifecycle,
+    cx: &UseContext,
+    program: &str,
+) -> Result<SubjectOutcome, Diagnostic> {
+    let env = tractor::Envelope::request(
+        id,
+        serde_json::json!({
+            "op": op.op(),
+            "attention": cx.attention,
+            "force": cx.force,
+            "update": cx.update,
+        }),
+    );
+    let req = serde_json::to_value(&env).unwrap_or_else(|_| serde_json::json!({}));
+    let reply = hub.request("invoke", req).map_err(|e| {
+        // Hub down (or its socket unreachable): an honest, detectable diagnostic. The caller degrades
+        // (a bare `use` skips the repair; an explicit `+X`/`-X` reports it), never runs the subject itself.
+        if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+        ) {
+            Diagnostic::error("use-hub-down", "thepiad is not running")
+                .cause(format!("cannot reach the control socket: {e}"))
+                .help(format!("start it with `{program} use`, then retry"))
+                .exit(Exit::NotFound)
+        } else {
+            Diagnostic::error("use-hub-io", format!("could not ask thepiad to run `{id}`"))
+                .cause(e.to_string())
+        }
+    })?;
+    // A routing-level error from the `invoke` op (no provider for this subject, timeout, gone).
+    if let Some(err) = reply.get("err").and_then(|e| e.as_str()) {
+        return Err(
+            Diagnostic::error("use-hub-route", format!("thepiad could not run `{id}`"))
+                .cause(format!("the hub reported `{err}`"))
+                .help(format!(
+                    "the subject may not be registered in this thepiad; run `{program} use` to list subjects"
+                )),
+        );
+    }
+    // The reply envelope's payload is the subject's result (RES6).
+    let payload = reply
+        .get("payload")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(errv) = payload.get("err") {
+        return Err(diag_from_json(errv)
+            .unwrap_or_else(|| Diagnostic::error("use-subject", format!("`{id}` failed"))));
+    }
+    Ok(outcome_from_json(&payload))
+}
+
 /// An option a host's subjects act on. It is in the grammar only when the host offers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
@@ -260,8 +442,11 @@ impl Target for Use {
             self.registration,
             action,
             cx,
-            rows_override,
-            &providers,
+            hub.as_ref(),
+            Catalog {
+                rows: rows_override,
+                providers,
+            },
         )?;
         Ok(Box::new(UseResults {
             report: built.report,
@@ -451,31 +636,46 @@ impl Results for RunResults {
 /// A built-but-unrendered `use` result.
 pub(crate) struct Built {
     report: Report,
-    details: Vec<(&'static str, serde_json::Value)>,
+    details: Vec<(std::borrow::Cow<'static, str>, serde_json::Value)>,
     notes: Vec<Diagnostic>,
     exit: u8,
 }
 
+/// What to render in the one `use` catalog table. `rows` is the subject set: `Some` = thepiad's catalog
+/// (the list view, hub up); `None` = build from the in-process registry (the action view, and the list
+/// view's hub-down fallback, SUBJ7). `providers` are the configured provider daemons thepiad reported.
+pub(crate) struct Catalog {
+    pub rows: Option<Vec<Row>>,
+    pub providers: Vec<(String, String)>,
+}
+
 /// Run a parsed [`Action`] against the subject registry and environment, producing the report (the
 /// resulting state as a table), the subjects' details and the stderr notes. Split out so the action ->
-/// result mapping is unit-testable against a temp environment, without the real `~/.thepia`.
+/// result mapping is unit-testable against a temp environment, without the real `~/.thepia`. The subject
+/// lifecycle runs in thepiad (SUBJ6): the enable/disable/repair verbs are routed through `hub`, never
+/// executed in-process; the client keeps the registry only for metadata (token validation, listing, the
+/// action-view row).
 pub(crate) fn run_action(
     reg: &SubjectRegistry,
     env: &UseEnv,
     register: Registration,
     action: Action,
     cx: UseContext,
-    // The subject rows to render. `Some` = thepiad's catalog (the list view, hub up); `None` = build
-    // from the in-process registry (the action view, and the list view's hub-down fallback — SUBJ7).
-    rows_override: Option<Vec<Row>>,
-    providers: &[(String, String)],
+    hub: &dyn Hub,
+    catalog: Catalog,
 ) -> Result<Built, Diagnostic> {
+    let Catalog {
+        rows: rows_override,
+        providers,
+    } = catalog;
     let program = env.program();
     let mut details = Vec::new();
     let mut notes = Vec::new();
     let only = match action {
         // Bare `use`: register the app, then repair what is enabled, without attention. It adds no
-        // feature. One subject failing is reported and does not stop the others.
+        // feature. The repair is routed to thepiad (SUBJ6/SUBJ7): one subject failing is reported and
+        // does not stop the others; if the hub is down, repair is skipped with one honest note (the
+        // features are hub-managed and will be repaired once it is up), never run client-side.
         Action::List => {
             let registered = register(env, &cx);
             details.extend(registered.details);
@@ -485,10 +685,15 @@ pub(crate) fn run_action(
                 if !enabled.iter().any(|e| e == s.id()) || !s.applies(env) {
                     continue;
                 }
-                match s.activate(env, &cx) {
+                match hub_lifecycle(hub, s.id(), Lifecycle::Activate, &cx, program) {
                     Ok(outcome) => {
                         details.extend(outcome.details);
                         notes.extend(outcome.notes);
+                    }
+                    // Hub down: stop repairing (it is a global condition, not per-subject) and say so once.
+                    Err(e) if e.code.as_ref() == "use-hub-down" => {
+                        notes.push(e);
+                        break;
                     }
                     Err(e) => notes.push(
                         Diagnostic::warning(
@@ -503,13 +708,11 @@ pub(crate) fn run_action(
             None
         }
         Action::Enable(id) => {
+            // Validate the token against the known subjects (metadata, client-side), then bootstrap and
+            // route the activate to thepiad. The intent (SUBJ2) and the work are recorded hub-side.
             let subject = lookup(reg, &id)?;
             let registered = register(env, &cx);
-            // Record the intent at attempt time (SUBJ2): mark `attempted` before the work, so a setup
-            // that errors out (the `?` below) is still tracked for `doctor` to reconcile. A successful
-            // `activate` promotes it to `enabled` (the subjects record that at the end of their setup).
-            let _ = env.set_state(subject.id(), crate::Intent::Attempted);
-            let outcome = subject.activate(env, &cx)?;
+            let outcome = hub_lifecycle(hub, subject.id(), Lifecycle::Activate, &cx, program)?;
             details.extend(registered.details);
             details.extend(outcome.details);
             notes.extend(registered.notes);
@@ -517,16 +720,10 @@ pub(crate) fn run_action(
             Some(subject.id())
         }
         Action::Disable(id) => {
+            // `refuses_disable` is enforced hub-side (the hub owns the lifecycle); the client only
+            // validates the token exists before routing.
             let subject = lookup(reg, &id)?;
-            if let Some(reason) = subject.refuses_disable() {
-                return Err(Diagnostic::error(
-                    "use-required",
-                    format!("`{}` cannot be disabled", subject.id()),
-                )
-                .cause(reason)
-                .exit(Exit::Usage));
-            }
-            let outcome = subject.deactivate(env)?;
+            let outcome = hub_lifecycle(hub, subject.id(), Lifecycle::Deactivate, &cx, program)?;
             details = outcome.details;
             notes = outcome.notes;
             Some(subject.id())
@@ -543,7 +740,7 @@ pub(crate) fn run_action(
             );
         }
     }
-    let providers = if only.is_none() { providers } else { &[] };
+    let providers: &[(String, String)] = if only.is_none() { &providers } else { &[] };
     let rows = rows_override.unwrap_or_else(|| rows_from_registry(reg, env, only));
     Ok(Built {
         report: Report::new().table("subjects", catalog_table(&rows, providers)),
@@ -735,7 +932,7 @@ fn yes_no(b: bool) -> Cell {
 /// The `use` command result: the state table (stdout) and the action notes (stderr).
 pub struct UseResults {
     report: Report,
-    details: Vec<(&'static str, serde_json::Value)>,
+    details: Vec<(std::borrow::Cow<'static, str>, serde_json::Value)>,
     notes: Vec<Diagnostic>,
     exit: u8,
     h: Human,
@@ -751,7 +948,7 @@ impl Results for UseResults {
         if matches!(form, Form::Json) {
             let mut all: serde_json::Value = serde_json::from_str(&report)?;
             for (key, value) in &self.details {
-                all[*key] = value.clone();
+                all[key.as_ref()] = value.clone();
             }
             return writeln!(out, "{all}");
         }
@@ -892,14 +1089,18 @@ mod tests {
             ("chat".to_string(), "running".to_string()),
             ("weather".to_string(), "stopped".to_string()),
         ];
+        // No subject is enabled, so the repair loop never routes to the hub; NoHub is enough.
         let built = run_action(
             &reg,
             &env,
             unregistered,
             Action::List,
             UseContext::default(),
-            None,
-            &providers,
+            &NoHub,
+            Catalog {
+                rows: None,
+                providers,
+            },
         )
         .unwrap();
         let mut buf = Vec::new();
@@ -1027,6 +1228,11 @@ mod tests {
         std::fs::write(dist.join("thepiad"), b"#!/bin/sh\n").unwrap();
         let env = UseEnv::at(&home).with_exe(dist.join("thepia"));
         let reg = SubjectRegistry::with_builtins();
+        // thepiad (the DaemonHub) runs vscode's activate against the same env, then the client renders it.
+        let hub = DaemonHub {
+            env: env.clone(),
+            build: SubjectRegistry::with_builtins,
+        };
 
         let built = run_action(
             &reg,
@@ -1034,8 +1240,11 @@ mod tests {
             unregistered,
             Action::Enable("vscode".to_string()),
             asked(),
-            None,
-            &[],
+            &hub,
+            Catalog {
+                rows: None,
+                providers: vec![],
+            },
         )
         .unwrap();
         assert_eq!(built.exit, 0);
@@ -1050,18 +1259,22 @@ mod tests {
         let home = temp_home("unknown");
         let env = UseEnv::at(&home);
         let reg = SubjectRegistry::with_builtins();
+        // The token is validated client-side before any routing, so the hub is never reached.
         let err = run_action(
             &reg,
             &env,
             unregistered,
             Action::Enable("nope".to_string()),
             asked(),
-            None,
-            &[],
+            &NoHub,
+            Catalog {
+                rows: None,
+                providers: vec![],
+            },
         )
         .err()
         .expect("unknown subject is an error");
-        assert_eq!(err.code, "unknown-subject");
+        assert_eq!(err.code.as_ref(), "unknown-subject");
         assert_eq!(err.exit, Exit::NotFound);
         assert!(err.help.unwrap().contains("vscode"));
         let _ = std::fs::remove_dir_all(&home);
@@ -1146,15 +1359,72 @@ mod tests {
             .register(Box::new(Probe))
     }
 
+    /// A test hub standing in for thepiad: it runs the routed lifecycle verb **in the "daemon"** against
+    /// the same registry + env the client sees (via [`run_lifecycle`]) and returns the RES6-shaped reply,
+    /// so the client's routing and decoding (`hub_lifecycle`) are exercised end to end with no real socket.
+    struct DaemonHub {
+        env: UseEnv,
+        build: fn() -> SubjectRegistry,
+    }
+    impl Hub for DaemonHub {
+        fn request(&self, op: &str, payload: serde_json::Value) -> io::Result<serde_json::Value> {
+            if op != "invoke" {
+                return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+            }
+            let envelope: tractor::Envelope =
+                serde_json::from_value(payload).map_err(|e| io::Error::other(e.to_string()))?;
+            let id = envelope.cap.clone();
+            let op = envelope
+                .payload
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("probe");
+            let cx = UseContext {
+                attention: envelope
+                    .payload
+                    .get("attention")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                force: envelope
+                    .payload
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                update: envelope
+                    .payload
+                    .get("update")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let reg = (self.build)();
+            let payload = match Lifecycle::parse(op) {
+                Some(lc) => match run_lifecycle(&reg, &self.env, &id, lc, &cx) {
+                    Ok(o) => outcome_to_json(&o),
+                    Err(d) => serde_json::json!({ "err": diag_to_json(&d) }),
+                },
+                None => serde_json::json!({ "err": "bad-op" }),
+            };
+            Ok(serde_json::json!({ "cap": id, "payload": payload }))
+        }
+    }
+
     fn run(env: &UseEnv, action: Action, cx: UseContext) -> Result<Built, Diagnostic> {
+        let env = env.clone().with_program("thepia");
+        let hub = DaemonHub {
+            env: env.clone(),
+            build: host,
+        };
         run_action(
             &host(),
-            &env.clone().with_program("thepia"),
+            &env,
             unregistered,
             action,
             cx,
-            None,
-            &[],
+            &hub,
+            Catalog {
+                rows: None,
+                providers: vec![],
+            },
         )
     }
 
@@ -1188,7 +1458,7 @@ mod tests {
             "false",
             "the subject after the failing one ran, without attention"
         );
-        let codes: Vec<&str> = built.notes.iter().map(|n| n.code).collect();
+        let codes: Vec<&str> = built.notes.iter().map(|n| n.code.as_ref()).collect();
         assert_eq!(codes, vec!["use-incomplete", "use-pending"]);
         assert_eq!(built.notes[1].help.as_deref(), Some("thepia use +identity"));
         let _ = std::fs::remove_dir_all(&home);
@@ -1201,7 +1471,7 @@ mod tests {
         let built = run(&env, Action::List, UseContext::default()).unwrap();
         assert!(!home.join("probe.log").exists(), "nothing was activated");
         assert!(env.enabled_subjects().is_empty());
-        let codes: Vec<&str> = built.notes.iter().map(|n| n.code).collect();
+        let codes: Vec<&str> = built.notes.iter().map(|n| n.code.as_ref()).collect();
         assert_eq!(codes, vec!["use-pending"], "it says how to add one");
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1214,9 +1484,24 @@ mod tests {
         let home = temp_home("registers");
         let env = UseEnv::at(&home);
         let registered = |action| {
-            run_action(&host(), &env, marked, action, asked(), None, &[])
-                .map(|built| !built.details.is_empty() && built.details[0].0 == "registered")
-                .unwrap()
+            let hub = DaemonHub {
+                env: env.clone(),
+                build: host,
+            };
+            run_action(
+                &host(),
+                &env,
+                marked,
+                action,
+                asked(),
+                &hub,
+                Catalog {
+                    rows: None,
+                    providers: vec![],
+                },
+            )
+            .map(|built| !built.details.is_empty() && built.details[0].0 == "registered")
+            .unwrap()
         };
         assert!(registered(Action::List));
         assert!(registered(Action::Enable("identity".to_string())));
@@ -1232,7 +1517,7 @@ mod tests {
         let built = run(&env, Action::List, UseContext::default()).unwrap();
         assert!(!home.join("probe.log").exists());
         assert!(
-            !built.notes.iter().any(|n| n.code == "use-pending"),
+            !built.notes.iter().any(|n| n.code.as_ref() == "use-pending"),
             "nothing is asked of the user for what they turned off"
         );
         let _ = std::fs::remove_dir_all(&home);
@@ -1256,11 +1541,40 @@ mod tests {
     fn a_subject_can_refuse_to_be_disabled() {
         let home = temp_home("refuse");
         let env = UseEnv::at(&home);
+        // `refuses_disable` is enforced hub-side now (run_lifecycle), and the diagnostic round-trips back.
         let err = run(&env, Action::Disable("identity".to_string()), asked())
             .err()
             .expect("refused");
-        assert_eq!(err.code, "use-required");
+        assert_eq!(err.code.as_ref(), "use-required");
         assert_eq!(err.cause.as_deref(), Some("there is no logout"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn enable_with_the_hub_down_is_honest_and_runs_nothing() {
+        // SUBJ7: with no daemon, an explicit `+X` does NOT execute the subject client-side; it reports the
+        // hub is down and exits. `NoHub` stands in for an offline hub.
+        let home = temp_home("hub-down");
+        let env = UseEnv::at(&home).with_program("thepia");
+        let err = run_action(
+            &host(),
+            &env,
+            unregistered,
+            Action::Enable("identity".to_string()),
+            asked(),
+            &NoHub,
+            Catalog {
+                rows: None,
+                providers: vec![],
+            },
+        )
+        .err()
+        .expect("hub down is an error, not a client-side run");
+        assert_eq!(err.code.as_ref(), "use-hub-down");
+        assert!(
+            !home.join("probe.log").exists(),
+            "the subject must NOT have run in the client"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -10,6 +10,20 @@ release). `Added`, `Changed` and `Removed` need at least a minor bump. `just cha
 
 Releases up to 0.6.0 are described on [GitHub](https://github.com/thepia/the/releases).
 
+## [0.9.2]
+
+### Internal
+
+- The `use` subject registry now lives in thepiad as ONE registry, and subjects run there (SPEC-0007
+  SUBJ1/SUBJ6, SPEC-0009 CAP13/RES6). thepiad seeds `with_builtins()` and applies a host bin's
+  `extend_subjects` (`run_with_defaults_extend`), so `the` contributes the public built-ins and a private
+  consumer (the cli's `thepiad`) registers its own subjects (identity / icloud / mesh) into that same one
+  registry, not a second one in client code. Each subject is an in-process capability on the router;
+  `probe`, `activate` and `deactivate` are invoked over the actor protocol, and a subject's outcome or
+  error diagnostic crosses the wire (diagnostics are now serializable). `the use` / `doctor` route a
+  subject's lifecycle to thepiad and degrade honestly when the hub is down, instead of running it in the
+  client.
+
 ## [0.9.1]
 
 ### Internal

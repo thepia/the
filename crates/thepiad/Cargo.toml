@@ -62,3 +62,7 @@ rc = ["tractor/rc"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# A test `Subject` impl (the contributed-subject router test) returns `Result<_, command::diag::Diagnostic>`,
+# so the test needs the `command` diagnostic type. Test-only: the daemon itself never depends on `command`
+# (subject outcomes cross the wire via the-use's codec, RES6).
+command = { path = "../command", version = "0.9.0" }

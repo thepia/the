@@ -6,12 +6,13 @@
 
 use std::io::Write;
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::output::Format;
 use crate::style::{self, Term};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
     Error,
     Warning,
@@ -29,7 +30,7 @@ impl Level {
 }
 
 /// Semantic process exit codes (shared with thepia/cli): 0 ok, 1 generic, 2 usage, 3 not found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Exit {
     Generic = 1,
@@ -37,10 +38,14 @@ pub enum Exit {
     NotFound = 3,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub level: Level,
-    pub code: &'static str,
+    /// Stable kebab-case code. `Box<str>` (not `&'static str`) so a diagnostic rebuilt from a
+    /// control-socket reply (SPEC-0009 RES6: a subject's `activate`/`deactivate` runs in thepiad and its
+    /// diagnostic crosses the wire) owns its code. Same 16-byte footprint as `&'static str`, so it does
+    /// not grow the error type; a compile-time literal is a one-off small allocation on construction.
+    pub code: Box<str>,
     pub title: String,
     pub cause: Option<String>,
     pub help: Option<String>,
@@ -53,7 +58,7 @@ impl Diagnostic {
     fn new(level: Level, code: &'static str, title: impl Into<String>) -> Self {
         Self {
             level,
-            code,
+            code: code.into(),
             title: title.into(),
             cause: None,
             help: None,
@@ -130,7 +135,7 @@ impl Diagnostic {
             Format::Json => {
                 let mut v = json!({
                     "level": self.level.as_str(),
-                    "code": self.code,
+                    "code": self.code.as_ref(),
                     "title": self.title,
                 });
                 if let Some(cause) = &self.cause {
@@ -329,7 +334,7 @@ mod tests {
         let s = summarize(&diags, Some(2));
         // Errors first, then warnings, then notes; capped to 2.
         assert_eq!(
-            s.shown.iter().map(|d| d.code).collect::<Vec<_>>(),
+            s.shown.iter().map(|d| d.code.as_ref()).collect::<Vec<_>>(),
             ["e1", "w1"]
         );
         assert_eq!(s.hidden(), 2);

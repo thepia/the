@@ -392,7 +392,7 @@ mod tests {
         let defs = [&stranded, &managed, &foreign, &project_local];
 
         let out = lint_cmd::sync_setup_diagnostics(&defs, Some(&src));
-        let codes: Vec<&str> = out.iter().map(|d| d.code).collect();
+        let codes: Vec<&str> = out.iter().map(|d| d.code.as_ref()).collect();
         // Managed produces nothing; the Dir-scope local is out of the projection, so not stranded.
         assert_eq!(codes, vec!["agent-stranded", "agent-foreign"]);
         assert!(
@@ -569,7 +569,7 @@ mod tests {
             )
             .err()
             .expect("an unknown name is an error");
-        assert_eq!(err.code, "agent-not-found");
+        assert_eq!(err.code.as_ref(), "agent-not-found");
         assert_eq!(err.exit, Exit::NotFound);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -596,7 +596,7 @@ mod tests {
             )
             .err()
             .expect("a non-path subcommand is an error");
-        assert_eq!(err.code, "unknown-subcommand");
+        assert_eq!(err.code.as_ref(), "unknown-subcommand");
         assert_eq!(err.exit, Exit::Usage);
     }
 
@@ -781,7 +781,7 @@ mod tests {
             )
             .err()
             .expect("an unknown lint name is an error");
-        assert_eq!(err.code, "agent-not-found");
+        assert_eq!(err.code.as_ref(), "agent-not-found");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -833,7 +833,7 @@ mod tests {
         let diags = r.diagnostics();
         let missing: Vec<_> = diags
             .iter()
-            .filter(|x| x.code == "agent-skill-not-found")
+            .filter(|x| x.code.as_ref() == "agent-skill-not-found")
             .collect();
         assert_eq!(
             missing.len(),

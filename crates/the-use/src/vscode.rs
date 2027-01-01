@@ -150,7 +150,7 @@ impl Subject for VscodeExtension {
         })?;
 
         let mut outcome = SubjectOutcome::new();
-        if cx.attention || installed_note.code != "vsc-kept" {
+        if cx.attention || installed_note.code.as_ref() != "vsc-kept" {
             outcome = outcome.note(installed_note);
         }
         // 3. Install the editor extension — the piece that spawns `thepiad --lsp` per session — from the
@@ -355,15 +355,15 @@ mod tests {
         let out = VscodeExtension.activate(&env, &asked()).unwrap();
         assert!(VscodeExtension::dest(&env).is_file(), "backing installed");
         assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
-        assert!(out.notes.iter().any(|n| n.code == "vsc-installed"));
-        assert!(out.notes.iter().any(|n| n.code == "vsc-editor"));
+        assert!(out.notes.iter().any(|n| n.code.as_ref() == "vsc-installed"));
+        assert!(out.notes.iter().any(|n| n.code.as_ref() == "vsc-editor"));
 
         // Idempotent: re-activate keeps the equal-version binary, stays enabled.
         let out2 = VscodeExtension.activate(&env, &asked()).unwrap();
         assert!(
             out2.notes
                 .iter()
-                .any(|n| n.code == "vsc-kept" || n.code == "vsc-installed")
+                .any(|n| n.code.as_ref() == "vsc-kept" || n.code.as_ref() == "vsc-installed")
         );
         assert_eq!(env.enabled_subjects(), vec!["vscode".to_string()]);
 
@@ -421,7 +421,7 @@ mod tests {
             return;
         }
         let err = VscodeExtension.activate(&env, &asked()).unwrap_err();
-        assert_eq!(err.code, "thepiad-not-found");
+        assert_eq!(err.code.as_ref(), "thepiad-not-found");
         assert_eq!(err.exit, Exit::NotFound);
         let _ = std::fs::remove_dir_all(&home);
     }

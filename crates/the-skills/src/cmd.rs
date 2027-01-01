@@ -1442,7 +1442,7 @@ fn build_lint(
             .help(p.fix),
         );
     }
-    findings.retain(|d| beta || !crate::rules::is_beta(d.code));
+    findings.retain(|d| beta || !crate::rules::is_beta(d.code.as_ref()));
 
     // Result first: the table on stdout so a reader sees the overview before the issues. `--advice`
     // adds a fix-advice table (also a stdout result: the requested fix plan, per SPEC-0001 OUT)
@@ -1720,7 +1720,7 @@ fn diagnostics_table(diags: &[Diagnostic]) -> Table {
         };
         t.push(vec![
             level.into(),
-            d.code.into(),
+            d.code.as_ref().into(),
             d.title.clone().into(),
             Cell::opt(d.cause.clone()),
             Cell::opt(d.help.clone()),
@@ -2238,7 +2238,7 @@ mod tests {
             )
             .err()
             .expect("a non-path subcommand is an error");
-        assert_eq!(err.code, "unknown-subcommand");
+        assert_eq!(err.code.as_ref(), "unknown-subcommand");
         assert_eq!(err.exit, Exit::Usage);
     }
 

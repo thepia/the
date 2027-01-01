@@ -316,11 +316,11 @@ mod tests {
         UseEnv::at(home)
     }
 
-    fn run(env: &UseEnv) -> Vec<&'static str> {
+    fn run(env: &UseEnv) -> Vec<String> {
         register(env, &UseContext::default())
             .notes
             .iter()
-            .map(|n| n.code)
+            .map(|n| n.code.to_string())
             .collect()
     }
 
@@ -345,7 +345,7 @@ mod tests {
         let env = temp_env("move");
         std::fs::create_dir_all(env.thepia_dir()).unwrap();
         std::fs::write(env.config_path(), "# mine\n").unwrap();
-        assert_eq!(run(&env), ["use-config"]);
+        assert_eq!(run(&env), ["use-config".to_string()]);
         assert!(is_link_to_os_config(&env));
         assert_eq!(
             std::fs::read_to_string(env.os_config_path().unwrap()).unwrap(),
@@ -362,7 +362,7 @@ mod tests {
         std::fs::create_dir_all(real.parent().unwrap()).unwrap();
         std::fs::write(env.config_path(), "a").unwrap();
         std::fs::write(&real, "b").unwrap();
-        assert_eq!(run(&env), ["use-config"]);
+        assert_eq!(run(&env), ["use-config".to_string()]);
         assert_eq!(std::fs::read_to_string(env.config_path()).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(real).unwrap(), "b");
     }
@@ -377,7 +377,7 @@ mod tests {
         let env = env.with_exe(&exe).with_shell("zsh");
 
         let codes = run(&env);
-        assert!(codes.contains(&"use-binaries") && codes.contains(&"use-path"));
+        assert!(codes.iter().any(|c| c == "use-binaries") && codes.iter().any(|c| c == "use-path"));
         for name in ["thepia", "the", "th"] {
             assert!(env.bin_dir().join(name).is_file(), "{name}");
         }

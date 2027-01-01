@@ -592,7 +592,7 @@ An email user@example.com is not an import.
             ),
             &file,
         );
-        assert_eq!(warn.code, "instruction-broken-import");
+        assert_eq!(warn.code.as_ref(), "instruction-broken-import");
         assert!(warn.context.iter().any(|c| c.contains("CLAUDE.md:3")));
         assert!(warn.help.is_some(), "the fix is the help");
         // Error (too large) and note (long) resolve their severities from the registry.

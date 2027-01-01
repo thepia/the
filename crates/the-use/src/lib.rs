@@ -56,8 +56,10 @@ pub struct SubjectProbe {
 pub struct SubjectOutcome {
     pub notes: Vec<Diagnostic>,
     /// Facts about the result (an account id, a node id), shown on stdout and, under `--format json`,
-    /// as top-level keys beside `subjects`.
-    pub details: Vec<(&'static str, serde_json::Value)>,
+    /// as top-level keys beside `subjects`. The key is a `Cow` so a subject's compile-time literal
+    /// borrows for free, while an outcome decoded from thepiad's `activate` reply (SPEC-0009 RES6: the
+    /// subject ran in the daemon, SUBJ6) owns its keys off the wire.
+    pub details: Vec<(std::borrow::Cow<'static, str>, serde_json::Value)>,
 }
 
 /// How a subject is being activated.
@@ -83,7 +85,8 @@ impl SubjectOutcome {
     }
     #[must_use]
     pub fn detail(mut self, key: &'static str, value: impl Into<serde_json::Value>) -> Self {
-        self.details.push((key, value.into()));
+        self.details
+            .push((std::borrow::Cow::Borrowed(key), value.into()));
         self
     }
 }

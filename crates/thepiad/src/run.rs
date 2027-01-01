@@ -49,6 +49,20 @@ pub struct StartupConfig {
     /// The version `thepiad --version` prints. Owned by the shipping bin crate (its `CARGO_PKG_VERSION`),
     /// defaulting to this library crate's version for `the`'s own bin.
     pub version: &'static str,
+    /// How a host bin **extends** thepiad's one subject registry (SPEC-0009 CAP13 / SPEC-0007 SUBJ1/SUBJ6).
+    /// thepiad always seeds the registry with `the_use::SubjectRegistry::with_builtins()` (the public
+    /// built-ins `the` ships) and then applies this function, so there is exactly ONE registry and the
+    /// built-ins are seeded in one place. `the`'s own bin uses [`no_extra_subjects`] (the identity: register
+    /// nothing more); a host bin (the cli's `thepiad`) passes a function that `.register(..)`s its OWN
+    /// private subjects (identity / icloud / mesh) onto the built-ins, so those subjects are implemented
+    /// *in thepiad*, not the client, and a private consumer never re-seeds or forks the registry.
+    pub extend_subjects: fn(the_use::SubjectRegistry) -> the_use::SubjectRegistry,
+}
+
+/// The identity registry extension: register nothing beyond the built-ins. `the`'s own bin uses this, so
+/// its thepiad holds exactly the public built-in subjects. A host bin replaces it to contribute more.
+pub fn no_extra_subjects(reg: the_use::SubjectRegistry) -> the_use::SubjectRegistry {
+    reg
 }
 
 impl Default for StartupConfig {
@@ -56,6 +70,7 @@ impl Default for StartupConfig {
         Self {
             children: Vec::new(),
             version: VERSION,
+            extend_subjects: no_extra_subjects,
         }
     }
 }
@@ -108,10 +123,11 @@ async fn run_daemon(config: StartupConfig) {
     let (router, _rh) = Actor::spawn(None, tractor::Router, ())
         .await
         .expect("spawn router");
-    // Register the built-in `use` subjects as in-process capabilities on the router (SPEC-0009 CAP13):
-    // thepiad is their implementing daemon (SPEC-0007 SUBJ6), so `use`/`doctor` reach them through the
-    // actor protocol like any capability.
-    socket::register_subjects(&router).await;
+    // Build thepiad's ONE subject registry (built-ins + the host bin's extension, SPEC-0007 SUBJ1) and
+    // register each subject as an in-process capability on the router (SPEC-0009 CAP13): thepiad is their
+    // implementing daemon (SPEC-0007 SUBJ6), so `use`/`doctor` reach them through the actor protocol like
+    // any capability.
+    socket::register_subjects(&router, config.extend_subjects).await;
 
     // The daemon's lifecycle context: a shutdown signal the `shutdown` op can fire, and the launcher
     // registry (thepiad's supervisor role) shared between the `children` op and the shutdown path.
@@ -127,6 +143,7 @@ async fn run_daemon(config: StartupConfig) {
         router: router.clone(),
         socket: path.clone(),
         config: Arc::new(tokio::sync::Mutex::new(crate::config_store())),
+        subjects_extend: config.extend_subjects,
     };
 
     let listener = match socket::bind(&path).await {
@@ -207,8 +224,22 @@ pub fn run() {
 /// `thepiad` bin) passes its OWN `env!("CARGO_PKG_VERSION")` so the binary it ships reports its own
 /// version, not this library's. `the`'s own bin passes this crate's [`VERSION`].
 pub fn run_with_defaults(default: &[&str], version: &'static str) {
+    run_with_defaults_extend(default, version, no_extra_subjects);
+}
+
+/// Like [`run_with_defaults`] but the host bin **extends** thepiad's one subject registry (SPEC-0009
+/// CAP13 / SPEC-0007 SUBJ1): thepiad seeds `with_builtins()` and applies `extend_subjects`, so the cli's
+/// `thepiad` passes `|reg| reg.register(..its private subjects..)` and those subjects are implemented **in
+/// thepiad** and reached over the actor protocol like any capability. The host never re-seeds the
+/// built-ins, so there is exactly one registry. `the`'s own bin uses [`run_with_defaults`] ([`no_extra_subjects`]).
+pub fn run_with_defaults_extend(
+    default: &[&str],
+    version: &'static str,
+    extend_subjects: fn(the_use::SubjectRegistry) -> the_use::SubjectRegistry,
+) {
     let mut config = daemons_startup(default);
     config.version = version;
+    config.extend_subjects = extend_subjects;
     run_with(config);
 }
 
